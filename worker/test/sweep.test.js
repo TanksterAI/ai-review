@@ -40,7 +40,9 @@ test("sweep replays an open pull request whose head was never seen, once", async
   assert.equal(ev.ev.action, "synchronize");
   assert.match(ev.delivery, /^sweep:TanksterAI\/r#1:0{39}1:/);
   assert.equal(ev.ev.repo.ownerId, String(OWNER_ID));
-  assert.equal((await lastSweep(r.env)).replayed.length, 1, "kept for /healthz");
+  const shown = await lastSweep(r.env);
+  assert.equal(shown.replayed, 1, "kept for /healthz");
+  assert.equal(JSON.stringify(shown).includes("TanksterAI"), false, "no repository name on the public health page");
 });
 
 test("sweep leaves alone what is reviewed, attempted, busy, paused or a draft", async () => {

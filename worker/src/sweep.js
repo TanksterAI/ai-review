@@ -112,11 +112,15 @@ async function save(env, summary) {
   await env.LEDGER.put(LAST, JSON.stringify(summary), { expirationTtl: KEEP_S });
 }
 
-// What /healthz shows: the last tick, or null before the first.
+// What /healthz shows: the last tick as counts only, or null before the first.
+// /healthz is public and the repositories are private, so no repository name,
+// pull request number or error text is shown (those stay in KV and the logs).
 export async function lastSweep(env) {
   try {
     const raw = await env.LEDGER.get(LAST);
-    return raw ? JSON.parse(raw) : null;
+    if (!raw) return null;
+    const s = JSON.parse(raw);
+    return { at: s.at, repos: s.repos, prs: s.prs, replayed: s.replayed?.length ?? 0, skipped: s.skipped, errors: s.errors?.length ?? 0, complete: Boolean(s.complete) };
   } catch {
     return null;
   }
