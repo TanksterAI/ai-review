@@ -59,6 +59,105 @@ test("anything that is not a private key is refused", () => {
   assert.throws(() => createGithubApp({ appId: 1 }), GithubAppError);
 });
 
+test("the App counts every request it sends to GitHub (Workers Free allows 50 an invocation)", async () => {
+  const gh = fakeGithub();
+  const app = createGithubApp({ appId: 1, privateKeyPem: privateKey, fetcher: gh.fetcher, now: () => NOW });
+  assert.equal(app.subrequests(), 0);
+  await app.installationToken(["browser-relay"], { contents: "read" });
+  await app.installationToken(["browser-relay"], { contents: "read" }); // cached: no request
+  assert.equal(app.subrequests(), gh.calls.length);
+  assert.ok(gh.calls.length >= 2, "the installation lookup and the token");
+});
+
+test("each scope counts only its own requests, sharing the App's tokens", async () => {
+  // One App client per isolate is shared by every Durable Object in it; the
+  // 50 a Worker may send are per invocation, so each counts its own.
+  const gh = fakeGithub();
+  const app = createGithubApp({ appId: 1, privateKeyPem: privateKey, fetcher: gh.fetcher, now: () => NOW });
+  const a = app.scope();
+  const b = app.scope();
+  await a.installationToken(["browser-relay"], { contents: "read" });
+  const first = gh.calls.length;
+  assert.equal(a.subrequests(), first);
+  assert.equal(b.subrequests(), 0, "another scope's requests are not counted");
+  await b.installationToken(["browser-relay"], { contents: "read" }); // the shared cache
+  assert.equal(gh.calls.length, first, "the token is shared");
+  await b.call("GET", "/repos/TanksterAI/browser-relay", { token: "t" }).catch(() => {}); // sent, whatever the answer
+  assert.equal(b.subrequests(), 1);
+  assert.equal(a.subrequests(), first);
+});
+
+test("a redirect (a renamed repository) is followed by hand and counted, and never off GitHub's API", async () => {
+  const seen = [];
+  const fetcher = async (url, init) => {
+    seen.push([url, init.redirect]);
+    if (url.endsWith("/repos/TanksterAI/old")) return new Response(null, { status: 301, headers: { location: "https://api.github.com/repositories/42" } });
+    if (url.endsWith("/repositories/42")) return Response.json({ id: 42 });
+    if (url.endsWith("/repos/TanksterAI/away")) return new Response(null, { status: 307, headers: { location: "https://evil.example/steal" } });
+    if (url.endsWith("/repos/TanksterAI/loop")) return new Response(null, { status: 302, headers: { location: "https://api.github.com/repos/TanksterAI/loop" } });
+    return new Response(null, { status: 404 });
+  };
+  const s = createGithubApp({ appId: 1, privateKeyPem: privateKey, fetcher, now: () => NOW }).scope();
+  assert.deepEqual(await s.call("GET", "/repos/TanksterAI/old", { token: "t" }), { id: 42 });
+  assert.equal(s.subrequests(), 2, "the hop is counted");
+  assert.ok(seen.every(([, r]) => r === "manual"), "never followed by fetch itself");
+  await assert.rejects(s.call("GET", "/repos/TanksterAI/away", { token: "t" }), /redirect/);
+  assert.ok(!seen.some(([u]) => u.startsWith("https://evil.example")), "the token never leaves GitHub's API");
+  const before = s.subrequests();
+  await assert.rejects(s.call("GET", "/repos/TanksterAI/loop", { token: "t" }), /redirect/);
+  assert.ok(s.subrequests() - before <= 4, "hops are bounded");
+});
+
+test("redirect edge cases: a relative 308 is followed, a loop stops at four requests, a bad Location fails at once", async () => {
+  const seen = [];
+  const cancelled = [];
+  const body = (name) => new ReadableStream({ cancel() { cancelled.push(name); } });
+  const fetcher = async (url) => {
+    seen.push(url);
+    if (url.endsWith("/repos/TanksterAI/moved")) return new Response(body("moved"), { status: 308, headers: { location: "/repositories/7" } });
+    if (url.endsWith("/repositories/7")) return Response.json({ id: 7 });
+    if (url.endsWith("/repos/TanksterAI/near")) return new Response(null, { status: 307, headers: { location: "far" } });
+    if (url.endsWith("/repos/TanksterAI/far")) return Response.json({ id: 8 });
+    if (url.endsWith("/repos/TanksterAI/loop")) return new Response(body("loop"), { status: 302, headers: { location: "https://api.github.com/repos/TanksterAI/loop" } });
+    if (url.endsWith("/repos/TanksterAI/nowhere")) return new Response(body("nowhere"), { status: 301 });
+    if (url.endsWith("/repos/TanksterAI/garbled")) return new Response(body("garbled"), { status: 307, headers: { location: "http://[bad" } });
+    return new Response(null, { status: 404 });
+  };
+  const s = createGithubApp({ appId: 1, privateKeyPem: privateKey, fetcher, now: () => NOW }).scope();
+  assert.deepEqual(await s.call("GET", "/repos/TanksterAI/moved", { token: "t" }), { id: 7 });
+  assert.equal(seen.at(-1), "https://api.github.com/repositories/7", "resolved against GitHub's API");
+  assert.equal(s.subrequests(), 2);
+  assert.ok(cancelled.includes("moved"), "a redirect's body is cancelled, not left open");
+  assert.deepEqual(await s.call("GET", "/repos/TanksterAI/near", { token: "t" }), { id: 8 }, "a relative path resolves against the URL it came from");
+  assert.equal(s.subrequests(), 4);
+
+  seen.length = 0;
+  await assert.rejects(s.call("GET", "/repos/TanksterAI/loop", { token: "t" }), (e) => e instanceof GithubAppError && /redirect/.test(e.message));
+  assert.equal(seen.length, 4, "the first request and three hops, no more");
+  assert.equal(s.subrequests(), 8, "each of them counted");
+  assert.ok(cancelled.includes("loop"));
+
+  for (const name of ["nowhere", "garbled"]) {
+    seen.length = 0;
+    await assert.rejects(s.call("GET", `/repos/TanksterAI/${name}`, { token: "t" }), (e) => e instanceof GithubAppError && /redirect/.test(e.message), name);
+    assert.equal(seen.length, 1, `${name}: fails at once`);
+    assert.ok(cancelled.includes(name), `${name}: its body is cancelled`);
+  }
+});
+
+test("an installation-wide read token is counted in its scope and cached", async () => {
+  const gh = fakeGithub();
+  const app = createGithubApp({ appId: 1, privateKeyPem: privateKey, fetcher: gh.fetcher, now: () => NOW });
+  const a = app.scope();
+  await a.installationTokenAll({ metadata: "read" });
+  assert.equal(a.subrequests(), gh.calls.length, "the lookup and the token are counted");
+  assert.equal(gh.calls.length, 2);
+  const b = app.scope();
+  await b.installationTokenAll({ metadata: "read" });
+  assert.equal(gh.calls.length, 2, "served from the cache");
+  assert.equal(b.subrequests(), 0);
+});
+
 test("a fresh token is minted every time and never cached or served from the cache", async () => {
   // Two runs on one repository: the first revokes its token when it ends, so
   // the second must never be handed the same one.
