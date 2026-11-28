@@ -42,11 +42,13 @@ import { appConfig, handleSetupCallback, handleSetupStart } from "./setup.js";
 import { report } from "./report.js";
 import { lastSweep, sweep } from "./sweep.js";
 import { BENCH_CRON, benchTick, lastBench } from "./bench-suite.js";
+import { EVAL_CRON, evalHealth, startEval } from "./eval-run.js";
 
 export { PrState } from "./pr-state.js";
 export { placeComments, titleLine } from "./review.js";
 export { draftWithChain, STEP_RESERVE } from "./draft.js";
 export { AppSecrets } from "./setup.js";
+export { EvalState } from "./eval-run.js";
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_FILES = 3000;
@@ -472,6 +474,16 @@ export default {
   async scheduled(event, env, ctx) {
     const work = (async () => {
       try {
+        if (event?.cron === EVAL_CRON) {
+          // The nightly shadow evaluation (eval-run.js): its own cron, its own Durable Object.
+          try {
+            const r = await startEval(env);
+            log({ ev: "eval_cron", started: r.started, reason: r.reason ?? null });
+          } catch (e) {
+            log({ ev: "eval_cron_failed", error: String(e?.message ?? e).slice(0, 120) });
+          }
+          return;
+        }
         const app = await appConfig(env);
         if (!app?.appId) return;
         const effects = createEffects(env, { config: app });
@@ -508,7 +520,8 @@ async function route(request, env, ctx) {
       providers.push({ id: p.id, configured: p.configured, exhausted_until: until ? new Date(until).toISOString() : null });
     }
     const lead = draftChain(env, cfg).find((x) => providers.find((p) => p.id === `${x.kind}:${x.model}`)?.configured);
-    return json(200, { ok: true, sweep: await lastSweep(env), bench: await lastBench(env), model: lead?.model ?? cfg.model, budget: { day: utcDay(), cap: cfg.cap, spent: Math.round(spent) }, providers });
+    const evaluation = env.LEDGER ? await evalHealth(env.LEDGER) : null;
+    return json(200, { ok: true, sweep: await lastSweep(env), bench: await lastBench(env), model: lead?.model ?? cfg.model, budget: { day: utcDay(), cap: cfg.cap, spent: Math.round(spent) }, providers, ...(evaluation ? { eval: evaluation } : {}) });
   }
   if (url.pathname === "/v1/github/webhook" && request.method === "POST") return handleWebhook(request, env);
   if (url.pathname === "/v1/setup/github-app" && request.method === "GET") return handleSetupStart(request, env);
