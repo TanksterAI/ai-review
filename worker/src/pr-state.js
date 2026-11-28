@@ -1467,7 +1467,11 @@ export class PrState {
         if (dismissed && pending.length > 0 && (pending.length > tried || !decision?.truncated)) {
           // Best effort: a failed summary edit must not end the batch (the
           // dismissals stand); the next batch or the final notice writes it.
-          try { await this.noticeApproval(fx, key, { withheld: head, open, inBody, slug }); } catch { /* written next time */ }
+          try {
+            await this.noticeApproval(fx, key, { withheld: head, open, inBody, slug });
+          } catch (e) {
+            console.log(JSON.stringify({ svc: "ai-review", ev: "notice_failed", pr: key.pr, error: String(e?.message ?? e).slice(0, 200) }));
+          }
           // Withdrawn on an unchecked resolver: the ordinary decision is queued
           // now, as the next alarm may check them all, find writers and so
           // never come back to it.

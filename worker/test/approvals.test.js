@@ -1076,6 +1076,41 @@ test("a refused re-approval keeps the record of its dismissal, so the stale list
   assert.equal(await m.storage.get("withdrawn"), undefined, "cleared once GitHub holds the approval");
 });
 
+test("the reviews' room after the list is exact: 11 left goes on, 10 left holds", async () => {
+  // A kept refusal and a kept answer cost nothing, so only the thread pages
+  // set the room: 37 - 2 (the pull request) - (1 + pages).
+  for (const [pages, approved] of [[23, 1], [24, 0]]) {
+    const m = await make({ threads: resolvedBy(["late-1"]) });
+    const lim = limited(m, { writers: () => true, threadPages: pages });
+    await m.obj.outbox({ type: "decide" });
+    const [{ id }] = (await m.storage.get("outbox")).filter((x) => x.type === "decide");
+    await m.storage.put(`writersList:${id}`, { at: NOW, refused: true, checked: { "late-1": true } });
+    await step(m, lim, NOW + 1000);
+    assert.equal(approvals(m.calls).length, approved, `${pages} pages`);
+  }
+});
+
+test("a failed summary edit in a guessed withdrawal still queues its re-decision", async () => {
+  const people = writersOf(1001);
+  const m = await make({ threads: resolvedBy(writersOf(6, "late")), decision: { state: "APPROVED", commitId: HEAD, id: 7, approvedIds: [7] } });
+  const lim = limited(m, { writers: () => true, people });
+  m.fx.dismissReview = async () => { m.w.decision = { state: "DISMISSED", commitId: HEAD, id: 7, approvedIds: [] }; return true; };
+  const notice = m.obj.noticeApproval.bind(m.obj);
+  let fail = true;
+  m.obj.noticeApproval = async (...a) => { if (fail) { fail = false; throw new Error("502"); } return notice(...a); };
+  await m.obj.outbox({ type: "decide", reopened: true });
+  for (let i = 1; i <= 6 && approvals(m.calls).length === 0; i++) await step(m, lim, NOW + i * 2000);
+  assert.equal(approvals(m.calls).length, 1, "approved again");
+});
+
+test("only the latest approval's own record makes it not current", async () => {
+  // 55 was dismissed (recorded); 77, the latest, was not: 77 is current.
+  const m = await make({ threads: [thread("t1", true)], decision: { state: "APPROVED", commitId: HEAD, id: 77, approvedIds: [55, 77] } });
+  await m.storage.put("withdrawn", [55]);
+  await decide(m);
+  assert.equal(approvals(m.calls).length, 0, "77 stands at the head");
+});
+
 test("one unlisted resolver on two threads is checked once", async () => {
   const m = await make({ threads: [{ ...thread("t1", true), resolvedBy: "late-1" }, { ...thread("t2", true), resolvedBy: "late-1" }] });
   const lim = limited(m, { writers: () => true, people: writersOf(1001) });
