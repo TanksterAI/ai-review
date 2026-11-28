@@ -1418,6 +1418,10 @@ export class PrState {
       return undefined;
     }
     if (item.reopened) {
+      // Decided on an unchecked resolver: the ordinary decision is queued
+      // first, before any dismissal, notice or change request can fail, as a
+      // retry may check them all, find writers and so never come back to it.
+      if (guessed) await this.queueDecide({});
       // Every approval of the App's that still stands, not only the latest
       // review: a renewal leaves the older one standing too, and a retry after
       // a partial withdrawal finds the latest already dismissed.
@@ -1456,11 +1460,6 @@ export class PrState {
             await this.ctx.storage.put("withdrawn", [...done]);
           }
         }
-        // Withdrawn on an unchecked resolver: the ordinary decision is queued
-        // now, before anything that can fail (a notice, a change request filed
-        // only as a comment), as a retry may check them all, find writers and
-        // so never come back to it.
-        if (guessed) await this.queueDecide({});
         // More than one alarm's subrequests: the rest go in the next alarms
         // (each one reads the approvals still standing again), and the notice
         // says withheld meanwhile. Every batch, the last and a first-and-only
@@ -1493,9 +1492,6 @@ export class PrState {
       }
       // The summary's notice must not still say approved: it lists what is open.
       if (open.length || inBody.length) await this.noticeApproval(fx, key, { withheld: head, open, inBody, slug });
-      // Withdrawn on an unchecked resolver: an ordinary decision checks again
-      // and approves if everyone was a writer after all.
-      if (guessed) await this.queueDecide({});
       return undefined;
     }
     if (open.length || inBody.length) {

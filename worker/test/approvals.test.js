@@ -1167,6 +1167,17 @@ test("a complete read that no longer lists the dismissed approvals clears their 
   assert.deepEqual(await t.storage.get("withdrawn"), [5, 7], "kept");
 });
 
+test("a guessed withdrawal queues its re-decision before its first dismissal: a later dismissal that throws cannot lose it", async () => {
+  const people = writersOf(1001);
+  const m = await make({ threads: resolvedBy(writersOf(6, "late")), decision: { state: "APPROVED", commitId: HEAD, id: 7, approvedIds: [6, 7] } });
+  const lim = limited(m, { writers: () => true, people });
+  m.fx.dismissReview = async (_r, _p, id) => { if (id === 7) return true; throw Object.assign(new Error("502"), { status: 502 }); };
+  await m.obj.outbox({ type: "decide", reopened: true });
+  await step(m, lim, NOW + 1000).catch(() => {});
+  assert.deepEqual(await m.storage.get("withdrawn"), [7], "the first dismissal is recorded");
+  assert.ok(((await m.storage.get("outbox")) ?? []).some((x) => x.type === "decide" && !x.reopened), "an ordinary decision is queued");
+});
+
 test("one unlisted resolver on two threads is checked once", async () => {
   const m = await make({ threads: [{ ...thread("t1", true), resolvedBy: "late-1" }, { ...thread("t2", true), resolvedBy: "late-1" }] });
   const lim = limited(m, { writers: () => true, people: writersOf(1001) });
