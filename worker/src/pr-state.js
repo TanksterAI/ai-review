@@ -20,6 +20,9 @@ import { parseHeader } from "./labels.js";
 import { ACCEPTED, MAX_RUN_LIFE_MS, REOPENED, RUN, RUN_META, SUMMARY_BASE, SUMMARY_KEY, SUMMARY_NOTICE, withNotice, acceptThreads, acceptedSet, activeRun, clearOpenFindings, clearPrefix, dropRun, listOpenFindings, reopenMark, startRun, stepRun } from "./review-run.js";
 
 const JOB_TTL_MS = 2 * 3600_000;
+// When a job last showed life: its claim, dispatch or creation.
+// The latest of them, because a held job has its createdAt moved forward to keep it alive.
+const jobActivityAt = (j) => Math.max(j?.claimedAt ?? 0, j?.dispatchedAt ?? 0, j?.createdAt ?? 0);
 const KEEP_DELIVERIES = 200;
 // New commits are reviewed incrementally once the pushes stop, as CodeRabbit
 // does: the review starts DEBOUNCE_S after the last push, and at most
@@ -422,7 +425,7 @@ export class PrState {
     const old = await this.ctx.storage.list({ prefix: "job:" });
     // Never the job of the review in progress: it may wait hours for a provider.
     const running = (await activeRun(this.ctx.storage))?.id;
-    const stale = [...old].filter(([, j]) => this.now() - j.createdAt > JOB_TTL_MS && j.id !== running);
+    const stale = [...old].filter(([, j]) => this.now() - jobActivityAt(j) > JOB_TTL_MS && j.id !== running);
     for (const [, j] of stale) { await this.ackEnded(j, "The review expired before it could run."); await this.releaseHeld(j); }
     await this.deleteAll(stale.map(([k]) => k));
     const id = jobIdFor(this.ctx.id?.toString());
@@ -1112,7 +1115,9 @@ export class PrState {
     const runs = await this.ctx.storage.list({ prefix: RUN_META, limit: 1 });
     // A job past JOB_TTL_MS is a lost runner, not work on its way: only newJob or
     // claim ever delete it, so counting it would hide the very PR the sweep is for.
-    const jobs = [...(await this.ctx.storage.list({ prefix: "job:" })).values()].filter((j) => this.now() - (j?.createdAt ?? 0) <= JOB_TTL_MS);
+    // Aged from the last claim or dispatch, as advise() does: a runner that claimed a
+    // job just before it turned two hours old is still working on it.
+    const jobs = [...(await this.ctx.storage.list({ prefix: "job:" })).values()].filter((j) => this.now() - jobActivityAt(j) <= JOB_TTL_MS);
     const box = (await this.ctx.storage.get("outbox")) ?? [];
     const debounce = await this.ctx.storage.get("debounce");
     return {
