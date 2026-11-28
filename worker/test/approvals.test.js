@@ -1061,6 +1061,21 @@ test("a dismissal it recorded is never taken for a current approval: approved ag
   assert.equal(approvals(m.calls).length, 1, "approved again, not taken as already approved");
 });
 
+test("a refused re-approval keeps the record of its dismissal, so the stale listing never reads as approved", async () => {
+  const m = await make({ threads: [thread("t1", true)], decision: { state: "APPROVED", commitId: HEAD, id: 7, approvedIds: [7] } });
+  await m.storage.put("withdrawn", [7]);
+  let refuse = true;
+  m.fx.approve = async (_r, _p, review) => { m.calls.push(["approve", review]); if (refuse) return false; m.w.decision = { state: "APPROVED", commitId: review.commitId, id: 9, approvedIds: [9] }; return true; };
+  await decide(m);
+  assert.equal(approvals(m.calls).length, 1, "tried");
+  assert.deepEqual(await m.storage.get("withdrawn"), [7], "the record kept");
+  // The next decision still tries again rather than read 7 as current.
+  refuse = false;
+  await decide(m);
+  assert.equal(approvals(m.calls).length, 2, "approved again");
+  assert.equal(await m.storage.get("withdrawn"), undefined, "cleared once GitHub holds the approval");
+});
+
 test("one unlisted resolver on two threads is checked once", async () => {
   const m = await make({ threads: [{ ...thread("t1", true), resolvedBy: "late-1" }, { ...thread("t2", true), resolvedBy: "late-1" }] });
   const lim = limited(m, { writers: () => true, people: writersOf(1001) });

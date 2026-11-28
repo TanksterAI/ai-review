@@ -1537,9 +1537,12 @@ export class PrState {
     // starts the record afresh and checks again.
     if (usedRec && this.now() - usedRec.at >= WRITER_MAX_MS) return { holdUntil: this.now() + 1000 };
     const ok = await fx.approve(key.repo, key.pr, { commitId: head, body: "" });
-    // A new approval starts the next withdrawal's record afresh.
-    await this.ctx.storage.delete("withdrawn");
-    if (ok !== false) await this.noticeApproval(fx, key, { approved: head });
+    // A new approval starts the next withdrawal's record afresh; a refused
+    // one keeps it, so a dismissal still listed is never read as current.
+    if (ok !== false) {
+      await this.ctx.storage.delete("withdrawn");
+      await this.noticeApproval(fx, key, { approved: head });
+    }
     console.log(JSON.stringify({ svc: "ai-review", ev: ok === false ? "approval_refused" : "approved", pr: key.pr, forced: Boolean(item.force) }));
     return undefined;
   }
