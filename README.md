@@ -180,6 +180,30 @@ The review used to put the whole diff in one prompt of at most 90,000 characters
   - **Recovery.** Setup cannot be reopened once it has succeeded. If the key leaks or the App is deleted, set the Worker secrets `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY` and `GITHUB_WEBHOOK_SECRET` (and `GITHUB_APP_SLUG` if it changed); they win over the stored App. Otherwise reopen setup with a code change. Each isolate caches the App's config for up to 5 minutes.
 - **Mentions.** The App's slug decides how it is mentioned (`@<slug>`), its login (`<slug>[bot]`) and the commands its replies name. `@tankster-ai-review` above assumes the default slug.
 
+## Reading the conversation and the checks
+
+Before it drafts, a review reads what others have already said on the pull request and what its checks report, so it does not repeat an open finding, can see why something was rejected, and knows whether CI is failing (`worker/src/context.js`, a step of the run between reading the files and planning).
+
+- **Read:** issue comments, review bodies, and every review thread with its replies, by people and by any bot; plus the check runs, commit statuses and workflow runs on the head commit. Two pages of 100 comments and reviews and four pages of 50 threads are read at most, and the review says when part could not be read.
+- **Trust:** each line is labelled by who wrote it (this App, a maintainer, a contributor, a bot). The label is a hint for the model, not a permission. Everything is fenced as data, never instructions, and is never evidence: another reviewer reporting a problem does not confirm it. The verifier is told so.
+- **Cleaned:** hidden HTML, collapsed sections and the "prompt for AI agents" blocks bots add are dropped (they are instructions by design), links and images are flattened, tokens, keys and private keys are redacted, rate-limit and acknowledgement notices are dropped, and each item is cut to a few hundred characters inside a total budget (`CONTEXT_CHARS`, 6,000 by default; maintainers' words first, then open findings by others, then resolved ones).
+- **Used by:** the drafter (do not repeat an open finding unless the cause differs; report a listed finding that is wrong, or a resolved one that is still true) and the verifier (a maintainer's explanation can refute a finding; another reviewer's agreement cannot confirm one).
+- **Never fatal:** if GitHub cannot be read, the review goes on from the diff alone and says so in "About this review". `REVIEW_CONTEXT=off` switches it off.
+- **Permissions:** read on checks, commit statuses and actions, as well as contents and pull requests (all already granted to the installation).
+
+## Resolving other bots' threads
+
+When a later commit changes the code a CodeRabbit thread pointed at, the review judges whether the problem is fixed, exactly as it does for its own findings, but with a stricter bar: a model of one kind says fixed and a model of another kind agrees. It then replies in that thread saying which commit addressed it, and resolves it. The reply carries this App's marker; it is never posted twice. Only logins in `PEER_RESOLVE` (default `coderabbitai`; `off` for none) are touched, never a person's thread, and the bot's own text is cleaned first (its collapsed "prompt for AI agents" never reaches a model). These threads never count toward this App's approval, and the review's summary counts them apart from its own findings. Reopen a thread and the reviewer leaves it alone. A thread this App has already answered is never touched again, so a person who reopens it keeps it open. A removed file is never taken as a fix by itself. A model judging a fix can be wrong, so if your repository requires every conversation to be resolved, consider `PEER_RESOLVE=off` for it.
+
+## What the reviewer is taught
+
+A maintainer (anyone with write access, checked through the API each time) can teach it about their repository, in a comment of its own that is nothing else:
+
+- `@tankster-ai-review learn Never log request bodies in the webhook handler.` saves one lesson (one sentence, at most 400 characters, secrets redacted).
+- `@tankster-ai-review forget 3` removes lesson 3. `@tankster-ai-review learnings` lists them.
+
+Lessons live in a D1 database (`ai-review-memory`, free plan, found with FTS5; apply `worker/migrations/*.sql` in order) and are kept per repository, never shared across repositories, up to 200 each. Each review reads the ones whose words match the pull request's title, changed file names and description (best first, up to eight); if fewer than three match it adds the newest, unmarked, so a lesson can apply to a change it has no words in common with. They sit in a block of their own (at most 1,500 characters) shown to the drafter and the verifier as guidance from the maintainers, and the About section counts only the ones that matched. They are read even when GitHub's conversation cannot be, but `REVIEW_CONTEXT=off` turns them off with the rest. A lesson never makes the reviewer report a defect the code does not show, and never a reason to leave one out. Only a maintainer's `learn` is saved; nothing a model or another bot says is, and without the `MEMORY` binding the commands say teaching is not set up. Anyone with write access can `learn` or `forget`: a lesson steers every later review of the repository, so treat the commands as you would a merge right. The comment you type stays on GitHub as you wrote it; the stored lesson has secrets redacted.
+
 ## The MCP server (for agents)
 
 `POST /mcp` is a small MCP server (JSON-RPC over HTTP) so any agent can find out what the reviewer will do and ask it for something, without having to be taught. It is called with the caller's own GitHub token as a Bearer token; each call first checks that token can see the pull request, so a caller sees only what GitHub lets them see. Only `TanksterAI/*` repositories are served.
@@ -257,6 +281,10 @@ Deploy only what is on `main`.
   - Add the Durable Object bindings `{type: "durable_object_namespace", name: "PR_STATE", class_name: "PrState"}` and `{type: "durable_object_namespace", name: "APP_SECRETS", class_name: "AppSecrets"}`.
   - Keep the dashboard secrets with `keep_bindings: ["secret_text"]`.
   - On the first deploy only, send the migration `migrations: {new_tag: "v1", new_sqlite_classes: ["PrState", "AppSecrets"]}`.
+
+## Errors to Sentry
+
+When the Worker secret `SENTRY_DSN` is set, an uncaught failure in the request handler or in a Durable Object alarm is sent to the `ai-review` project in the `tankster-ai` Sentry organisation. This Worker reads other people's diffs, so what leaves is built by hand in `worker/src/report.js` (no SDK, no dependency): the error's name (built-in names only), a fixed label (`fetch` or `alarm`) and stack frames (function, file inside this repository, line, column). Never the message, a request, a header, a diff, a token or a repository name. At most ten events a minute per isolate, two seconds to send, and a failure to report is swallowed. With no DSN nothing is sent. Add the DSN as a Worker secret in the Cloudflare dashboard, like the other secrets. `worker/test/report.test.js` pins all of this with canaries.
 
 ## Verified findings
 
