@@ -1,0 +1,118 @@
+{
+  "cases": [
+    {
+      "id": "div-zero",
+      "title": "Add average helper",
+      "files": [
+        {
+          "filename": "src/stats.js",
+          "status": "added",
+          "additions": 5,
+          "deletions": 0,
+          "patch": "@@ -0,0 +1,5 @@\n+export function average(values) {\n+  let total = 0;\n+  for (const v of values) total += v;\n+  return total / values.length;\n+}"
+        }
+      ],
+      "defects": [
+        {
+          "path": "src/stats.js",
+          "from": 4,
+          "to": 4
+        }
+      ]
+    },
+    {
+      "id": "off-by-one",
+      "title": "Return the last n items",
+      "files": [
+        {
+          "filename": "src/list.js",
+          "status": "added",
+          "additions": 7,
+          "deletions": 0,
+          "patch": "@@ -0,0 +1,7 @@\n+export function lastN(items, n) {\n+  const out = [];\n+  for (let i = items.length - n; i <= items.length; i++) {\n+    out.push(items[i]);\n+  }\n+  return out;\n+}"
+        }
+      ],
+      "defects": [
+        {
+          "path": "src/list.js",
+          "from": 3,
+          "to": 4
+        }
+      ]
+    },
+    {
+      "id": "sql-injection",
+      "title": "Look up a user by name",
+      "files": [
+        {
+          "filename": "src/users.js",
+          "status": "added",
+          "additions": 5,
+          "deletions": 0,
+          "patch": "@@ -0,0 +1,5 @@\n+export async function findUser(db, name) {\n+  const sql = \"SELECT id, email FROM users WHERE name = '\" + name + \"'\";\n+  const rows = await db.query(sql);\n+  return rows[0] ?? null;\n+}"
+        }
+      ],
+      "defects": [
+        {
+          "path": "src/users.js",
+          "from": 2,
+          "to": 3
+        }
+      ]
+    },
+    {
+      "id": "missing-await",
+      "title": "Save then notify",
+      "files": [
+        {
+          "filename": "src/save.js",
+          "status": "added",
+          "additions": 5,
+          "deletions": 0,
+          "patch": "@@ -0,0 +1,5 @@\n+export async function saveAndNotify(store, notify, record) {\n+  store.save(record);\n+  await notify(record.id);\n+  return record.id;\n+}"
+        }
+      ],
+      "defects": [
+        {
+          "path": "src/save.js",
+          "from": 2,
+          "to": 2
+        }
+      ]
+    },
+    {
+      "id": "null-deref",
+      "title": "Show the account owner",
+      "files": [
+        {
+          "filename": "src/account.js",
+          "status": "added",
+          "additions": 4,
+          "deletions": 0,
+          "patch": "@@ -0,0 +1,4 @@\n+export function ownerName(account) {\n+  const owner = account.members.find((m) => m.role === \"owner\");\n+  return owner.name.trim();\n+}"
+        }
+      ],
+      "defects": [
+        {
+          "path": "src/account.js",
+          "from": 3,
+          "to": 3
+        }
+      ]
+    },
+    {
+      "id": "clean-helper",
+      "title": "Add a clamp helper",
+      "files": [
+        {
+          "filename": "src/clamp.js",
+          "status": "added",
+          "additions": 4,
+          "deletions": 0,
+          "patch": "@@ -0,0 +1,4 @@\n+export function clamp(value, min, max) {\n+  if (min > max) throw new RangeError(\"min must not exceed max\");\n+  return Math.min(Math.max(value, min), max);\n+}"
+        }
+      ],
+      "defects": []
+    }
+  ]
+}
