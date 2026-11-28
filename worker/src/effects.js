@@ -17,6 +17,7 @@ export const ORG = "TanksterAI";
 export const RUNNER_REPO = "ai-review";
 const WRITE_LEVELS = new Set(["admin", "maintain", "write"]);
 // Who may teach or erase lessons: they steer every later review of a repository.
+const SWEEP_PERMS = { metadata: "read", pull_requests: "read" };
 const MAINTAIN_LEVELS = new Set(["admin", "maintain"]);
 // One scope for everything the Worker does on a reviewed repository, so one
 // cached token serves comments, permission checks and reviews. Every
@@ -123,6 +124,36 @@ export function createEffects(env, deps = {}) {
     // maintain or admin: the right to teach the reviewer (`learn`, `forget`).
     async canMaintain(repoFull, login) {
       return hasLevel(repoFull, login, MAINTAIN_LEVELS);
+    },
+
+    // The repositories the App is installed on, and a repository's open pull
+    // requests, for the hourly sweep (src/sweep.js). Read-only.
+    async installedRepos() {
+      const token = await app.installationTokenAll(SWEEP_PERMS);
+      const out = [];
+      out.complete = true;
+      for (let page = 1; page <= 3; page++) {
+        const r = await app.call("GET", `/installation/repositories?per_page=100&page=${page}`, { token });
+        const list = Array.isArray(r?.repositories) ? r.repositories : [];
+        for (const x of list) if (!x.archived && !x.disabled && typeof x.full_name === "string") out.push({ full: x.full_name, name: x.name, private: Boolean(x.private) });
+        if (list.length < 100) break;
+        if (page === 3) out.complete = false;
+      }
+      return out;
+    },
+
+    async openPulls(repoFull) {
+      const token = await app.installationTokenAll(SWEEP_PERMS);
+      const list = await app.call("GET", `/repos/${repoFull}/pulls?state=open&per_page=100`, { token });
+      const rows = Array.isArray(list) ? list : [];
+      const mapped = rows.map((x) => ({
+        number: x.number, draft: Boolean(x.draft),
+        head: { sha: x.head?.sha, ref: x.head?.ref, repo: x.head?.repo?.full_name ?? null },
+        baseSha: x.base?.sha, baseRef: x.base?.ref,
+        author: { login: String(x.user?.login ?? ""), association: String(x.author_association ?? "NONE"), bot: x.user?.type === "Bot" },
+      }));
+      mapped.complete = rows.length < 100;
+      return mapped;
     },
 
     // Read-only, for the runner's clone: contents and pull requests of one repo.

@@ -424,3 +424,29 @@ test("ciState: the checks are read with a token of their own", async () => {
   await createEffects({}, { app }).ciState("TanksterAI/x", "b".repeat(40));
   assert.deepEqual(app.log.tokens[0].permissions, { contents: "read", checks: "read", statuses: "read", actions: "read" });
 });
+
+test("installedRepos and openPulls read with a read-only installation-wide token", async () => {
+  const calls = [];
+  const app = {
+    async installationTokenAll(perms) { calls.push(["token", perms]); return "t"; },
+    async call(method, path) {
+      calls.push([method, path]);
+      if (path.startsWith("/installation/repositories")) return { repositories: [{ full_name: "TanksterAI/a", name: "a", private: true }, { full_name: "TanksterAI/old", name: "old", archived: true }] };
+      return [{ number: 4, draft: false, head: { sha: "c".repeat(40), ref: "f", repo: { full_name: "TanksterAI/a" } }, base: { sha: "d".repeat(40), ref: "main" }, user: { login: "u", type: "User" }, author_association: "MEMBER" }];
+    },
+  };
+  const fx = createEffects({}, { app });
+  assert.deepEqual([...(await fx.installedRepos())], [{ full: "TanksterAI/a", name: "a", private: true }], "archived repositories are left out");
+  const pulls = await fx.openPulls("TanksterAI/a");
+  assert.equal(pulls[0].number, 4);
+  assert.equal(pulls[0].head.repo, "TanksterAI/a");
+  assert.deepEqual(pulls[0].author, { login: "u", association: "MEMBER", bot: false });
+  assert.deepEqual(calls.filter((c) => c[0] === "token").map((c) => c[1]), [{ metadata: "read", pull_requests: "read" }, { metadata: "read", pull_requests: "read" }]);
+  assert.ok(calls.every((c) => c[0] === "token" || c[0] === "GET"), "read only");
+});
+
+test("installationTokenAll refuses anything but read permissions", async () => {
+  const { createGithubApp } = await import("../src/github-app.js");
+  const app = createGithubApp({ appId: 1, privateKeyPem: "x", fetcher: async () => { throw new Error("no network"); } });
+  await assert.rejects(app.installationTokenAll({ contents: "write" }), /read-only/);
+});
