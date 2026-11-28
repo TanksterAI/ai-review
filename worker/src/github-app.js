@@ -16,6 +16,8 @@
 
 const API = "https://api.github.com";
 const UA = "tankster-ai-review";
+// Minting a token is the first step of every read, so it has a deadline too: a call that gets no answer is cut off (an abort that reads as a timeout) instead of holding a review's step open.
+export const TOKEN_TIMEOUT_MS = 20_000;
 
 export class GithubAppError extends Error {
   constructor(message, status) {
@@ -96,18 +98,53 @@ export function createGithubApp({ appId, privateKeyPem, fetcher = fetch, now = (
     return token;
   }
 
+  // The answer's JSON, read as it arrives and never past maxBytes: an answer that declares more, or turns out to be more, is cancelled and throws an error marked tooLarge (no status), so a huge answer is never held in memory whole.
+  async function readBounded(res, maxBytes, what) {
+    const tooLarge = () => Object.assign(new GithubAppError(`${what} answered with more than ${maxBytes} bytes`), { tooLarge: true });
+    const declared = Number(res.headers?.get?.("content-length"));
+    if (declared > maxBytes) {
+      await res.body?.cancel?.().catch(() => {});
+      throw tooLarge();
+    }
+    if (!res.body?.getReader) {
+      const text = await res.text();
+      if (text.length > maxBytes) throw tooLarge();
+      return JSON.parse(text);
+    }
+    const reader = res.body.getReader();
+    const parts = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw tooLarge();
+      }
+      parts.push(value);
+    }
+    const all = new Uint8Array(total);
+    let at = 0;
+    for (const p of parts) { all.set(p, at); at += p.byteLength; }
+    return JSON.parse(new TextDecoder().decode(all));
+  }
+
   // Redirects (a renamed repository answers 301 or 307) are followed by hand:
   // each hop is a request Workers counts, so the caller counts it too (hop),
   // and the token only ever goes to GitHub's API. A few hops at most.
-  async function send(method, path, { token, body } = {}, hop = () => {}) {
+  // timeoutMs: a deadline for the whole call, answer included (each hop has its own). Past it the call is aborted and throws a TimeoutError (no status), which a caller that can do without the answer treats as no answer. Without it the call has no deadline of its own.
+  // maxBytes: the most of the answer that is read (see readBounded); without it the answer is read whole.
+  async function send(method, path, { token, body, accept, timeoutMs, maxBytes } = {}, hop = () => {}) {
     let url = `${API}${path}`;
     let res;
     for (let hops = 0; ; hops++) {
       res = await fetcher(url, {
         method,
         redirect: "manual",
+        ...(timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
         headers: {
-          accept: "application/vnd.github+json",
+          accept: accept ?? "application/vnd.github+json",
           "x-github-api-version": "2022-11-28",
           "user-agent": UA,
           authorization: `Bearer ${token}`,
@@ -132,7 +169,8 @@ export function createGithubApp({ appId, privateKeyPem, fetcher = fetch, now = (
       url = next.href;
     }
     if (!res.ok) throw new GithubAppError(`GitHub ${method} ${path.split("?")[0]} failed: ${res.status}`, res.status);
-    return res.status === 204 ? null : res.json();
+    if (res.status === 204) return null;
+    return maxBytes > 0 ? readBounded(res, maxBytes, `GitHub ${method} ${path.split("?")[0]}`) : res.json();
   }
 
   // A scope counts the requests sent through it (Workers Free allows 50 an
@@ -144,7 +182,7 @@ export function createGithubApp({ appId, privateKeyPem, fetcher = fetch, now = (
     const call = (method, path, opts) => { sent++; return send(method, path, opts, () => { sent++; }); };
 
     async function installation() {
-      installationId ??= (await call("GET", `/orgs/${org}/installation`, { token: await appJwt() })).id;
+      installationId ??= (await call("GET", `/orgs/${org}/installation`, { token: await appJwt(), timeoutMs: TOKEN_TIMEOUT_MS })).id;
       return installationId;
     }
 
@@ -161,6 +199,7 @@ export function createGithubApp({ appId, privateKeyPem, fetcher = fetch, now = (
       const out = await call("POST", `/app/installations/${await installation()}/access_tokens`, {
         token: await appJwt(),
         body: { repositories: names, permissions },
+        timeoutMs: TOKEN_TIMEOUT_MS,
       });
       if (!fresh) tokens.set(k, { token: out.token, expires: Date.parse(out.expires_at) });
       return out.token;

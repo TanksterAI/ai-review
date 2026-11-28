@@ -14,15 +14,20 @@ export function config(env) {
     // covered (and the commit status fails) rather than reviewed.
     maxPrChars: num(env.MAX_PR_CHARS, 5_000_000),
     maxOutput: num(env.MAX_OUTPUT_TOKENS, 12_000),
+    // Context beside each batch's diff (context.js): the project's guidelines,
+    // the changed files whole, their tests and callers. At most this many
+    // characters a batch; CONTEXT=off sends the diff alone.
+    contextChars: String(env.CONTEXT ?? "").toLowerCase() === "off" ? 0 : num(env.CONTEXT_CHARS, 36_000),
     // The whole review's time limit, drafting and verifying (milliseconds).
     reviewDeadlineMs: num(env.REVIEW_DEADLINE_MS, 270_000),
     // Where confirmed findings go: chill, assertive or quiet. Findings that
     // are not confirmed are always hidden.
     profile: ["chill", "assertive", "quiet"].includes(env.REVIEW_PROFILE) ? env.REVIEW_PROFILE : "chill",
     // Whether a review reads the pull request's conversation and its checks
-    // (context.js): on, or off. The characters it may add to a prompt.
-    contextMode: String(env.REVIEW_CONTEXT ?? "on").toLowerCase() === "off" ? "off" : "on",
-    contextChars: num(env.CONTEXT_CHARS, 6000),
+    // (conversation.js): on, or off (REVIEW_CONTEXT=off). The characters it may
+    // add to a prompt (CONVERSATION_CHARS).
+    conversationMode: String(env.REVIEW_CONTEXT ?? "on").toLowerCase() === "off" ? "off" : "on",
+    conversationChars: num(env.CONVERSATION_CHARS, 6000),
     // Other reviewing bots whose threads this App resolves, once a later commit
     // fixes what they pointed at (a fix a model judged, and a second model agreed
     // on). Comma-separated GitHub logins as GraphQL names them; "off" for none.

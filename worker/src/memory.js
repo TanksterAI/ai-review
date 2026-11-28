@@ -7,7 +7,7 @@
 // Everything is optional: with no MEMORY binding, or a failing database,
 // reviews run as before and say nothing was learned.
 
-import { redact } from "./context.js";
+import { redact } from "./conversation.js";
 
 export const MAX_LESSON_CHARS = 400;
 export const MAX_PER_REPO = 200;
