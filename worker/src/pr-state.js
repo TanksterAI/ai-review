@@ -603,7 +603,7 @@ export class PrState {
     return { action: "ignored" };
   }
 
-  // `learn`, `forget`, `learnings`: the commenter's write access was checked
+  // `learn`, `forget`, `learnings`: the commenter's maintain or admin access was checked
   // through the API just before this. Lessons are kept per repository.
   async teach(fx, item) {
     const mem = createMemory(this.env.MEMORY);

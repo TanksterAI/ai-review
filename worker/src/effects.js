@@ -69,7 +69,8 @@ export function createEffects(env, deps = {}) {
     const token = await app.installationToken([name], PR_SCOPE);
     try {
       const out = await app.call("GET", `/repos/${ORG}/${name}/collaborators/${login}/permission`, { token });
-      return levels.has(out?.permission);
+      // GitHub's legacy `permission` folds maintain into write; `role_name` has the real role.
+      return levels.has(out?.role_name) || levels.has(out?.permission);
     } catch (e) {
       if (e.status === 404) return false;
       throw e;

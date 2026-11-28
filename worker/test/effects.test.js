@@ -77,12 +77,15 @@ test("canMaintain: maintain and admin only; write, read, unknown users and odd l
   const app = fakeApp((m, path) => {
     const login = path.split("/")[5];
     if (login === "ghost") return Object.assign(new Error("nf"), { status: 404 });
-    return { permission: levels[login] };
+    // As the live API answers: the legacy field folds maintain into write.
+    const legacy = { maintain: "write", triage: "read" }[levels[login]] ?? levels[login];
+    return { permission: legacy, role_name: levels[login] };
   });
   const fx = createEffects({}, { app });
   for (const [login, ok] of [["a", false], ["b", true], ["c", true], ["d", false], ["ghost", false]]) {
     assert.equal(await fx.canMaintain("TanksterAI/x", login), ok, login);
   }
+  assert.equal(await fx.canWrite("TanksterAI/x", "b"), true, "a maintainer is also a writer");
   assert.equal(await fx.canMaintain("TanksterAI/x", "../admin"), false);
 });
 
