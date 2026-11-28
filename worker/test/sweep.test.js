@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { sweep, lastSweep, replayEvent, MAX_REPLAYS, REPOS_PER_TICK } from "../src/sweep.js";
+import { sweep, lastSweep, replayEvent, MAX_REPLAYS, MAX_PEEKS, REPOS_PER_TICK } from "../src/sweep.js";
 import { memoryKv, OWNER_ID } from "./helpers.js";
 
 const NOW = 1_794_500_000_000;
@@ -141,4 +141,85 @@ test("an incomplete repository or pull request list marks the tick incomplete", 
   const repos = Object.assign([repo("r")], { complete: false });
   const r = rig({ repos });
   assert.equal((await sweep(r.env, r.deps)).complete, false);
+});
+
+test("an object held as closed while the pull request is open is replayed even at a reviewed head", async () => {
+  const r = rig({
+    pulls: { "TanksterAI/r": [pull(1, SHA(1))] },
+    peeks: { "TanksterAI/r#1": { known: true, reviewed: SHA(1), attempted: SHA(1), closed: true, paused: false, busy: false } },
+  });
+  const out = await sweep(r.env, r.deps);
+  assert.equal(out.replayed.length, 1);
+  assert.equal(r.asked.find(([, m]) => m.op === "event")[1].ev.action, "reopened");
+});
+
+test("a pull request the object never saw is replayed as opened, not as a push", async () => {
+  const r = rig({
+    pulls: { "TanksterAI/r": [pull(1, SHA(1))] },
+    peeks: { "TanksterAI/r#1": { known: false, reviewed: null, attempted: null, closed: false, paused: false, busy: false } },
+  });
+  await sweep(r.env, r.deps);
+  assert.equal(r.asked.find(([, m]) => m.op === "event")[1].ev.action, "opened");
+  assert.equal(replayEvent(repo("r"), pull(1, SHA(1)), OWNER_ID, false, true).action, "synchronize", "a known open one stays a push");
+});
+
+test("a failed peek, event or mark write marks the tick incomplete", async () => {
+  const peekFails = rig({ pulls: { "TanksterAI/r": [pull(1, SHA(1))] } });
+  const ask = peekFails.deps.ask;
+  peekFails.deps.ask = async (k, m) => { if (m.op === "peek") throw new Error("do down"); return ask(k, m); };
+  let out = await sweep(peekFails.env, peekFails.deps);
+  assert.equal(out.complete, false);
+  assert.equal(out.errors.length, 1);
+
+  const eventFails = rig({ pulls: { "TanksterAI/r": [pull(1, SHA(1))] } });
+  const ask2 = eventFails.deps.ask;
+  eventFails.deps.ask = async (k, m) => { if (m.op === "event") throw new Error("rejected"); return ask2(k, m); };
+  out = await sweep(eventFails.env, eventFails.deps);
+  assert.equal(out.complete, false);
+  assert.deepEqual(out.replayed, []);
+
+  const markFails = rig({ pulls: { "TanksterAI/r": [pull(1, SHA(1))] } });
+  const put = markFails.env.LEDGER.put;
+  markFails.env.LEDGER.put = async (k, v, o) => { if (k.startsWith("sweep:seen:")) throw new Error("kv down"); return put(k, v, o); };
+  out = await sweep(markFails.env, markFails.deps);
+  assert.equal(out.complete, false);
+  assert.equal(out.replayed.length, 1, "the accepted event is counted although its mark failed");
+  assert.equal(out.errors.length, 1);
+});
+
+test("mark write failures cannot let one tick deliver more than MAX_REPLAYS events", async () => {
+  const many = Array.from({ length: MAX_REPLAYS + 5 }, (_, i) => pull(i + 1, SHA(i + 1)));
+  const r = rig({ pulls: { "TanksterAI/r": many } });
+  const put = r.env.LEDGER.put;
+  r.env.LEDGER.put = async (k, v, o) => { if (k.startsWith("sweep:seen:")) throw new Error("kv down"); return put(k, v, o); };
+  await sweep(r.env, r.deps);
+  assert.equal(r.asked.filter(([, m]) => m.op === "event").length, MAX_REPLAYS);
+});
+
+test("when the peeks run out, the next tick starts after the last pull request handled", async () => {
+  const reviewed = (n) => [`TanksterAI/r#${n}`, { known: true, reviewed: SHA(n), attempted: SHA(n), closed: false, paused: false, busy: false }];
+  const many = Array.from({ length: MAX_PEEKS + 1 }, (_, i) => pull(i + 1, SHA(i + 1)));
+  const r = rig({ pulls: { "TanksterAI/r": many }, peeks: Object.fromEntries(many.slice(0, MAX_PEEKS).map((p) => reviewed(p.number))) });
+  let out = await sweep(r.env, r.deps);
+  assert.equal(out.complete, false);
+  assert.equal(r.asked.filter(([, m]) => m.op === "peek").length, MAX_PEEKS);
+  assert.deepEqual(out.replayed, [], "the last pull request had no peek left");
+  // Next tick: the hundred reviewed ones are not looked at again, the one behind them is.
+  r.asked.length = 0;
+  out = await sweep(r.env, r.deps);
+  assert.deepEqual(out.replayed, [`TanksterAI/r#${MAX_PEEKS + 1}@${SHA(MAX_PEEKS + 1).slice(0, 7)}`]);
+  assert.equal(r.asked.filter(([, m]) => m.op === "peek").length, 1);
+  assert.equal(out.complete, true);
+  assert.equal(await r.env.LEDGER.get("sweep:resume"), null, "the pointer is cleared once the walk finishes");
+});
+
+test("when the replays run out, the next tick resumes at the same repository", async () => {
+  const many = Array.from({ length: MAX_REPLAYS + 2 }, (_, i) => pull(i + 1, SHA(i + 1)));
+  const r = rig({ repos: [repo("a"), repo("b")], pulls: { "TanksterAI/a": many.map((p) => ({ ...p, head: { ...p.head, repo: "TanksterAI/a" } })), "TanksterAI/b": [pull(1, SHA(1), { head: { sha: SHA(1), ref: "b", repo: "TanksterAI/b" } })] } });
+  let out = await sweep(r.env, r.deps);
+  assert.equal(out.replayed.length, MAX_REPLAYS);
+  assert.equal(out.repos, 1, "stopped inside the first repository");
+  out = await sweep(r.env, r.deps);
+  assert.ok(out.replayed[0].startsWith("TanksterAI/a#"), "the second tick carries on in the same repository");
+  assert.ok(out.replayed.some((x) => x.startsWith("TanksterAI/b#")), "and reaches the next one");
 });

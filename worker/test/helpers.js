@@ -56,6 +56,7 @@ export function memoryKv() {
     ops: 0,
     async get(k) { kv.ops++; return m.has(k) ? m.get(k) : null; },
     async put(k, v) { kv.ops++; m.set(k, String(v)); },
+    async delete(k) { kv.ops++; m.delete(k); },
   };
   return kv;
 }

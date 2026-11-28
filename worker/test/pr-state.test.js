@@ -2307,3 +2307,16 @@ test("peek: a job past its two hours is a lost runner, not work on its way; a fr
   await obj.ctx.storage.put("job:new", { id: "new", createdAt: now });
   assert.equal((await obj.peek()).busy, true);
 });
+
+test("peek: a job a runner claimed recently is busy although it was created over two hours ago", async () => {
+  const { obj } = make();
+  const now = obj.now();
+  await obj.ctx.storage.put("job:claimed", { id: "claimed", createdAt: now - 3 * 3600_000, claimedBy: "runner", claimedAt: now - 60_000 });
+  assert.equal((await obj.peek()).busy, true);
+  await obj.ctx.storage.delete("job:claimed");
+  await obj.ctx.storage.put("job:dispatched", { id: "dispatched", createdAt: now - 3 * 3600_000, dispatchedAt: now - 60_000 });
+  assert.equal((await obj.peek()).busy, true);
+  await obj.ctx.storage.delete("job:dispatched");
+  await obj.ctx.storage.put("job:lost", { id: "lost", createdAt: now - 3 * 3600_000, claimedAt: now - 3 * 3600_000 });
+  assert.equal((await obj.peek()).busy, false, "a claim from hours ago is a lost runner");
+});
