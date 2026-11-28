@@ -70,7 +70,7 @@ export function helpText(slug = DEFAULT_SLUG) {
     "| `resolve` | Resolve all of its review threads and approve, without waiting for a review of the latest commit (as CodeRabbit's). As a reply in one of its threads, resolve that thread only |",
     "| `approve` | The same as a top-level `resolve` |",
     "| `rate limit` | Say whether a review can run now, or when one can |",
-    "| `learn <sentence>` | Teach it something about this repository, for its later reviews (people with write access) |",
+    "| `learn <sentence>` | Teach it something about this repository, for its later reviews (people with maintain or admin access) |",
     "| `forget <number>` | Make it forget a lesson, by its number |",
     "| `learnings` | List what it has been taught here |",
     "| `help` | Show this list |",
@@ -603,7 +603,7 @@ export class PrState {
     return { action: "ignored" };
   }
 
-  // `learn`, `forget`, `learnings`: the commenter's write access was checked
+  // `learn`, `forget`, `learnings`: the commenter's maintain or admin access was checked
   // through the API just before this. Lessons are kept per repository.
   async teach(fx, item) {
     const mem = createMemory(this.env.MEMORY);
@@ -920,9 +920,13 @@ export class PrState {
     }
 
     if (item.type === "command") {
-      if (!(await fx.canWrite(item.repo.full, item.login))) {
+      // Teaching steers every later review of the repository, so it needs
+      // maintain or admin; a plain writer may still read `learnings`.
+      const teaches = item.cmd === "learn" || item.cmd === "forget";
+      const allowed = teaches ? await (fx.canMaintain?.(item.repo.full, item.login) ?? false) : await fx.canWrite(item.repo.full, item.login);
+      if (!allowed) {
         if (await this.mayReply(item.login, "denied")) {
-          await fx.comment(item.repo.full, item.pr, `@${item.login} only people with write access can use \`${item.cmd}\`.`);
+          await fx.comment(item.repo.full, item.pr, `@${item.login} only people with ${teaches ? "maintain or admin" : "write"} access can use \`${item.cmd}\`.`);
           await this.replied(item.login, "denied");
         }
         return undefined;
