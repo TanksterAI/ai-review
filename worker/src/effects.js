@@ -54,6 +54,9 @@ export function createEffects(env, deps = {}) {
     if (!apps.has(cfg.appId)) apps.set(cfg.appId, createGithubApp({ appId: cfg.appId, privateKeyPem: cfg.pem, org: ORG }));
     app = apps.get(cfg.appId);
   }
+  // Its own count of requests: the client (and its tokens) are shared by the
+  // isolate, the 50 an invocation are not.
+  if (typeof app.scope === "function") app = app.scope();
 
   return {
     app,

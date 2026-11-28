@@ -1347,7 +1347,9 @@ export class PrState {
               await save();
             }
           } else listed = false;
-          if (listed && room() < REVIEW_READ) { short = true; return false; }
+          // Whatever came of the list (read, refused or kept), the reviews
+          // must still fit after it: held otherwise.
+          if (room() < REVIEW_READ) { short = true; return false; }
         }
         if (listed && listed.logins.has(String(login).toLowerCase())) return true;
         if (listed?.complete) return false;
@@ -1463,7 +1465,9 @@ export class PrState {
         // request below covers them all; nor does a truncated list's last
         // batch, as its change request supersedes any approval still listed.
         if (dismissed && pending.length > 0 && (pending.length > tried || !decision?.truncated)) {
-          await this.noticeApproval(fx, key, { withheld: head, open, inBody, slug });
+          // Best effort: a failed summary edit must not end the batch (the
+          // dismissals stand); the next batch or the final notice writes it.
+          try { await this.noticeApproval(fx, key, { withheld: head, open, inBody, slug }); } catch { /* written next time */ }
           // Withdrawn on an unchecked resolver: the ordinary decision is queued
           // now, as the next alarm may check them all, find writers and so
           // never come back to it.
@@ -1499,7 +1503,10 @@ export class PrState {
     // and does not say an older one counts again once a later is dismissed,
     // so any other case is approved again (a duplicate costs nothing; a
     // skipped approval blocks).
-    if (decision?.state === "APPROVED" && decision.commitId === head) {
+    // One it dismissed itself, still listed, is never taken for current: the
+    // gates have passed, so it is approved again (and the record cleared).
+    const withdrawn = new Set((await this.ctx.storage.get("withdrawn")) ?? []);
+    if (decision?.state === "APPROVED" && decision.commitId === head && !withdrawn.has(decision.id)) {
       await this.ctx.storage.delete("withdrawn");
       await this.noticeApproval(fx, key, { approved: head });
       return undefined;

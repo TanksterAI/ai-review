@@ -69,6 +69,24 @@ test("the App counts every request it sends to GitHub (Workers Free allows 50 an
   assert.ok(gh.calls.length >= 2, "the installation lookup and the token");
 });
 
+test("each scope counts only its own requests, sharing the App's tokens", async () => {
+  // One App client per isolate is shared by every Durable Object in it; the
+  // 50 a Worker may send are per invocation, so each counts its own.
+  const gh = fakeGithub();
+  const app = createGithubApp({ appId: 1, privateKeyPem: privateKey, fetcher: gh.fetcher, now: () => NOW });
+  const a = app.scope();
+  const b = app.scope();
+  await a.installationToken(["browser-relay"], { contents: "read" });
+  const first = gh.calls.length;
+  assert.equal(a.subrequests(), first);
+  assert.equal(b.subrequests(), 0, "another scope's requests are not counted");
+  await b.installationToken(["browser-relay"], { contents: "read" }); // the shared cache
+  assert.equal(gh.calls.length, first, "the token is shared");
+  await b.call("GET", "/repos/TanksterAI/browser-relay", { token: "t" }).catch(() => {}); // sent, whatever the answer
+  assert.equal(b.subrequests(), 1);
+  assert.equal(a.subrequests(), first);
+});
+
 test("a fresh token is minted every time and never cached or served from the cache", async () => {
   // Two runs on one repository: the first revokes its token when it ends, so
   // the second must never be handed the same one.

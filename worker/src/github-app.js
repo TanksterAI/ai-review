@@ -95,13 +95,7 @@ export function createGithubApp({ appId, privateKeyPem, fetcher = fetch, now = (
     return token;
   }
 
-  // Requests sent so far (Workers Free allows 50 an invocation); a caller
-  // takes the difference across its own work.
-  let sent = 0;
-  const subrequests = () => sent;
-
-  async function call(method, path, { token, body } = {}) {
-    sent++;
+  async function send(method, path, { token, body } = {}) {
     const res = await fetcher(`${API}${path}`, {
       method,
       headers: {
@@ -117,28 +111,39 @@ export function createGithubApp({ appId, privateKeyPem, fetcher = fetch, now = (
     return res.status === 204 ? null : res.json();
   }
 
-  async function installation() {
-    installationId ??= (await call("GET", `/orgs/${org}/installation`, { token: await appJwt() })).id;
-    return installationId;
-  }
+  // A scope counts the requests sent through it (Workers Free allows 50 an
+  // invocation, and one client serves every Durable Object in the isolate),
+  // sharing the key, the JWT, the installation and the tokens.
+  function scope() {
+    let sent = 0;
+    const subrequests = () => sent;
+    const call = (method, path, opts) => { sent++; return send(method, path, opts); };
 
-  // repos: bare repository names in the org. permissions: e.g. {contents: "read"}.
-  // fresh: mint a new token and keep it out of the cache (see the top).
-  async function installationToken(repos, permissions, { fresh = false } = {}) {
-    const names = [...new Set(repos)].sort();
-    if (!names.length || names.some((r) => !/^[A-Za-z0-9._-]+$/.test(r))) {
-      throw new GithubAppError("installation tokens are only minted for named repositories");
+    async function installation() {
+      installationId ??= (await call("GET", `/orgs/${org}/installation`, { token: await appJwt() })).id;
+      return installationId;
     }
-    const k = `${names.join(",")}|${JSON.stringify(Object.entries(permissions).sort())}`;
-    const hit = fresh ? null : tokens.get(k);
-    if (hit && hit.expires - 5 * 60_000 > now()) return hit.token;
-    const out = await call("POST", `/app/installations/${await installation()}/access_tokens`, {
-      token: await appJwt(),
-      body: { repositories: names, permissions },
-    });
-    if (!fresh) tokens.set(k, { token: out.token, expires: Date.parse(out.expires_at) });
-    return out.token;
+
+    // repos: bare repository names in the org. permissions: e.g. {contents: "read"}.
+    // fresh: mint a new token and keep it out of the cache (see the top).
+    async function installationToken(repos, permissions, { fresh = false } = {}) {
+      const names = [...new Set(repos)].sort();
+      if (!names.length || names.some((r) => !/^[A-Za-z0-9._-]+$/.test(r))) {
+        throw new GithubAppError("installation tokens are only minted for named repositories");
+      }
+      const k = `${names.join(",")}|${JSON.stringify(Object.entries(permissions).sort())}`;
+      const hit = fresh ? null : tokens.get(k);
+      if (hit && hit.expires - 5 * 60_000 > now()) return hit.token;
+      const out = await call("POST", `/app/installations/${await installation()}/access_tokens`, {
+        token: await appJwt(),
+        body: { repositories: names, permissions },
+      });
+      if (!fresh) tokens.set(k, { token: out.token, expires: Date.parse(out.expires_at) });
+      return out.token;
+    }
+
+    return { appJwt, installation, installationToken, call, subrequests };
   }
 
-  return { appJwt, installation, installationToken, call, subrequests };
+  return { ...scope(), scope };
 }

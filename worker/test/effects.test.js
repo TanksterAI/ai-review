@@ -267,6 +267,15 @@ test("effects report the App's request count, or none when the App does not coun
   n = 7;
   assert.equal(fx.subrequests(), 7);
   assert.equal(createEffects({}, { app: fakeApp() }).subrequests(), 0);
+  // An App with scopes: each set of effects counts its own requests only.
+  let made = 0;
+  const scoped = { ...fakeApp(), scope() { made++; let m = 0; return { ...fakeApp(), call: async () => { m++; return {}; }, subrequests: () => m }; } };
+  const one = createEffects({}, { app: scoped });
+  const two = createEffects({}, { app: scoped });
+  await one.app.call("GET", "/x");
+  assert.equal(made, 2);
+  assert.equal(one.subrequests(), 1);
+  assert.equal(two.subrequests(), 0);
 });
 
 test("reviewDecision: every standing approval of the App's, and a list too long to read whole is marked truncated", async () => {
