@@ -1064,7 +1064,7 @@ test("context: REVIEW_CONTEXT=off reads nothing; a GitHub client without the rea
   const off = setup({ github: withContext({ conversation: async () => { read++; return conversation(); } }), env: { REVIEW_CONTEXT: "off" } });
   await runAll(off);
   assert.equal(read, 0);
-  for (const c of off.models.calls.filter((x) => x.text)) assert.doesNotMatch(c.text, /OTHER PEOPLE AND BOTS ON THIS PULL REQUEST/);
+  for (const c of off.models.calls.filter((x) => x.text)) assert.doesNotMatch(c.text, /OTHER PEOPLE AND BOTS/);
   const none = setup({ github: fakeGithub({ files: CTX_FILES }) });
   await runAll(none);
   assert.equal(none.done.length, 1);
