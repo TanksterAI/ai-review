@@ -396,15 +396,19 @@ test("healthz shows the latest shadow evaluation when there is one, and nothing 
   assert.deepEqual(body.eval, { at: "2026-11-23T01:00:00.000Z", gate: 0.95, min_judged: 20, cases: 14, demoted: ["gemini:g"], pairs: [{ pair: "gemini:g>gemini:h", status: "fail", precision: 0.9, recall: 0.75, judged: 30 }] });
 });
 
-test("the Cron Trigger wakes the evaluation, and a failure there is logged, not thrown", async () => {
-  const waits = [];
+test("the benchmark's cron starts the evaluation once a day at 01:53 UTC, and a failure there is logged, not thrown", async () => {
+  const mk = (started) => ({ EVAL_STATE: { idFromName: (n) => n, get: () => ({ fetch: async (_u, init) => { started.push(JSON.parse(init.body)); return new Response(JSON.stringify({ started: true })); } }) } });
+  const run = async (event, env) => { const waits = []; await worker.scheduled(event, env, { waitUntil: (p) => waits.push(p) }); await Promise.all(waits); };
   const started = [];
-  const ctx = { waitUntil: (p) => waits.push(p) };
-  await worker.scheduled({ cron: "0 1 * * *" }, { EVAL_STATE: { idFromName: (n) => n, get: () => ({ fetch: async (_u, init) => { started.push(JSON.parse(init.body)); return new Response(JSON.stringify({ started: true })); } }) } }, ctx);
-  await Promise.all(waits);
+  await run({ cron: "53 * * * *", scheduledTime: Date.UTC(2026, 10, 24, 1, 53) }, mk(started));
   assert.deepEqual(started, [{ op: "start" }]);
+  // Any other hour of the benchmark's cron, and the sweep's cron at 01:23, start nothing.
+  const other = [];
+  await run({ cron: "53 * * * *", scheduledTime: Date.UTC(2026, 10, 24, 2, 53) }, mk(other));
+  await run({ cron: "23 * * * *", scheduledTime: Date.UTC(2026, 10, 24, 1, 23) }, mk(other));
+  assert.deepEqual(other, []);
   const broken = [];
-  await worker.scheduled({ cron: "0 1 * * *" }, { EVAL_STATE: { idFromName: () => { throw new Error("no object"); }, get: () => ({}) } }, { waitUntil: (p) => broken.push(p) });
+  await worker.scheduled({ cron: "53 * * * *", scheduledTime: Date.UTC(2026, 10, 24, 1, 53) }, { EVAL_STATE: { idFromName: () => { throw new Error("no object"); }, get: () => ({}) } }, { waitUntil: (p) => broken.push(p) });
   await assert.doesNotReject(Promise.all(broken));
 });
 
