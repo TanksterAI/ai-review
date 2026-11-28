@@ -129,11 +129,13 @@ export function createEffects(env, deps = {}) {
     async installedRepos() {
       const token = await app.installationTokenAll(SWEEP_PERMS);
       const out = [];
+      out.complete = true;
       for (let page = 1; page <= 3; page++) {
         const r = await app.call("GET", `/installation/repositories?per_page=100&page=${page}`, { token });
         const list = Array.isArray(r?.repositories) ? r.repositories : [];
         for (const x of list) if (!x.archived && !x.disabled && typeof x.full_name === "string") out.push({ full: x.full_name, name: x.name, private: Boolean(x.private) });
         if (list.length < 100) break;
+        if (page === 3) out.complete = false;
       }
       return out;
     },
@@ -141,12 +143,15 @@ export function createEffects(env, deps = {}) {
     async openPulls(repoFull) {
       const token = await app.installationTokenAll(SWEEP_PERMS);
       const list = await app.call("GET", `/repos/${repoFull}/pulls?state=open&per_page=100`, { token });
-      return (Array.isArray(list) ? list : []).map((x) => ({
+      const rows = Array.isArray(list) ? list : [];
+      const mapped = rows.map((x) => ({
         number: x.number, draft: Boolean(x.draft),
         head: { sha: x.head?.sha, ref: x.head?.ref, repo: x.head?.repo?.full_name ?? null },
         baseSha: x.base?.sha, baseRef: x.base?.ref,
         author: { login: String(x.user?.login ?? ""), association: String(x.author_association ?? "NONE"), bot: x.user?.type === "Bot" },
       }));
+      mapped.complete = rows.length < 100;
+      return mapped;
     },
 
     // Read-only, for the runner's clone: contents and pull requests of one repo.

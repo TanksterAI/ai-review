@@ -470,7 +470,9 @@ export default {
       try {
         const app = await appConfig(env);
         if (!app?.appId) return;
-        await sweep(env, { effects: createEffects(env, { config: app }), ask: (key, msg) => askPr(env, key, msg), log });
+        const out = await sweep(env, { effects: createEffects(env, { config: app }), ask: (key, msg) => askPr(env, key, msg), log });
+        // Counts only reach Sentry (report.js never sends a message); names stay in KV and the logs.
+        if (out.errors.length) await report(env, new Error(`sweep: ${out.errors.length} errors`), "sweep");
       } catch (e) {
         await report(env, e, "sweep");
       }

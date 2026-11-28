@@ -20,6 +20,8 @@ import { prKey } from "./webhook.js";
 
 export const REPOS_PER_TICK = 30;
 export const MAX_REPLAYS = 10;
+export const MAX_PEEKS = 100;
+const MARK_TTL_S = 24 * 3600;
 const SIX_HOURS = 6 * 60 * 60_000;
 const CURSOR = "sweep:cursor";
 const LAST = "sweep:last";
@@ -61,11 +63,16 @@ export async function sweep(env, { effects, ask, now = () => Date.now(), log = (
     log({ ev: "sweep", ...summary });
     return summary;
   }
+  if (repos.complete === false) summary.complete = false;
   repos.sort((a, b) => a.full.localeCompare(b.full));
   const cursor = Math.max(0, Number(await env.LEDGER.get(CURSOR)) || 0) % Math.max(1, repos.length);
   const take = Math.min(REPOS_PER_TICK, repos.length);
   const batch = Array.from({ length: take }, (_, i) => repos[(cursor + i) % repos.length]);
-  summary.complete = take === repos.length;
+  if (take < repos.length) summary.complete = false;
+  // Moved on before the work, so a tick that dies part way (a CPU limit, a crash)
+  // does not pin the same first repositories every hour.
+  await env.LEDGER.put(CURSOR, String((cursor + take) % Math.max(1, repos.length)));
+  let peeks = 0;
 
   for (const repo of batch) {
     summary.repos += 1;
@@ -76,33 +83,41 @@ export async function sweep(env, { effects, ask, now = () => Date.now(), log = (
       summary.errors.push(`${repo.full}: ${String(e?.message ?? e).slice(0, 120)}`);
       continue;
     }
+    if (pulls.complete === false) summary.complete = false;
     for (const pull of pulls) {
       summary.prs += 1;
       const sha = pull.head?.sha;
       if (!/^[0-9a-f]{40}$/.test(String(sha)) || pull.draft) { summary.skipped += 1; continue; }
-      if (summary.replayed.length >= MAX_REPLAYS) { summary.complete = false; continue; }
+      if (summary.replayed.length >= MAX_REPLAYS || peeks >= MAX_PEEKS) { summary.complete = false; continue; }
+      // Replayed in the last day already: the pull request's object decided then
+      // (a fork waiting for a writer, a base branch not reviewed, a review that
+      // gave up), and asking again every few hours would only repeat it.
+      const mark = `sweep:seen:${repo.full}#${pull.number}:${sha}`;
+      if (await env.LEDGER.get(mark)) { summary.skipped += 1; continue; }
       let seen;
+      peeks += 1;
       try {
         seen = await ask(prKey(repo.full, pull.number), { op: "peek" });
       } catch (e) {
         summary.errors.push(`${repo.full}#${pull.number}: ${String(e?.message ?? e).slice(0, 120)}`);
         continue;
       }
-      // Reviewed, attempted, paused or already on its way: nothing is lost.
-      if (seen.paused || (seen.busy && !seen.closed) || sha === seen.reviewed || sha === seen.attempted) { summary.skipped += 1; continue; }
+      // Reviewed, attempted or already on its way: nothing is lost. A paused pull
+      // request is replayed: the object itself sets its pending status.
+      if ((seen.busy && !seen.closed) || sha === seen.reviewed || sha === seen.attempted) { summary.skipped += 1; continue; }
       try {
         await ask(prKey(repo.full, pull.number), {
           op: "event",
           delivery: `sweep:${repo.full}#${pull.number}:${sha}:${Math.floor(started / SIX_HOURS)}`,
           ev: replayEvent(repo, pull, env.OWNER_ID, seen.closed),
         });
+        await env.LEDGER.put(mark, "1", { expirationTtl: MARK_TTL_S });
         summary.replayed.push(`${repo.full}#${pull.number}@${sha.slice(0, 7)}`);
       } catch (e) {
         summary.errors.push(`${repo.full}#${pull.number}: ${String(e?.message ?? e).slice(0, 120)}`);
       }
     }
   }
-  await env.LEDGER.put(CURSOR, String((cursor + take) % Math.max(1, repos.length)));
   await save(env, summary);
   log({ ev: "sweep", repos: summary.repos, prs: summary.prs, replayed: summary.replayed.length, errors: summary.errors.length, complete: summary.complete });
   return summary;

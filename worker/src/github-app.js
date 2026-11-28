@@ -138,6 +138,8 @@ export function createGithubApp({ appId, privateKeyPem, fetcher = fetch, now = (
   // (read-only) permissions: for listing what is installed and which pull
   // requests are open. Never used to write; cached like the others.
   async function installationTokenAll(permissions) {
+    // Installation-wide tokens are for reading only.
+    if (Object.values(permissions).some((v) => v !== "read")) throw new Error("installationTokenAll is read-only");
     const k = `*|${JSON.stringify(Object.entries(permissions).sort())}`;
     const hit = tokens.get(k);
     if (hit && hit.expires - 5 * 60_000 > now()) return hit.token;

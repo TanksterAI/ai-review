@@ -45,20 +45,19 @@ test("sweep replays an open pull request whose head was never seen, once", async
   assert.equal(JSON.stringify(shown).includes("TanksterAI"), false, "no repository name on the public health page");
 });
 
-test("sweep leaves alone what is reviewed, attempted, busy, paused or a draft", async () => {
+test("sweep leaves alone what is reviewed, attempted, busy or a draft", async () => {
   const key = (n) => `TanksterAI/r#${n}`;
   const r = rig({
-    pulls: { "TanksterAI/r": [pull(1, SHA(1)), pull(2, SHA(2)), pull(3, SHA(3)), pull(4, SHA(4)), pull(5, SHA(5), { draft: true })] },
+    pulls: { "TanksterAI/r": [pull(1, SHA(1)), pull(2, SHA(2)), pull(3, SHA(3)), pull(4, SHA(4), { draft: true })] },
     peeks: {
       [key(1)]: { reviewed: SHA(1), attempted: SHA(1), closed: false, paused: false, busy: false },
       [key(2)]: { reviewed: null, attempted: SHA(2), closed: false, paused: false, busy: false },
       [key(3)]: { reviewed: null, attempted: null, closed: false, paused: false, busy: true },
-      [key(4)]: { reviewed: null, attempted: null, closed: false, paused: true, busy: false },
     },
   });
   const out = await sweep(r.env, r.deps);
   assert.deepEqual(out.replayed, []);
-  assert.equal(out.skipped, 5);
+  assert.equal(out.skipped, 4);
   assert.equal(r.asked.some(([, m]) => m.op === "event"), false);
 });
 
@@ -111,4 +110,35 @@ test("replayEvent has the shape the webhook normaliser makes, and marks a fork",
   const ev = replayEvent(repo("r"), pull(3, SHA(3), { head: { sha: SHA(3), ref: "x", repo: "someone/r" } }), OWNER_ID, false);
   assert.equal(ev.fork, true);
   assert.deepEqual(Object.keys(ev).sort(), ["action", "author", "baseRef", "baseSha", "before", "draft", "fork", "head", "kind", "pr", "repo", "sender"]);
+});
+
+test("a paused pull request is replayed so its object can set the pending status", async () => {
+  const r = rig({
+    pulls: { "TanksterAI/r": [pull(1, SHA(1))] },
+    peeks: { "TanksterAI/r#1": { reviewed: null, attempted: null, closed: false, paused: true, busy: false } },
+  });
+  assert.equal((await sweep(r.env, r.deps)).replayed.length, 1);
+});
+
+test("a head replayed in the last day is not replayed again, and does not use a replay slot", async () => {
+  const r = rig({ pulls: { "TanksterAI/r": [pull(1, SHA(1))] } });
+  assert.equal((await sweep(r.env, r.deps)).replayed.length, 1);
+  const again = await sweep(r.env, { ...r.deps, now: () => NOW + 7 * 3600_000 });
+  assert.equal(again.replayed.length, 0);
+  assert.equal(again.skipped, 1);
+});
+
+test("the cursor moves on before the work, so a tick that dies cannot pin the same repositories", async () => {
+  const repos = Array.from({ length: REPOS_PER_TICK + 5 }, (_, i) => repo(`r${String(i).padStart(2, "0")}`));
+  const r = rig({ repos });
+  r.deps.effects.openPulls = async () => { throw Object.assign(new Error("die"), { fatal: true }); };
+  r.deps.ask = async () => { throw new Error("die"); };
+  await sweep(r.env, r.deps);
+  assert.equal(await r.env.LEDGER.get("sweep:cursor"), String(REPOS_PER_TICK));
+});
+
+test("an incomplete repository or pull request list marks the tick incomplete", async () => {
+  const repos = Object.assign([repo("r")], { complete: false });
+  const r = rig({ repos });
+  assert.equal((await sweep(r.env, r.deps)).complete, false);
 });

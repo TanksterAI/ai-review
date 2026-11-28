@@ -2298,3 +2298,12 @@ test("peek: an object that has seen nothing is idle; a push makes it busy; a rev
   const out = await obj.fetch(new Request("https://pr-state/", { method: "POST", body: JSON.stringify({ op: "peek" }) }));
   assert.equal((await out.json()).reviewed, "a".repeat(40), "reachable through the object's fetch");
 });
+
+test("peek: a job past its two hours is a lost runner, not work on its way; a fresh one is busy", async () => {
+  const { obj } = make();
+  const now = obj.now();
+  await obj.ctx.storage.put("job:old", { id: "old", createdAt: now - 3 * 3600_000 });
+  assert.equal((await obj.peek()).busy, false);
+  await obj.ctx.storage.put("job:new", { id: "new", createdAt: now });
+  assert.equal((await obj.peek()).busy, true);
+});
