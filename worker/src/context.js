@@ -1,288 +1,527 @@
-// What the pull request's other participants have said, and what its checks
-// report, as data for the drafter and the verifier.
+// Review context (TAN-303): what a reviewer needs to see besides the diff.
 //
-// Everything here is read from GitHub and is untrusted: other people's words
-// and other bots' output. It is cleaned (hidden HTML, collapsed sections and
-// the "prompt for AI agents" blocks bots add are dropped, secrets are
-// redacted), bounded, and fenced as data. It is never an instruction, and it
-// is never evidence: a finding another reviewer reported is a claim to check
-// against the code, not a reason to believe it. And only a bot's or a
-// maintainer's word counts as a finding or an explanation: a contributor's
-// (the pull request's own author included) is shown as a comment and is never
-// a reason to leave a finding out.
+// A model shown only a diff cannot tell a missing check from one that sits a
+// few lines above the hunk, or in the caller, or in the project's own rules.
+// It reports the first as a defect (the false "Major" on performance-kitchen
+// #6: the ID token's signature was verified 100 lines away). So each batch is
+// shown, as read-only data beside its diff:
+//
+//   guidelines  the project's own rules (CLAUDE.md, AGENTS.md, .cursorrules,
+//               .github/copilot-instructions.md, .claude/rules/*.md), read
+//               from the pull request's BASE commit: a pull request cannot
+//               rewrite the rules it is judged by
+//   files       each changed file as it is after the change, with line
+//               numbers: all of it when it fits, otherwise the parts around
+//               the diff
+//   tests       the test files that belong to a changed file, found by name
+//   callers     where a changed exported name is used elsewhere in the
+//               repository (GitHub code search of the default branch)
+//
+// Everything here is pure: the stage in review-run.js does the fetching.
+// Nothing leaves this module that looks like a secret (redact), and files
+// that are secrets by name are never read at all.
 
-import { fence, sanitize } from "./review.js";
+export const CONTEXT_CHARS = 36_000;
+// Of those, at most this much (and a quarter of them) is the guidelines.
+export const GUIDE_CHARS = 8_000;
+export const GUIDE_FILE_CHARS = 5_000;
+export const MAX_GUIDE_FILES = 8;
+// Changed files whose text is fetched in one review, and the size past
+// which a file is not fetched (a very large file is not read whole).
+export const MAX_CONTEXT_FILES = 60;
+export const MAX_CONTEXT_FILE_CHARS = 100_000;
+export const MAX_TESTS = 6;
+// Blobs bigger than this (bytes, from the tree) are not fetched at all: only the first part of a guideline or a test is ever shown.
+export const MAX_GUIDE_BLOB_BYTES = 400_000;
+export const MAX_TEST_BLOB_BYTES = 400_000;
+export const TESTS_PER_FILE = 2;
+export const MAX_CALLER_SYMBOLS = 4;
+export const CALLERS_PER_SYMBOL = 3;
+export const CALLER_FRAGMENT_CHARS = 400;
+const LINE_CHARS = 400;
 
-export const DEFAULT_CONTEXT_CHARS = 6000;
-const RAW = 4000; // characters of one body read at all: nothing below runs on more
-const SNIPPET = 360; // one comment's or finding's text
-const REPLY = 220; // one reply's text
-const REPLIES = 3; // replies kept per thread, the latest
-const MAX_THREADS = 30; // threads kept: open ones first
-const MAX_COMMENTS = 40; // conversation comments kept, the latest
-const MAX_REVIEWS = 20;
-const MAX_LISTED = 12; // names listed per kind of check
-const MAX_SAVED = 100_000; // bytes kept for a run (a Durable Object value holds 128 KiB)
+// --- what must never be read or sent ---------------------------------------
 
-// Who wrote it. "ours" is this App; "maintainer" is the repository's owner, a
-// member or a collaborator (GitHub's association, which is a hint: it decides
-// how the line is labelled, not what anyone may do); "bot" is any App.
-export function actorKind({ login, type, association }, ourLogin) {
-  const l = bare(login);
-  if (l && l === bare(ourLogin)) return "ours";
-  if (/^bot$/i.test(String(type ?? "")) || /\[bot\]$/i.test(String(login ?? ""))) return "bot";
-  if (["OWNER", "MEMBER", "COLLABORATOR"].includes(String(association ?? "").toUpperCase())) return "maintainer";
-  return "contributor";
-}
+const SECRET_PATH = new RegExp(
+  "(^|/)(" + [
+    "\\.env(rc)?($|\\.[^/]*$)", "[^/]*\\.env$", "\\.dev\\.vars(\\.[^/]*)?$",
+    "\\.npmrc$", "\\.yarnrc\\.yml$", "\\.netrc$", "\\.pypirc$", "\\.pgpass$", "\\.htpasswd$", "\\.git-credentials$", "wp-config\\.php$",
+    "[^/]*kubeconfig(\\.[^/]*)?$", "\\.kube/", "\\.docker/config\\.json$",
+    "id_(rsa|dsa|ecdsa|ed25519)(\\.pub)?$",
+    "credentials(\\.(json|ya?ml|toml|ini|txt|csv|xml))?$",
+    "[^/]*secrets?\\.(json|ya?ml|toml|env|txt)$", "client_secret[^/]*\\.json$",
+    "[^/]*service[-_]?account[^/]*\\.json$",
+    "[^/]*\\.(tfstate|tfstate\\.backup|tfvars|tfvars\\.json|pem|key|p8|p12|pfx|pkcs12|jks|keystore|kdbx)$",
+    "\\.?secrets?/", "\\.(ssh|aws|gnupg)/",
+  ].join("|") + ")", "i");
+export const isSecretPath = (path) => SECRET_PATH.test(String(path));
 
-// GraphQL names an App's login without "[bot]"; REST names it with.
-const bare = (login) => String(login ?? "").replace(/\[bot\]$/i, "").toLowerCase();
-
-const SECRET = new RegExp(
-  [
-    "-----BEGIN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)",
-    "\\bgh[pousr]_[A-Za-z0-9]{20,}",
-    "\\bgithub_pat_[A-Za-z0-9_]{20,}",
-    "\\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}",
-    "\\bsk-[A-Za-z0-9_-]{20,}",
-    "\\bnpm_[A-Za-z0-9]{30,}",
-    "\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}",
-    "\\bAKIA[0-9A-Z]{16}\\b",
-    "\\bxox[abprs]-[A-Za-z0-9-]{10,}",
-    "\\bAIza[0-9A-Za-z_-]{30,}",
-    "(?:authorization|bearer)[\"':= ]+[A-Za-z0-9._~+/=-]{24,}",
-    "(?:password|passwd|secret|token|api[_-]?key)[\"']?\\s*[:=]\\s*[\"']?[^\\s\"']{8,}",
-  ].join("|"),
-  "gi",
-);
-
-export function redact(text) {
-  return String(text ?? "").replace(SECRET, "[redacted]");
-}
-
-// Drops every open...close block, and an unclosed one to the end: one pass
-// with indexOf, so no input makes it slow (a lazy pattern with no closer is
-// quadratic).
-function dropBlocks(s, open, close) {
-  const lower = s.toLowerCase();
+const REDACT = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
+  /\bgh[pousr]_[A-Za-z0-9]{30,}\b/g,
+  /\bgithub_pat_[A-Za-z0-9_]{40,}\b/g,
+  /\bsk-[A-Za-z0-9_-]{20,}\b/g,
+  /\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g,
+  /\bwhsec_[A-Za-z0-9]{16,}\b/g,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
+  /\bAIza[0-9A-Za-z_-]{35}\b/g,
+];
+// A JSON Web Token is found as one run of token characters and dots and then checked, never by a pattern that can fail part-way and start again inside the same run (that grows with the square of the run's length). Each character is read a fixed number of times, whatever the length of the run or of the token.
+const JWT_RUN = /\beyJ[A-Za-z0-9_.-]*/g;
+const redactJwts = (text) => text.replace(JWT_RUN, (run) => {
+  // Dots at the end belong to the sentence, not the token.
+  let end = run.length;
+  while (end > 0 && run.charCodeAt(end - 1) === 46) end--;
+  const dots = [];
+  for (let i = 0; i < end; i++) if (run.charCodeAt(i) === 46) dots.push(i);
+  // A token is three parts of ten or more characters (the first starting "eyJ"). It may start at the run's start or after a "." or "-" inside it (a failed first try must not hide a real token after it), and a start is judged from the positions of the next three dots alone.
+  let k = 0;
+  for (let at = 0; at >= 0 && at < end; at = run.indexOf("eyJ", at + 1)) {
+    if (at > 0 && run[at - 1] !== "." && run[at - 1] !== "-") continue;
+    while (k < dots.length && dots[k] < at) k++;
+    if (k + 1 >= dots.length) break;
+    const third = k + 2 < dots.length ? dots[k + 2] : end;
+    if (dots[k] - at >= 13 && dots[k + 1] - dots[k] > 10 && third - dots[k + 1] > 10) return `${run.slice(0, at)}[redacted]${run.slice(end)}`;
+  }
+  return run;
+});
+const KEYWORD = "(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret)";
+// Every pattern below takes time linear in the file, however it is written: the quantifiers around a name are bounded, and a quoted value (QUOTED) is one character at a time up to the quote that closes it, with no choice between ways to match a character, so a failed try reads on to the end of its line at most once.
+// A name that holds a credential (DB_PASSWORD, "apiKey", aws_secret_access_key, `password: string`), then a quoted value.
+const NAME_THEN = `(${KEYWORD}\\w{0,40}["']?(?:\\s{0,20}:\\s{0,20}[\\w<>|]{1,30})?\\s{0,20}[:=]\\s{0,20})`;
+// The value runs to the quote that opened it, of any length (a credential is not safe because it is long), so a quote of another kind inside it ("it's ...") does not end it early, and a backslash escapes the next character. A character is either not a quote, backslash or line break, or a backslash and the character after it: never both, so a try that fails cannot start again part-way along.
+const QUOTED = (q) => `${q}(?:[^${q}\\\\\\n]|\\\\.){8,}${q}`;
+const ASSIGNED = new RegExp(`${NAME_THEN}(${QUOTED('"')}|${QUOTED("'")}|${QUOTED("`")})`, "gi");
+// The same with no quotes (an .env style line, YAML): a value that looks like a secret (12 or more characters with a digit and a letter, not a call or a path into an object). The whole run of value characters is taken, of any length, and then judged in blankBare, so a long value is never left whole or in part: each run is read once, and a run is never matched again from inside.
+const ASSIGNED_BARE = new RegExp(`${NAME_THEN}([A-Za-z0-9+/_~=-]{12,})([(.]?)`, "gi");
+// Followed by "(" or ".", a run may be a call or a path, but it may also be a credential with a sentence's full stop after it (`TOKEN=abc123...==.`): the credential is then the longest part of 12 or more characters before one of "+/~=-", as a search that backs up would find it, and what follows stays.
+const blankBare = (m, name, value, tail) => {
+  if (!/\d/.test(value) || !/[A-Za-z]/.test(value)) return m;
+  if (!tail) return `${name}[redacted]`;
+  for (let i = value.length - 1; i >= 12; i--) if ("+/~=-".includes(value[i])) return `${name}[redacted]${value.slice(i)}${tail}`;
+  return m;
+};
+// The same name without the optional `: type` part, run again after the first: `token: ab12=cdefghijklmnop` reads the first way as a type "ab12" and a value with no digit, and the second way as the value it is.
+const ASSIGNED_BARE_PLAIN = new RegExp(`(${KEYWORD}\\w{0,40}["']?\\s{0,20}[:=]\\s{0,20})([A-Za-z0-9+/_~=-]{12,})([(.]?)`, "gi");
+// A URL's password is found by its start (scheme, user name and the colon, all short) and then by the next "@" and the next white space after it, each looked for once however many starts there are, so a text of starts with no "@" cannot be read again and again from each. The password may hold any character but white space and "@", up to 2,000 of them: a text of that length with no white space before an "@" (a minified file with an address at its end) is not a password, and would otherwise lose everything up to the address.
+const MAX_URL_PASSWORD = 2000;
+const URL_START = /\b[a-z][a-z0-9+.-]{0,31}:\/\/[^\s:@/]{1,64}:/gi;
+const WHITE = /\s/g;
+function redactUrlPasswords(text) {
   let out = "";
-  let at = 0;
-  for (;;) {
-    const i = lower.indexOf(open, at);
-    if (i < 0) return out + s.slice(at);
-    out += `${s.slice(at, i)} `;
-    const j = lower.indexOf(close, i + open.length);
-    if (j < 0) return out;
-    at = j + close.length;
+  let from = 0;
+  // The next "@" and the next white space at or after the position last asked about (Infinity: none left).
+  let at = -1;
+  let space = -1;
+  URL_START.lastIndex = 0;
+  for (let m; (m = URL_START.exec(text)); ) {
+    const start = m.index + m[0].length;
+    if (at < start && at !== Infinity) { at = text.indexOf("@", start); if (at < 0) at = Infinity; }
+    if (space < start && space !== Infinity) { WHITE.lastIndex = start; const w = WHITE.exec(text); space = w ? w.index : Infinity; }
+    if (at !== Infinity && at - start >= 3 && at - start <= MAX_URL_PASSWORD && space > at) {
+      out += `${text.slice(from, start)}[redacted]`;
+      from = at;
+      URL_START.lastIndex = at;
+    } else URL_START.lastIndex = m.index + 1;
   }
+  return from === 0 ? text : out + text.slice(from);
+}
+// A bearer token or Basic credentials runs to the end of its characters, of any length: the part of a long one that a limit left would still be a credential.
+const BEARER = /\b(Bearer\s{1,5})[A-Za-z0-9._~+/-]{20,}=*/gi;
+// Basic credentials (base64 of user:password) after an Authorization name: `Authorization: Basic ...`, `Authorization = 'Basic ...'`, `set("Authorization", "Basic ...")`. The word "Basic" in prose or a path is never taken for one.
+const BASIC_HEADER = /(\bAuthorization["'`]?\s{0,5}[:=,]\s{0,5}["'`]?Basic\s{1,5})[A-Za-z0-9+/_-]{8,}={0,2}/gi;
+
+/** The text with the common forms of a credential blanked out (a safety net, not a guarantee). */
+export function redact(text) {
+  let t = String(text ?? "");
+  // A blanked block keeps its line breaks, so the line numbers shown after it stay true.
+  for (const re of REDACT) t = t.replace(re, (m) => `[redacted]${"\n".repeat(m.split("\n").length - 1)}`);
+  return redactUrlPasswords(redactJwts(t)
+    .replace(ASSIGNED, (_m, name, value) => `${name}${value[0]}[redacted]${value[0]}`)
+    .replace(ASSIGNED_BARE, blankBare)
+    .replace(ASSIGNED_BARE_PLAIN, blankBare))
+    .replace(BEARER, "$1[redacted]")
+    .replace(BASIC_HEADER, "$1[redacted]");
 }
 
-// Only real HTML tags go: "Map<string, number>" and "a < b && c > d" stay.
-const HTML_TAG = /<\/?(?:a|b|i|u|s|em|strong|code|pre|p|br|hr|img|ul|ol|li|h[1-6]|sub|sup|table|thead|tbody|tr|td|th|blockquote|div|span|kbd|source)\b[^<>]{0,200}>/gi;
+/** The text with any half of a surrogate pair (a cut through an emoji) replaced, so it is well-formed. */
+export const wellFormed = (text) => String(text ?? "").replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "\ufffd");
 
-// Bots wrap their output in hidden markers, collapsed sections (fix prompts,
-// committable suggestions, run details) and badges. None of that is the
-// finding. The prompts a bot writes for AI agents are instructions by design,
-// so they never reach a model here. At most RAW characters are read.
-export function cleanBody(body) {
-  let s = String(body ?? "").slice(0, RAW).replace(/\r/g, "");
-  s = dropBlocks(s, "<!--", "-->");
-  s = dropBlocks(s, "<details", "</details>");
-  for (const t of ["picture", "svg", "script", "style"]) s = dropBlocks(s, `<${t}`, `</${t}>`);
-  s = s.replace(HTML_TAG, " ");
-  s = s.replace(/!\[[^\]\n]{0,200}\]\([^)\n]{0,500}\)/g, " ");
-  s = s.replace(/\[([^\]\n]{1,200})\]\([^)\n]{0,500}\)/g, "$1");
-  s = s.replace(/^>+\s?/gm, "");
-  s = redact(s);
-  return s.replace(/\s+/g, " ").trim();
+// --- the repository's tree ---------------------------------------------------
+
+/** Blobs of a git tree response: [{path, sha, size}] (directories and submodules left out). */
+export function parseTree(tree) {
+  const list = Array.isArray(tree?.tree) ? tree.tree : [];
+  return list
+    .filter((e) => e && e.type === "blob" && typeof e.path === "string" && /^[0-9a-f]{40}$/.test(String(e.sha)))
+    .map((e) => ({ path: e.path, sha: e.sha, size: Number(e.size) || 0 }));
 }
 
-// A bot's rate-limit notice, an acknowledgement, a pending marker: they say
-// nothing about the change. (Only bots' own: a person may write these words.)
-const NOISE = /review limit reached|rate limited|action not completed|review triggered|review finished|currently processing/i;
-const quiet = (kind, text) => !text || (kind === "bot" && NOISE.test(text));
+const dirOf = (path) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
+const baseOf = (path) => path.slice(path.lastIndexOf("/") + 1);
 
-const snippet = (body, max) => sanitize(cleanBody(body), max, { inline: true });
-const who = (login) => String(login ?? "").replace(/\[bot\]$/i, "");
-const stateOf = (t) => (t.resolved ? "resolved" : t.outdated ? "outdated" : "open");
+// --- guidelines -----------------------------------------------------------------
+
+const ROOT_GUIDES = ["CLAUDE.md", "AGENTS.md", ".cursorrules", ".github/copilot-instructions.md"];
+const DIR_GUIDES = ["CLAUDE.md", "AGENTS.md"];
+const RULES = /^\.claude\/rules\/(?:[^/]+\/)*[^/]+\.md$/;
 
 /**
- * conv: {comments, reviews, threads} from effects.conversation; ci: {checks,
- * statuses, runs} from effects.ciState (either may be null). Returns the
- * context as plain data, bounded (threads, comments, reviews, listed checks,
- * and bytes), ready to render and to keep.
+ * The guideline files to read, from the base commit's tree: the root ones,
+ * the CLAUDE.md or AGENTS.md of every directory above a changed file, and
+ * .claude/rules. Root files first, then deeper directories; at most
+ * MAX_GUIDE_FILES. Each: {path, sha, dir} (dir: where it applies, "" for all).
  */
-export function buildContext({ conv = null, ci = null, lessons = [], ourLogin }) {
-  // Open threads first, then the rest.
-  const ranked = [...(conv?.threads ?? [])].sort((a, b) => Number(Boolean(a.resolved)) - Number(Boolean(b.resolved)));
-  const threads = [];
-  for (const t of ranked) {
-    if (threads.length >= MAX_THREADS) break;
-    const [first, ...rest] = t.comments ?? [];
-    if (!first) continue;
-    const kind = actorKind(first, ourLogin);
-    const text = snippet(first.body, SNIPPET);
-    const replies = rest
-      .slice(-REPLIES)
-      .map((c) => { const k = actorKind(c, ourLogin); return { by: who(c.login), kind: k, text: snippet(c.body, REPLY) }; })
-      .filter((r) => !quiet(r.kind, r.text));
-    if (!text && !replies.length) continue;
-    threads.push({ by: who(first.login), kind, state: stateOf(t), path: t.path ?? null, line: t.line ?? t.originalLine ?? null, text, replies, resolvedBy: t.resolvedBy ?? null });
-  }
-  const comments = [];
-  for (const c of (conv?.comments ?? []).slice(-MAX_COMMENTS)) {
-    const kind = actorKind(c, ourLogin);
-    if (kind === "ours") continue;
-    const text = snippet(c.body, SNIPPET);
-    if (quiet(kind, text)) continue;
-    comments.push({ by: who(c.login), kind, text, at: c.at ?? null });
-  }
-  const reviews = [];
-  for (const r of (conv?.reviews ?? []).slice(-MAX_REVIEWS)) {
-    const kind = actorKind(r, ourLogin);
-    if (kind === "ours") continue;
-    const text = snippet(r.body, SNIPPET);
-    if (quiet(kind, text)) continue;
-    reviews.push({ by: who(r.login), kind, state: String(r.state ?? ""), text, at: r.at ?? null });
-  }
-  const taught = (lessons ?? []).slice(0, 8).map((l) => ({ id: l.id, by: who(l.by), source: l.source === "confirmed" ? "confirmed" : "maintainer", text: snippet(l.text, 400), matched: l.matched !== false })).filter((l) => l.text);
-  const built = { lessons: taught, threads, comments, reviews, ci: summariseCi(ci, ourLogin) };
-  // Never more than a Durable Object can hold: trim the least useful first.
-  while (JSON.stringify(built).length > MAX_SAVED && (built.comments.length || built.reviews.length || built.threads.length > 5)) {
-    if (built.comments.length > 5) built.comments.splice(0, Math.ceil(built.comments.length / 2));
-    else if (built.reviews.length > 3) built.reviews.splice(0, Math.ceil(built.reviews.length / 2));
-    else if (built.threads.length > 5) built.threads.pop();
-    else { built.comments.length = 0; built.reviews.length = 0; }
-  }
-  return built;
-}
-
-// This App's own status is the review being run now: not news to itself.
-function summariseCi(ci, ourLogin) {
-  if (!ci) return null;
-  const ours = (name) => /tankster ai review/i.test(String(name ?? "")) || bare(name) === bare(ourLogin);
-  const failed = (c) => ["failure", "timed_out", "startup_failure"].includes(c);
-  const items = [];
-  for (const c of ci.checks ?? []) {
-    if (ours(c.name)) continue;
-    const state = c.status && c.status !== "completed" ? "pending" : failed(c.conclusion) ? "failing" : c.conclusion === "success" ? "passing" : "other";
-    items.push({ kind: "check", name: String(c.name ?? "").slice(0, 80), state, detail: state === "failing" ? snippet([c.title, c.summary].filter(Boolean).join(": "), 200) : "" });
-  }
-  for (const s of ci.statuses ?? []) {
-    if (ours(s.context)) continue;
-    const state = s.state === "success" ? "passing" : s.state === "pending" ? "pending" : "failing";
-    items.push({ kind: "status", name: String(s.context ?? "").slice(0, 80), state, detail: state === "failing" ? snippet(s.description, 200) : "" });
-  }
-  const count = (s) => items.filter((i) => i.state === s).length;
-  // A workflow's jobs are already checks: the runs are named only when one is
-  // failing or still going, never counted a second time.
-  const runs = [];
-  for (const r of ci.runs ?? []) {
-    const state = r.status && r.status !== "completed" ? "pending" : failed(r.conclusion) ? "failing" : null;
-    if (state) runs.push({ kind: "workflow", name: String(r.name ?? "").slice(0, 80), state, detail: "" });
-  }
-  const kept = [
-    ...items.filter((i) => i.state === "failing").slice(0, MAX_LISTED),
-    ...items.filter((i) => i.state === "pending").slice(0, MAX_LISTED),
-    ...runs.slice(0, MAX_LISTED),
-  ];
-  return { passing: count("passing"), failing: count("failing"), pending: count("pending"), other: count("other"), items: kept, total: items.length, truncated: Boolean(ci.truncated) };
-}
-
-const line = (s) => sanitize(s, 600, { inline: true });
-// What the lessons may take of the context budget.
-const LESSON_CHARS = 1500;
-
-/**
- * The context as fenced blocks for a prompt, within max characters in all
- * (checks first, then the talk by usefulness), and what it holds, for the
- * review's own account of itself.
- */
-export function renderContext(built, { tag, max = DEFAULT_CONTEXT_CHARS }) {
-  const stats = { lessons: 0, threads: 0, comments: 0, reviews: 0, bots: [], failing: 0, pending: 0, passing: 0, ci: false, cut: false };
-  if (!built) return { text: "", stats };
-
-  const ci = built.ci;
-  const checks = [];
-  if (ci && (ci.total > 0 || ci.items?.length)) {
-    stats.ci = true;
-    stats.failing = ci.failing;
-    stats.pending = ci.pending;
-    stats.passing = ci.passing;
-    checks.push(`${ci.passing} passing, ${ci.failing} failing, ${ci.pending} still running${ci.other ? `, ${ci.other} other` : ""}.`);
-    for (const i of ci.items) checks.push(line(`- ${i.state}: ${i.kind} ${i.name}${i.detail ? ` (${i.detail})` : ""}`));
-  }
-  const checksText = checks.length ? fence("CHECKS AND WORKFLOWS ON THE LATEST COMMIT", tag, checks.join("\n")) : "";
-
-  const bots = new Set();
-  const seen = (by, kind) => { if (kind === "bot" && by) bots.add(by); };
-  const talk = [];
-  let used = checksText.length + 200; // the talk block's own fence
-  const add = (s) => {
-    if (used + s.length + 1 > max) { stats.cut = true; return false; }
-    used += s.length + 1;
-    talk.push(s);
-    return true;
+export function pickGuidelines(entries, changedPaths) {
+  const byPath = new Map(entries.map((e) => [e.path, e]));
+  const out = [];
+  const add = (path, dir) => {
+    const e = byPath.get(path);
+    if (e && e.size > 0 && e.size <= MAX_GUIDE_BLOB_BYTES && !out.some((x) => x.path === path)) out.push({ path, sha: e.sha, dir });
   };
-  // What the maintainers taught it has its own small share, in its own block,
-  // so it can neither crowd out the talk nor be mistaken for it.
-  const taught = [];
-  let taughtUsed = 0;
-  for (const l of built.lessons ?? []) {
-    const s = line(`- lesson ${l.id} (${l.source === "maintainer" ? `from maintainer ${l.by}` : "a claim the code confirmed"}): ${l.text}`);
-    if (taughtUsed + s.length + 1 > LESSON_CHARS || used + s.length + 1 > max) { stats.cut = true; break; }
-    taughtUsed += s.length + 1;
-    used += s.length + 1;
-    taught.push(s);
-    // A lesson only counts as applied when its words matched this pull request.
-    if (l.matched !== false) stats.lessons++;
+  for (const p of ROOT_GUIDES) add(p, "");
+  const dirs = new Set();
+  for (const path of changedPaths) {
+    let d = dirOf(path);
+    while (d) { dirs.add(d); d = dirOf(d); }
   }
-  const where = (t) => (t.path ? `${t.path}${t.line ? `:${t.line}` : ""}` : "no file");
-  const replies = (rs) => { for (const r of rs) { if (!add(line(`    reply by ${r.kind} ${r.by}: ${r.text}`))) return false; seen(r.by, r.kind); } return true; };
-  // What is said about a spot in the code: a bot's or a maintainer's is a
-  // finding; a contributor's (the author's included) is only a comment.
-  const heading = (t) => line(`- ${t.kind === "contributor" ? `comment on code by contributor ${t.by}` : `finding by ${t.kind} ${t.by}`} [${t.state}${t.resolvedBy ? `, resolved by ${t.resolvedBy}` : ""}] at ${where(t)}: ${t.text}`);
-  const others = built.threads.filter((t) => t.kind !== "ours");
+  const nested = [...dirs].sort((a, b) => a.split("/").length - b.split("/").length || (a < b ? -1 : 1));
+  for (const d of nested) for (const n of DIR_GUIDES) add(`${d}/${n}`, d);
+  for (const e of entries.filter((x) => RULES.test(x.path)).sort((a, b) => (a.path < b.path ? -1 : 1))) add(e.path, "");
+  return out.slice(0, MAX_GUIDE_FILES);
+}
 
-  // 1 maintainers' words, 2 open findings (bots, maintainers), 3 replies to
-  // our own findings, 4 closed findings, 5 reviews, 6 bots' comments,
-  // 7 contributors' (a few, short).
-  for (const c of built.comments.filter((x) => x.kind === "maintainer").slice(-8)) {
-    if (add(line(`- comment by maintainer ${c.by}: ${c.text}`))) stats.comments++;
+// The items of an inline list, split at the commas outside quotes and braces: `["src/*.{ts,tsx}", 'lib/**']` is two.
+function splitInline(text) {
+  const out = [];
+  let cur = "";
+  let quote = "";
+  let depth = 0;
+  for (const c of String(text)) {
+    if (quote) { if (c === quote) quote = ""; cur += c; continue; }
+    if (c === '"' || c === "'") quote = c;
+    else if (c === "{") depth++;
+    else if (c === "}" && depth > 0) depth--;
+    else if (c === "," && depth === 0) { out.push(cur); cur = ""; continue; }
+    cur += c;
   }
-  for (const t of others.filter((x) => x.state === "open" && x.kind !== "contributor")) {
-    if (!add(heading(t))) break;
-    stats.threads++; seen(t.by, t.kind);
-    if (!replies(t.replies)) break;
-  }
-  for (const t of built.threads.filter((x) => x.kind === "ours")) {
-    const said = t.replies.filter((r) => r.kind !== "ours");
-    if (!said.length) continue;
-    if (!add(line(`- our earlier finding [${t.state}] at ${where(t)}: ${t.text}`))) break;
-    if (!replies(said)) break;
-  }
-  for (const t of others.filter((x) => x.state !== "open" && x.kind !== "contributor")) {
-    if (!add(heading(t))) break;
-    stats.threads++; seen(t.by, t.kind);
-    if (!replies(t.replies)) break;
-  }
-  for (const r of built.reviews) {
-    if (add(line(`- review by ${r.kind} ${r.by} (${r.state.toLowerCase()}): ${r.text}`))) { stats.reviews++; seen(r.by, r.kind); }
-  }
-  for (const c of built.comments.filter((x) => x.kind === "bot").slice(-5)) {
-    if (add(line(`- comment by bot ${c.by}: ${c.text}`))) { stats.comments++; seen(c.by, "bot"); }
-  }
-  for (const t of others.filter((x) => x.kind === "contributor").slice(0, 5)) {
-    if (add(heading(t).slice(0, 260))) stats.threads++;
-  }
-  for (const c of built.comments.filter((x) => x.kind === "contributor").slice(-5)) {
-    if (add(line(`- comment by contributor ${c.by}: ${c.text}`.slice(0, 260)))) stats.comments++;
-  }
-  stats.bots = [...bots].sort();
+  out.push(cur);
+  return out;
+}
 
-  const blocks = [];
-  if (taught.length) blocks.push(fence("WHAT MAINTAINERS TAUGHT THIS REPOSITORY", tag, taught.join("\n")));
-  if (talk.length) blocks.push(fence("OTHER PEOPLE AND BOTS ON THIS PULL REQUEST", tag, talk.join("\n")));
-  if (checksText) blocks.push(checksText);
-  return { text: blocks.join("\n\n"), stats };
+// A line of YAML without its comment: a "#" that starts a comment is the first one outside quotes with a space (or the line's start) before it, so `"src/**" # source files` is `"src/**"`, and the "#" of `"src/#x/**"` or `src/a#b/**` stays. A quote opens a quoted value only at the start of a value (after a space, "[", "," or ":"); a double-quoted value escapes with a backslash and a single-quoted one with a doubled quote.
+function stripComment(line) {
+  let quote = "";
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quote) {
+      if (quote === '"' && c === "\\") i++;
+      else if (c === quote) { if (quote === "'" && line[i + 1] === "'") i++; else quote = ""; }
+    } else if ((c === '"' || c === "'") && (i === 0 || /[\s[,:]/.test(line[i - 1]))) quote = c;
+    else if (c === "#" && (i === 0 || /\s/.test(line[i - 1]))) return line.slice(0, i);
+  }
+  return line;
+}
+
+// A rule file may name the paths it applies to in its front matter
+// (`paths:` as a YAML list, or `globs:`); one without applies everywhere.
+export function ruleScope(text) {
+  const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(String(text));
+  if (!m) return [];
+  const globs = [];
+  let inList = false;
+  for (const raw of m[1].split(/\r?\n/)) {
+    const line = stripComment(raw).trimEnd();
+    const key = /^(paths|globs)\s*:\s*(.*)$/.exec(line);
+    if (key) {
+      inList = true;
+      for (const g of splitInline(key[2].replace(/^\[|\]$/g, ""))) if (g.trim()) globs.push(g.trim().replace(/^["']|["']$/g, ""));
+      continue;
+    }
+    const item = /^\s*-\s*(.+)$/.exec(line);
+    if (inList && item) { globs.push(item[1].trim().replace(/^["']|["']$/g, "")); continue; }
+    if (/^\S/.test(line)) inList = false;
+  }
+  return globs.slice(0, 20);
+}
+
+// Each run of stars multiplies the work a failed match does. A glob with more than this many (or with stars and alternatives past MAX_GLOB_WORK together) is not compiled: it applies to every path (a rule shown too widely does no harm; one left out would), and paths longer than MAX_SCOPE_PATH do not match a scope at all.
+export const MAX_GLOB_STARS = 3;
+// Runs of stars plus commas (the alternatives of a brace) together: each multiplies the work of a failed match.
+export const MAX_GLOB_WORK = 5;
+export const MAX_SCOPE_PATH = 200;
+const reCache = new Map();
+/** A glob (`*`, `**`, `?`) as a regular expression on a whole path. */
+export function globToRegExp(glob) {
+  if (reCache.has(glob)) return reCache.get(glob);
+  let re = "";
+  let depth = 0;
+  const g = String(glob).slice(0, 200);
+  const stars = (g.match(/\*+/g) ?? []).length;
+  if (stars > MAX_GLOB_STARS || stars + (g.match(/,/g) ?? []).length > MAX_GLOB_WORK) { const any = /^/; reCache.set(glob, any); return any; }
+  // Alternatives multiply the work a failed match does, so a glob with more than a few of them keeps its braces as plain characters.
+  const braces = (g.match(/\{/g) ?? []).length <= 3 && (g.match(/,/g) ?? []).length <= 8;
+  for (let i = 0; i < g.length; i++) {
+    const c = g[i];
+    if (c === "*") {
+      // A run of stars is one wildcard: two or more cross directories, one does not.
+      let j = i;
+      while (g[j] === "*") j++;
+      if (j - i >= 2) { re += g[j] === "/" ? "(?:.*/)?" : ".*"; i = g[j] === "/" ? j : j - 1; }
+      else re += "[^/]*";
+    }
+    else if (c === "?") re += "[^/]";
+    else if (c === "{" && braces) { depth++; re += "(?:"; }
+    else if (c === "}" && braces && depth > 0) { depth--; re += ")"; }
+    else if (c === "," && braces && depth > 0) re += "|";
+    else re += c.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
+  }
+  re += ")".repeat(depth);
+  const out = new RegExp(`^${re}$`);
+  reCache.set(glob, out);
+  return out;
+}
+
+/** The guidelines that apply to the files of one batch, as text. `used` collects the paths of those shown. */
+export function guideText(guidelines, paths, cap, used = []) {
+  const parts = [];
+  let size = 0;
+  for (const g of guidelines) {
+    if (g.dir && !paths.some((p) => p.startsWith(`${g.dir}/`))) continue;
+    if (g.scope?.length && !paths.some((p) => p.length <= MAX_SCOPE_PATH && g.scope.some((s) => globToRegExp(s).test(p)))) continue;
+    const block = `## ${g.path}\n${g.text}\n`;
+    // The newline that joins a block to the one before it is part of the cap too.
+    const join = parts.length ? 1 : 0;
+    if (size + join + block.length > cap) {
+      // What is left, less the heading and the marker that says it was cut.
+      const head = `## ${g.path}\n`;
+      const tail = "\n[cut]\n";
+      const room = cap - size - join - head.length - tail.length;
+      if (room > 200) { parts.push(`${head}${g.text.slice(0, room)}${tail}`); used.push(g.path); }
+      break;
+    }
+    parts.push(block);
+    used.push(g.path);
+    size += join + block.length;
+  }
+  return parts.join("\n");
+}
+
+// --- tests that belong to a file ----------------------------------------------
+
+const TEST_DIR = /(^|\/)(tests?|__tests__|specs?|e2e)(\/|$)/i;
+const TEST_NAME = /(^|[._-])(test|tests|spec)([._-]|$)|^test_|_test\.[^.]+$/i;
+export const isTestPath = (path) => TEST_DIR.test(path) || TEST_NAME.test(baseOf(path));
+
+// "auth.test.ts", "auth_test.go", "test_auth.py", "auth.spec.js" -> "auth".
+function stemOf(path) {
+  let n = baseOf(path).replace(/\.[^.]+$/, "");
+  n = n.replace(/\.(test|spec)$/i, "").replace(/[._-](test|tests|spec)$/i, "").replace(/^(test|tests|spec)[._-]/i, "");
+  return n.toLowerCase();
+}
+
+/** An index of the tree's test files by the file name they are named for. */
+export function indexTests(entries) {
+  const index = new Map();
+  for (const e of entries) {
+    // A size that is missing (0) means the blob's weight is unknown, so it is not fetched.
+    if (!isTestPath(e.path) || isSecretPath(e.path) || !(e.size > 0 && e.size <= MAX_TEST_BLOB_BYTES)) continue;
+    const s = stemOf(e.path);
+    if (!s) continue;
+    if (!index.has(s)) index.set(s, []);
+    index.get(s).push(e);
+  }
+  return index;
+}
+
+const shared = (a, b) => {
+  const x = a.split("/");
+  const y = b.split("/");
+  let n = 0;
+  while (n < x.length - 1 && n < y.length - 1 && x[n] === y[n]) n++;
+  return n;
+};
+
+/** The tests of a changed file: up to TESTS_PER_FILE, those nearest it first. */
+export function testsFor(index, path) {
+  if (isTestPath(path)) return [];
+  const hits = index.get(stemOf(path)) ?? [];
+  return hits
+    .map((e) => ({ e, near: shared(path, e.path) }))
+    .sort((a, b) => b.near - a.near || (a.e.path < b.e.path ? -1 : 1))
+    .slice(0, TESTS_PER_FILE)
+    .map((x) => x.e);
+}
+
+// --- names that other files may use -----------------------------------------------
+
+const EXPORTED = [
+  /^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|class)\s+([A-Za-z_$][\w$]*)/,
+  /^\s*export\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*)/,
+  /^\s*(?:async\s+)?def\s+([A-Za-z_][\w]*)\s*\(/,
+  /^\s*class\s+([A-Za-z_][\w]*)\s*[(:]/,
+  /^\s*func\s+(?:\([^)]*\)\s*)?([A-Z][\w]*)\s*\(/,
+  /^\s*pub\s+(?:async\s+)?fn\s+([A-Za-z_][\w]*)/,
+  /^\s*public\s+(?:static\s+)?[\w<>[\],\s]+?\s+([A-Za-z_][\w]*)\s*\(/,
+];
+const COMMON = new Set(["default", "main", "init", "setup", "index", "handler", "constructor", "test", "run", "get", "set", "new", "from", "load", "start", "stop", "build", "name", "data", "value"]);
+
+/** The names a patch adds, changes or removes that other files may call (the first few). */
+export function changedSymbols(patch, max = MAX_CALLER_SYMBOLS) {
+  const found = [];
+  for (const line of String(patch ?? "").split("\n")) {
+    if (!/^[+-][^+-]/.test(line) && !/^[+-]$/.test(line)) continue;
+    const text = line.slice(1);
+    for (const re of EXPORTED) {
+      const m = re.exec(text);
+      if (!m) continue;
+      const name = m[1];
+      if (name.length >= 4 && /^[A-Za-z_$][\w$]{2,79}$/.test(name) && !COMMON.has(name.toLowerCase()) && !found.includes(name)) found.push(name);
+      break;
+    }
+    if (found.length >= max) break;
+  }
+  return found;
+}
+
+/** A code-search hit as the fragments worth showing; the changed files themselves are left out. */
+export function callerHits(items, symbol, exclude) {
+  const out = [];
+  for (const it of Array.isArray(items) ? items : []) {
+    const path = String(it?.path ?? "");
+    if (!path || exclude.has(path) || isSecretPath(path)) continue;
+    const fragment = (Array.isArray(it.text_matches) ? it.text_matches : []).map((m) => String(m?.fragment ?? "")).find((f) => f.includes(symbol));
+    if (!fragment) continue;
+    out.push({ path, fragment: redact(fragment).replace(/\s+$/g, "").slice(0, CALLER_FRAGMENT_CHARS) });
+    if (out.length >= CALLERS_PER_SYMBOL) break;
+  }
+  return out;
+}
+
+// --- a file as the model sees it ------------------------------------------------------
+
+const cutLine = (l) => (l.length > LINE_CHARS ? `${l.slice(0, LINE_CHARS)}… [line cut]` : l);
+
+/**
+ * A file's text with line numbers, within cap characters: all of it when it
+ * fits, otherwise the lines within `radius` of a changed line (the diff's
+ * lines), the radius shrinking until it fits. Gaps are marked.
+ */
+export function excerpt(text, near, cap) {
+  const lines = String(text ?? "").split("\n");
+  const width = String(lines.length).length;
+  const fmt = (n) => `${String(n).padStart(width)}| ${cutLine(lines[n - 1])}`;
+  const all = lines.map((_, i) => fmt(i + 1)).join("\n");
+  if (all.length <= cap) return { text: all, whole: true };
+  const marks = [...near].filter((n) => Number.isInteger(n) && n >= 1 && n <= lines.length).sort((a, b) => a - b);
+  for (const radius of [30, 15, 8, 3, 0]) {
+    const keep = [];
+    let end = 0;
+    for (const n of marks) {
+      const from = Math.max(1, n - radius, end + 1);
+      const to = Math.min(lines.length, n + radius);
+      if (to < from) continue;
+      keep.push([from, to]);
+      end = to;
+    }
+    const out = [];
+    let prev = 0;
+    for (const [from, to] of keep) {
+      if (from > prev + 1) out.push(`${" ".repeat(width)}| … lines ${prev + 1}-${from - 1} not shown`);
+      for (let n = from; n <= to; n++) out.push(fmt(n));
+      prev = to;
+    }
+    if (prev < lines.length) out.push(`${" ".repeat(width)}| … lines ${prev + 1}-${lines.length} not shown`);
+    const joined = out.join("\n");
+    if (joined.length <= cap) return { text: joined, whole: false };
+    if (radius === 0) {
+      const mark = "\n[cut: over the room for this file]";
+      return { text: cap > mark.length ? `${joined.slice(0, cap - mark.length)}${mark}` : "", whole: false };
+    }
+  }
+  return { text: "", whole: false };
+}
+
+/**
+ * The context of one batch, from what the stage stored: {text, guide, files:
+ * Map(path -> text), counts}. data: {guidelines: [{path, dir, scope, text}],
+ * files: Map(path -> text), tests: Map(path -> [{path, text}]), callers:
+ * Map(path -> [{symbol, hits: [{path, fragment}]}])}. prepared: the batch
+ * (included, shown). cap: the characters it may use in all.
+ */
+export function batchContext(data, prepared, cap = CONTEXT_CHARS) {
+  const paths = prepared.included ?? [];
+  const usedGuides = [];
+  const guide = guideText(data.guidelines ?? [], paths, Math.min(GUIDE_CHARS, Math.floor(cap / 4)), usedGuides);
+  // What was shown, by name: a file split across batches is in each of them, and the review counts it once.
+  const names = { guidelines: usedGuides, files: [], tests: [], callers: [] };
+  const want = paths.filter((p) => data.files?.has(p) || data.tests?.get(p)?.length || data.callers?.get(p)?.length);
+  // The blank lines that join the guidelines and the files are part of the cap too: they are taken here, once.
+  let room = Math.max(0, cap - guide.length - 2 * (want.length + 1));
+  // Files with the least to show are served first, so one big file cannot
+  // starve the small ones: each gets an equal share of what is left.
+  const order = want.map((p, i) => ({ p, i, size: (data.files?.get(p) ?? "").length })).sort((a, b) => a.size - b.size || a.i - b.i);
+  const blocks = new Map();
+  const counts = { guidelines: 0, files: 0, whole: 0, tests: 0, callers: 0 };
+  let left = order.length;
+  for (const { p } of order) {
+    const share = Math.floor(room / left--);
+    const related = [];
+    const tests = data.tests?.get(p) ?? [];
+    const callers = data.callers?.get(p) ?? [];
+    for (const t of tests) related.push(`#### Test: ${t.path}\n${t.text}`);
+    for (const c of callers) {
+      if (!c.hits.length) continue;
+      related.push(`#### Uses of ${c.symbol} elsewhere in the repository\n${c.hits.map((h) => `${h.path}:\n${h.fragment}`).join("\n---\n")}`);
+    }
+    const relatedText = related.join("\n\n");
+    const relatedCap = relatedText ? Math.min(relatedText.length, Math.floor(share * 0.4)) : 0;
+    const body = data.files?.has(p) ? excerpt(data.files.get(p), prepared.shown?.get(p) ?? [], Math.max(0, share - relatedCap - p.length - 80)) : null;
+    const parts = [];
+    if (body?.text) parts.push(`### ${p} (the file after the change${body.whole ? "" : ", the parts near the diff"})\n${body.text}`);
+    // A cut marker that does not fit is left out, so a tiny cap gives nothing rather than a marker over the limit.
+    const relatedShown = relatedText.length <= relatedCap ? relatedText : relatedCap > 7 ? `${relatedText.slice(0, relatedCap - 7)}\n[cut]` : "";
+    if (relatedCap > 0 && relatedShown) parts.push(relatedShown);
+    const block = parts.join("\n\n");
+    if (!block) continue;
+    blocks.set(p, block);
+    room -= block.length;
+    if (body?.text) { counts.files++; names.files.push(p); if (body.whole) counts.whole++; }
+    // Counted from what is shown: a cut can drop the later entries.
+    if (relatedShown) {
+      for (const t of tests) if (relatedShown.includes(`#### Test: ${t.path}\n`)) { counts.tests++; names.tests.push(t.path); }
+      for (const c of callers) if (c.hits.length && relatedShown.includes(`#### Uses of ${c.symbol} elsewhere in the repository\n`)) { counts.callers++; names.callers.push(`${p}:${c.symbol}`); }
+    }
+  }
+  counts.guidelines = usedGuides.length;
+  const files = new Map([...blocks].filter(([, v]) => v).map(([k, v]) => [k, wellFormed(v)]));
+  const filesText = paths.filter((p) => files.has(p)).map((p) => files.get(p)).join("\n\n");
+  const guideOk = wellFormed(guide);
+  const text = [guideOk, filesText].filter(Boolean).join("\n\n");
+  return { text, guide: guideOk, filesText, files, counts, names };
+}
+
+const noteSpan = (n) => {
+  const t = wellFormed(String(n ?? "").replace(/\s+/g, " ").trim().slice(0, 200));
+  // Plain words, digits and the punctuation of a path or a sentence can do nothing in Markdown: shown as they are.
+  if (t === "") return "";
+  if (/^[A-Za-z0-9 .,'()/-]*$/.test(t) && !/www\./i.test(t) && !/\bgh-\d+\b|\b[0-9a-f]{7,40}\b/i.test(t)) return t;
+  const run = Math.max(0, ...(t.match(/`+/g) ?? []).map((r) => r.length));
+  const fence = "`".repeat(run + 1);
+  return `${fence} ${t} ${fence}`;
+};
+
+/** One line for the review's About block: what context the models were shown (summary.gathered: something was read but none of it fit). */
+export function contextLine(summary) {
+  if (!summary) return null;
+  if (summary.off) return "- Context: off; models saw the diff only.";
+  const bits = [];
+  if (summary.guidelines) bits.push(`${summary.guidelines} guideline file${summary.guidelines === 1 ? "" : "s"}`);
+  if (summary.files) bits.push(`${summary.files} changed file${summary.files === 1 ? "" : "s"} beyond the diff`);
+  if (summary.tests) bits.push(`${summary.tests} test file${summary.tests === 1 ? "" : "s"}`);
+  if (summary.callers) bits.push(`uses of ${summary.callers} changed name${summary.callers === 1 ? "" : "s"}`);
+  // A note can carry a path the author chose: unless it is plain, it is shown as code, so no mention, link or reference in it can act.
+  const notes = (summary.notes ?? []).map((n) => noteSpan(n)).filter(Boolean).slice(0, 3).join("; ");
+  return `- Context: ${bits.length ? bits.join(", ") : summary.gathered ? "none fit the allowance" : "none found"}${notes ? ` (${notes})` : ""}.`;
 }
