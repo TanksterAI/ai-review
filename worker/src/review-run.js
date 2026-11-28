@@ -49,6 +49,10 @@ import { DEFAULT_SLUG } from "./webhook.js";
 import { createMemory, searchTerms } from "./memory.js";
 import { buildContext, cleanBody, renderContext } from "./conversation.js";
 
+// KV key of the drafters the nightly evaluation demoted (eval-run.js writes it).
+// Kept here so the review path does not import the evaluation.
+const DEMOTED_KEY = "eval:demoted";
+
 // A run's data (files, plan, batches) is under run:<id>:…; its small record
 // under runmeta:<id>, so finding the run in progress never loads its data.
 export const RUN = "run:";
@@ -283,7 +287,7 @@ export async function stepRun(ctx, id) {
 }
 
 // KV and model calls (deps.fetch) count against the step's subrequests.
-function countSubrequests(ctx, budget) {
+export function countSubrequests(ctx, budget) {
   const kv = ctx.env.LEDGER;
   const LEDGER = kv && {
     async get(...a) { budget.left--; return kv.get(...a); },
@@ -774,11 +778,15 @@ const asPlan = (plan, batches) => ({ ...plan, batches: batches.map((b) => b.part
 // The drafting chain for batch i: the free models rotated, so batches drafted
 // together draw on different free quotas; the paid ones (the plan's credit)
 // always last.
-export function rotatedChain(chain, i) {
-  const free = chain.filter((x) => x.kind !== "anthropic");
+// demoted: ids the nightly evaluation found below its precision gate
+// (eval-core.js); they come after the other free ones, before the paid.
+export function rotatedChain(chain, i, demoted = []) {
+  const low = new Set(demoted);
+  const free = chain.filter((x) => x.kind !== "anthropic" && !low.has(`${x.kind}:${x.model}`));
+  const slow = chain.filter((x) => x.kind !== "anthropic" && low.has(`${x.kind}:${x.model}`));
   const paid = chain.filter((x) => x.kind === "anthropic");
   const k = free.length ? i % free.length : 0;
-  return [...free.slice(k), ...free.slice(0, k), ...paid];
+  return [...free.slice(k), ...free.slice(0, k), ...slow, ...paid];
 }
 
 const earliestWait = (outcomes, now) => {
@@ -798,6 +806,13 @@ async function stageDraft(ctx, run, save) {
   // could run out of share before it reached one that can work.
   const chain = [];
   const resets = [];
+  // Drafters the nightly evaluation found under its precision gate go last
+  // among the free ones (eval-run.js); no list, or an unreadable one, changes nothing.
+  let demoted = [];
+  try {
+    const list = JSON.parse((await ctx.env.LEDGER?.get(DEMOTED_KEY)) ?? "[]");
+    if (Array.isArray(list)) demoted = list.filter((x) => typeof x === "string");
+  } catch { demoted = []; }
   for (const x of draftChain(ctx.env, ctx.cfg)) {
     const [p] = createProviders(ctx.env, ctx.cfg, [x], ctx.deps);
     if (!p.configured) continue;
@@ -824,7 +839,7 @@ async function stageDraft(ctx, run, save) {
     const tag = randomTag();
     const { instructions, input } = buildPrompt({ repository: run.repo.full, title: run.title, body: run.body, prepared, tag, pass: { index: i + 1, total: batches.length }, context, conversation: renderContext(conversationBuilt, { tag, max: ctx.cfg.conversationChars }).text });
     const chars = instructions.length + input.length;
-    const providers = createProviders(bctx.env, ctx.cfg, rotatedChain(chain, i), bctx.deps);
+    const providers = createProviders(bctx.env, ctx.cfg, rotatedChain(chain, i, demoted), bctx.deps);
     const d = await draftWithChain({ providers, instructions, modelInput: input, chars, cfg: ctx.cfg, deps: bctx.deps, started, repository: run.repo.full, pr: run.pr, budget: mine });
     run.spend.neurons += d.neurons;
     run.spend.usd += d.usd;
