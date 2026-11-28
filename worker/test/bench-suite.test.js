@@ -77,18 +77,51 @@ test("a model that finds nothing scores recall 0, and a failed case is not score
 
 test("the run stops at its own spend cap", async () => {
   const e = env(aiWith([finding(3)]));
-  await e.LEDGER.put("bench:run", JSON.stringify({ id: "r1", of: 6, next: 2, startedAt: NOW, results: [{ id: "c0", ok: true, defects: 1, found: 1, shown: 1, tp: 1, fp: 0, usd: 0.6, neurons: 0 }, { id: "c1", ok: true, defects: 1, found: 1, shown: 1, tp: 1, fp: 0, usd: 0.6, neurons: 0 }] }));
-  const out = await run(e, '{"id":"r1","verify":false,"max_usd":1}', suite(6));
+  const req = '{"id":"r1","verify":false,"max_usd":1}';
+  const bytes = new TextEncoder().encode([req, suite(6)].join("\u0000"));
+  const fp = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)).slice(0, 8), (b) => b.toString(16).padStart(2, "0")).join("");
+  await e.LEDGER.put("bench:run", JSON.stringify({ id: "r1", fp, attempts: 0, of: 6, next: 2, startedAt: NOW, results: [{ id: "c0", ok: true, defects: 1, found: 1, shown: 1, tp: 1, fp: 0, usd: 0.6, neurons: 0 }, { id: "c1", ok: true, defects: 1, found: 1, shown: 1, tp: 1, fp: 0, usd: 0.6, neurons: 0 }] }));
+  const out = await run(e, req, suite(6));
   assert.equal(out.status, "stopped");
   assert.equal(out.summary.stopped, "spend cap");
   assert.equal(out.summary.cases, 2);
 });
 
-test("the benchmark cron runs only the benchmark and the sweep cron never does", async () => {
-  const e = env(aiWith([]));
-  let reads = 0;
-  // No GitHub App is set up in the test env, so the cron returns before any work; it must not throw.
-  await worker.scheduled({ cron: "53 * * * *" }, e, { waitUntil() {} });
-  await worker.scheduled({ cron: "23 * * * *" }, e, { waitUntil() {} });
-  assert.equal(reads, 0);
+test("the cron strings in the code, wrangler.jsonc and the README agree", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { BENCH_CRON } = await import("../src/bench-suite.js");
+  const wrangler = readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8");
+  assert.ok(wrangler.includes(`"${BENCH_CRON}"`) && wrangler.includes('"23 * * * *"'));
+  assert.ok(readFileSync(new URL("../../README.md", import.meta.url), "utf8").includes(BENCH_CRON));
+});
+
+test("a case that hit an outage is tried again, and only counted failed after three attempts", async () => {
+  const down = { async run() { throw new Error("down"); } };
+  const e = env(down);
+  const req = '{"id":"r1","verify":false}';
+  const a = await run(e, req, suite(1));
+  assert.equal(a.status, "running");
+  assert.equal(a.done, 0); // not advanced
+  assert.equal((await run(e, req, suite(1))).done, 0);
+  const last = await run(e, req, suite(1));
+  assert.equal(last.status, "finished");
+  assert.equal(last.summary.failed, 1);
+  assert.equal(last.summary.incomplete, true);
+});
+
+test("a verifier that stopped is retried, not scored as a miss", async () => {
+  const e = env(aiWith([finding(3)]), { VERIFY: "on", VERIFY_CHAIN: "workers-ai:@cf/openai/gpt-oss-120b" });
+  e.AI = { n: 0, async run() { this.n += 1; if (this.n === 1) return responsesResult(JSON.stringify({ summary: "s", findings: [finding(3)] })); throw new Error("quota"); } };
+  const out = await run(e, '{"id":"r1"}', suite(1));
+  assert.equal(out.status, "running");
+  assert.equal(out.done, 0);
+});
+
+test("a changed suite under the same id starts the run again", async () => {
+  const e = env(aiWith([finding(3)]));
+  const req = '{"id":"r1","verify":false}';
+  assert.equal((await run(e, req, suite(CASES_PER_TICK + 2))).done, CASES_PER_TICK);
+  const again = await run(e, req, suite(CASES_PER_TICK + 2, [{ path: "src/a.js", from: 4, to: 4 }]));
+  assert.equal(again.done, CASES_PER_TICK); // from the start, not 2 more
+  assert.equal(JSON.parse(await e.LEDGER.get("bench:run")).results.length, CASES_PER_TICK);
 });

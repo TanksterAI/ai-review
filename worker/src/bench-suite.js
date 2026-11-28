@@ -40,6 +40,12 @@ const LAST = "bench:last";
 const KEEP_S = 7 * 24 * 3600;
 const ID = /^[A-Za-z0-9._-]{1,40}$/;
 
+const MAX_ATTEMPTS = 3;
+async function fingerprint(...texts) {
+  const bytes = new TextEncoder().encode(texts.join("\u0000"));
+  return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)).slice(0, 8), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
 const ratio = (a, b) => (b > 0 ? Math.round((a / b) * 1000) / 1000 : null);
 
@@ -118,45 +124,61 @@ const usageOf = (usage = {}) => ({ usd: num(usage.drafting?.usd) + num(usage.ver
  */
 export async function benchTick(env, { effects, now = () => Date.now(), sleep, fetch: fetchImpl, log = () => {} }) {
   const repo = typeof env.BENCH_REPO === "string" && /^[\w.-]+\/[\w.-]+$/.test(env.BENCH_REPO) ? env.BENCH_REPO : "TanksterAI/ai-review";
-  const request = parseRequest(await effects.file(repo, REQUEST_PATH));
+  const requestText = await effects.file(repo, REQUEST_PATH);
+  const request = parseRequest(requestText);
   if (!request) return { status: "idle" };
   if ((await env.LEDGER.get(DONE)) === request.id) return { status: "idle" };
 
-  const cases = parseSuite(await effects.file(repo, SUITE_PATH));
+  const suiteText = await effects.file(repo, SUITE_PATH);
+  const cases = parseSuite(suiteText);
   if (!cases) return { status: "invalid", reason: "bench/suite.json is missing or not usable" };
 
   let state = readJson(await env.LEDGER.get(RUN));
-  if (!state || state.id !== request.id || state.of !== cases.length) state = { id: request.id, of: cases.length, next: 0, results: [], startedAt: now() };
+  // A run belongs to one request and one suite: if either file changed under the same id, start again.
+  const fp = await fingerprint(requestText, suiteText);
+  if (!state || state.id !== request.id || state.fp !== fp) state = { id: request.id, fp, of: cases.length, next: 0, attempts: 0, results: [], startedAt: now() };
   const ceiling = Math.min(request.maxUsd, num(env.BENCH_MAX_USD) > 0 ? num(env.BENCH_MAX_USD) : CEILING_USD);
 
   let stopped = null;
   for (let n = 0; n < CASES_PER_TICK && state.next < cases.length; n += 1) {
-    if (totals(state.results).usd >= ceiling) { stopped = "spend cap"; break; }
+    if (totals(state.results).usd + num(state.spare) >= ceiling) { stopped = "spend cap"; break; }
     const c = cases[state.next];
     let result;
+    let retry = false;
     try {
       const out = await runBench(env, { title: c.title, body: c.body, files: c.files, verify: request.verify, ...(request.chain ? { chain: request.chain } : {}), ...(request.verifyChain ? { verify_chain: request.verifyChain } : {}) }, { now, sleep, fetch: fetchImpl });
-      if (out.code === 200 && out.body.status === "benched") {
+      if (out.code === 200 && out.body.status === "benched" && !out.body.verified?.stopped) {
         const shown = out.body.shown ?? [];
-        result = { id: c.id, ok: true, ...scoreCase(c.defects ?? [], shown), ...usageOf(out.body.usage) };
+        result = { id: c.id, ok: true, drafter: out.body.drafter, ...scoreCase(c.defects ?? [], shown), ...usageOf(out.body.usage) };
       } else {
-        // A stage that stopped (every model out of quota, say) is not a score of zero.
-        result = { id: c.id, ok: false, code: out.code, ...usageOf(out.body?.usage) };
+        // A stage that stopped (every model out of quota, the verifier cut off) is not a score of
+        // zero: the case is tried again at the next tick, and only counted as failed after MAX_ATTEMPTS.
+        retry = out.code === 502 || out.code === 503 || Boolean(out.body?.verified?.stopped);
+        result = { id: c.id, ok: false, code: out.body?.verified?.stopped ? "verify-stopped" : out.code, ...usageOf(out.body?.usage) };
       }
     } catch (e) {
       log("bench case failed", { case: c.id, error: String(e?.message ?? e).slice(0, 120) });
       result = { id: c.id, ok: false, code: 0 };
+      retry = true;
+    }
+    if (retry && state.attempts + 1 < MAX_ATTEMPTS) {
+      // Not advanced: the same case goes again next tick. Its spend still counts.
+      state.attempts += 1;
+      state.spare = num(state.spare) + num(result.usd);
+      await env.LEDGER.put(RUN, JSON.stringify(state), { expirationTtl: KEEP_S });
+      stopped = "providers unavailable";
+      break;
     }
     state.results.push(result);
     state.next += 1;
+    state.attempts = 0;
     await env.LEDGER.put(RUN, JSON.stringify(state), { expirationTtl: KEEP_S });
-    // Out of quota everywhere: carry on at the next tick, not through every case.
-    if (!result.ok && (result.code === 502 || result.code === 503)) { stopped = "providers unavailable"; break; }
   }
 
   const finished = state.next >= cases.length;
   if (finished || stopped === "spend cap") {
-    const summary = { id: state.id, at: new Date(now()).toISOString(), stopped: stopped ?? null, of: state.of, ...totals(state.results) };
+    const t = totals(state.results);
+    const summary = { id: state.id, at: new Date(now()).toISOString(), stopped: stopped ?? null, of: state.of, ...t, usd: Math.round((t.usd + num(state.spare)) * 10_000) / 10_000, incomplete: t.failed > 0 || state.next < state.of };
     await env.LEDGER.put(LAST, JSON.stringify(summary), { expirationTtl: 30 * 24 * 3600 });
     await env.LEDGER.put(DONE, state.id, { expirationTtl: 30 * 24 * 3600 });
     await env.LEDGER.delete(RUN);
@@ -171,7 +193,8 @@ export async function lastBench(env) {
     const last = readJson(await env.LEDGER.get(LAST));
     const run = readJson(await env.LEDGER.get(RUN));
     if (!last && !run) return null;
-    return { ...(last ?? {}), ...(run ? { running: { id: run.id, done: run.next, of: run.of } } : {}) };
+    const keep = (o) => Object.fromEntries(["id", "at", "stopped", "of", "cases", "failed", "defects", "found", "shown", "tp", "fp", "usd", "neurons", "recall", "precision", "incomplete"].filter((k) => o?.[k] !== undefined).map((k) => [k, o[k]]));
+    return { ...keep(last), ...(run ? { running: { id: run.id, done: run.next, of: run.of } } : {}) };
   } catch {
     return null;
   }

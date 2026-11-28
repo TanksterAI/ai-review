@@ -88,9 +88,6 @@ const gone = (stage, f, reason, status) => ({ stage, ...brief(f ?? {}), ...(stat
 
 export async function handleBench(request, env, deps = {}) {
   if (request.method !== "POST") return json(405, { status: "rejected", reason: "POST only" });
-  const cfg = config(env);
-  const now = deps.now ?? (() => Date.now());
-  const sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   const fetchImpl = deps.fetch ?? ((...a) => fetch(...a));
 
   const m = /^Bearer\s+(\S+)$/.exec(request.headers.get("authorization") ?? "");
