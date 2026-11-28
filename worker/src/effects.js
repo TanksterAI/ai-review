@@ -16,6 +16,9 @@ export function commentIdOf(v) {
 export const ORG = "TanksterAI";
 export const RUNNER_REPO = "ai-review";
 const WRITE_LEVELS = new Set(["admin", "maintain", "write"]);
+// Who may teach or erase lessons: they steer every later review of a repository.
+const SWEEP_PERMS = { metadata: "read", pull_requests: "read" };
+const MAINTAIN_LEVELS = new Set(["admin", "maintain"]);
 // One scope for everything the Worker does on a reviewed repository, so one
 // cached token serves comments, permission checks and reviews. Every
 // installation token can read metadata (the permission check needs it).
@@ -26,6 +29,12 @@ const STATUS_SCOPE = { statuses: "write" };
 // Reading threads through GraphQL names each comment's commit: Commit
 // objects need contents:read as well.
 const THREAD_SCOPE = { contents: "read", pull_requests: "write" };
+// Reading the pull request's conversation and the checks on its head: the
+// installation already holds these (accepted 14 Nov).
+const CONTEXT_SCOPE = { contents: "read", pull_requests: "read" };
+// The checks are read with a token of their own: an installation without one of
+// these permissions loses the checks, never the conversation.
+const CI_SCOPE = { contents: "read", checks: "read", statuses: "read", actions: "read" };
 export const STATUS_CONTEXT = "Tankster AI Review";
 export const MARKER = "<!-- tankster-ai-review -->";
 
@@ -57,6 +66,20 @@ export function createEffects(env, deps = {}) {
   // Its own count of requests: the client (and its tokens) are shared by the
   // isolate, the 50 an invocation are not.
   if (typeof app.scope === "function") app = app.scope();
+
+  async function hasLevel(repoFull, login, levels) {
+    if (!/^[A-Za-z0-9-]{1,39}$/.test(String(login))) return false;
+    const name = nameOf(repoFull);
+    const token = await app.installationToken([name], PR_SCOPE);
+    try {
+      const out = await app.call("GET", `/repos/${ORG}/${name}/collaborators/${login}/permission`, { token });
+      // GitHub's legacy `permission` folds maintain into write; `role_name` has the real role.
+      return levels.has(out?.role_name) || levels.has(out?.permission);
+    } catch (e) {
+      if (e.status === 404) return false;
+      throw e;
+    }
+  }
 
   return {
     app,
@@ -121,16 +144,42 @@ export function createEffects(env, deps = {}) {
     },
 
     async canWrite(repoFull, login) {
-      if (!/^[A-Za-z0-9-]{1,39}$/.test(String(login))) return false;
-      const name = nameOf(repoFull);
-      const token = await app.installationToken([name], PR_SCOPE);
-      try {
-        const out = await app.call("GET", `/repos/${ORG}/${name}/collaborators/${login}/permission`, { token });
-        return WRITE_LEVELS.has(out?.permission);
-      } catch (e) {
-        if (e.status === 404) return false;
-        throw e;
+      return hasLevel(repoFull, login, WRITE_LEVELS);
+    },
+
+    // maintain or admin: the right to teach the reviewer (`learn`, `forget`).
+    async canMaintain(repoFull, login) {
+      return hasLevel(repoFull, login, MAINTAIN_LEVELS);
+    },
+
+    // The repositories the App is installed on, and a repository's open pull
+    // requests, for the hourly sweep (src/sweep.js). Read-only.
+    async installedRepos() {
+      const token = await app.installationTokenAll(SWEEP_PERMS);
+      const out = [];
+      out.complete = true;
+      for (let page = 1; page <= 3; page++) {
+        const r = await app.call("GET", `/installation/repositories?per_page=100&page=${page}`, { token });
+        const list = Array.isArray(r?.repositories) ? r.repositories : [];
+        for (const x of list) if (!x.archived && !x.disabled && typeof x.full_name === "string") out.push({ full: x.full_name, name: x.name, private: Boolean(x.private) });
+        if (list.length < 100) break;
+        if (page === 3) out.complete = false;
       }
+      return out;
+    },
+
+    async openPulls(repoFull) {
+      const token = await app.installationTokenAll(SWEEP_PERMS);
+      const list = await app.call("GET", `/repos/${repoFull}/pulls?state=open&per_page=100`, { token });
+      const rows = Array.isArray(list) ? list : [];
+      const mapped = rows.map((x) => ({
+        number: x.number, draft: Boolean(x.draft),
+        head: { sha: x.head?.sha, ref: x.head?.ref, repo: x.head?.repo?.full_name ?? null },
+        baseSha: x.base?.sha, baseRef: x.base?.ref,
+        author: { login: String(x.user?.login ?? ""), association: String(x.author_association ?? "NONE"), bot: x.user?.type === "Bot" },
+      }));
+      mapped.complete = rows.length < 100;
+      return mapped;
     },
 
     // Read-only, for the runner's clone: contents and pull requests of one repo.
@@ -343,7 +392,7 @@ export function createEffects(env, deps = {}) {
         const conn = data?.repository?.pullRequest?.reviewThreads;
         for (const t of conn?.nodes ?? []) {
           const c = t?.comments?.nodes?.[0];
-          if (!c || c.author?.login !== botLogin) continue;
+          if (!c || String(c.author?.login ?? "").toLowerCase() !== String(botLogin).toLowerCase()) continue;
           out.push({
             id: t.id, resolved: Boolean(t.isResolved), outdated: Boolean(t.isOutdated), path: t.path ?? null,
             line: Number.isInteger(t.line) ? t.line : null, originalLine: Number.isInteger(t.originalLine) ? t.originalLine : null,
@@ -352,6 +401,8 @@ export function createEffects(env, deps = {}) {
             commentId: commentIdOf(c.fullDatabaseId ?? c.databaseId), body: String(c.body ?? ""), diffHunk: String(c.diffHunk ?? ""),
             originalCommit: c.originalCommit?.oid ?? null, findingId: findingIdOf(c.body),
             resolvedBy: t.resolvedBy?.login ?? null,
+            // Has this App already answered in the thread (so a person may have reopened it)?
+            repliedByUs: (t.tail?.nodes ?? []).some((n) => String(n?.body ?? "").includes(MARKER)),
           });
         }
         if (!conn?.pageInfo?.hasNextPage) return out;
@@ -362,12 +413,95 @@ export function createEffects(env, deps = {}) {
       throw new Error("too many review threads to list");
     },
 
+    // The pull request's conversation: comments, review bodies and review
+    // threads with their replies (the first comment and the latest four).
+    // Bounded: three pages of 100 comments and of reviews, four pages of 50
+    // threads. GitHub lists oldest first, so a pull request past a bound loses
+    // its newest, and `more` says so. A thread page that fails ends the list
+    // there (the comments and reviews already read are kept), and says so too.
+    async conversation(repoFull, pr) {
+      const name = nameOf(repoFull);
+      const token = await app.installationToken([name], CONTEXT_SCOPE);
+      let moreTalk = false;
+      const pages = async (path) => {
+        const out = [];
+        for (let page = 1; page <= 3; page++) {
+          const got = await app.call("GET", `${path}${path.includes("?") ? "&" : "?"}per_page=100&page=${page}`, { token });
+          if (!Array.isArray(got)) break;
+          out.push(...got);
+          if (got.length < 100) break;
+          if (page === 3) moreTalk = true;
+        }
+        return out;
+      };
+      const person = (u, assoc) => ({ login: String(u?.login ?? ""), type: u?.type ?? null, association: assoc ?? null });
+      const comments = (await pages(`/repos/${ORG}/${name}/issues/${Number(pr)}/comments`)).map((c) => ({ id: c.id, ...person(c.user, c.author_association), body: String(c.body ?? ""), at: c.created_at ?? null }));
+      const reviews = (await pages(`/repos/${ORG}/${name}/pulls/${Number(pr)}/reviews`)).map((r) => ({ id: r.id, ...person(r.user, r.author_association), state: r.state ?? "", body: String(r.body ?? ""), at: r.submitted_at ?? null }));
+      const threads = [];
+      let after = null;
+      let more = false;
+      try {
+        for (let page = 0; page < 4; page++) {
+          const data = await graphql(token, CONVERSATION_QUERY, { owner: ORG, name, pr: Number(pr), after });
+          const conn = data?.repository?.pullRequest?.reviewThreads;
+          for (const t of conn?.nodes ?? []) {
+            const seen = new Set();
+            const said = [...(t.head?.nodes ?? []), ...(t.tail?.nodes ?? [])].filter((c) => c && !seen.has(c.id) && seen.add(c.id));
+            threads.push({
+              id: t.id, resolved: Boolean(t.isResolved), outdated: Boolean(t.isOutdated), path: t.path ?? null,
+              line: Number.isInteger(t.line) ? t.line : null, originalLine: Number.isInteger(t.originalLine) ? t.originalLine : null,
+              resolvedBy: t.resolvedBy?.login ?? null,
+              comments: said.map((c) => ({ login: String(c?.author?.login ?? ""), type: c?.author?.__typename === "Bot" ? "Bot" : "User", association: c?.authorAssociation ?? null, body: String(c?.body ?? ""), at: c?.createdAt ?? null })),
+            });
+          }
+          more = Boolean(conn?.pageInfo?.hasNextPage);
+          if (!more) break;
+          after = conn.pageInfo.endCursor;
+        }
+      } catch {
+        more = true;
+      }
+      return { comments, reviews, threads, moreThreads: more, moreTalk };
+    },
+
+    // What the checks, statuses and workflow runs say about one commit. Each
+    // part that cannot be read (a permission the App lacks, say) is left out
+    // and named in `missing`; the others are still returned.
+    async ciState(repoFull, sha) {
+      const name = nameOf(repoFull);
+      if (!SHA.test(String(sha))) throw new Error("not a commit id");
+      const token = await app.installationToken([name], CI_SCOPE);
+      const missing = [];
+      let truncated = false;
+      const read = async (what, path, pick) => {
+        try {
+          return pick(await app.call("GET", path, { token }));
+        } catch (e) {
+          missing.push(what);
+          return [];
+        }
+      };
+      const base = `/repos/${ORG}/${name}`;
+      const checks = await read("checks", `${base}/commits/${sha}/check-runs?per_page=100`, (r) => { if ((r?.total_count ?? 0) > 100) truncated = true; return (r?.check_runs ?? []).map((c) => ({ name: c.name, status: c.status, conclusion: c.conclusion, title: c.output?.title ?? "", summary: String(c.output?.summary ?? "").slice(0, 400) })); });
+      const statuses = await read("statuses", `${base}/commits/${sha}/status?per_page=100`, (r) => (r?.statuses ?? []).map((x) => ({ context: x.context, state: x.state, description: x.description ?? "" })));
+      const runs = await read("workflow runs", `${base}/actions/runs?head_sha=${sha}&per_page=30`, (r) => (r?.workflow_runs ?? []).map((x) => ({ name: x.name, status: x.status, conclusion: x.conclusion, event: x.event })));
+      return { checks, statuses, runs, missing, truncated };
+    },
+
     async resolveThread(repoFull, threadId) {
       const name = nameOf(repoFull);
       if (!/^[A-Za-z0-9_-]{1,100}$/.test(String(threadId))) throw new Error("not a thread id");
       const token = await app.installationToken([name], THREAD_SCOPE);
       const data = await graphql(token, RESOLVE_MUTATION, { id: threadId });
       return data?.resolveReviewThread?.thread?.isResolved === true;
+    },
+
+    // A reply in a review thread (any thread of this pull request), marked as ours.
+    async replyToThread(repoFull, pr, commentId, body) {
+      const name = nameOf(repoFull);
+      if (!Number.isSafeInteger(commentId)) throw new Error("not a comment id");
+      const token = await app.installationToken([name], PR_SCOPE);
+      await app.call("POST", `/repos/${ORG}/${name}/pulls/${Number(pr)}/comments/${commentId}/replies`, { token, body: { body: `${MARKER}\n${body}` } });
     },
 
     async editReviewComment(repoFull, commentId, body) {
@@ -418,6 +552,22 @@ const THREADS_QUERY = `query($owner: String!, $name: String!, $pr: Int!, $after:
         nodes {
           id isResolved isOutdated path line originalLine resolvedBy { login }
           comments(first: 1) { nodes { fullDatabaseId author { login } body diffHunk originalCommit { oid } } }
+          tail: comments(last: 3) { nodes { body } }
+        }
+      }
+    }
+  }
+}`;
+// Every comment of every review thread (the replies too), with who wrote it.
+const CONVERSATION_QUERY = `query($owner: String!, $name: String!, $pr: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $pr) {
+      reviewThreads(first: 50, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id isResolved isOutdated path line originalLine resolvedBy { login }
+          head: comments(first: 1) { nodes { id author { login __typename } authorAssociation body createdAt } }
+          tail: comments(last: 4) { nodes { id author { login __typename } authorAssociation body createdAt } }
         }
       }
     }

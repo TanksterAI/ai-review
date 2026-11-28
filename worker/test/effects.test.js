@@ -103,6 +103,23 @@ test("canWrite: write, maintain and admin; not read, not unknown users, not odd 
   assert.deepEqual(app.log.tokens[0].permissions, { pull_requests: "write" });
 });
 
+test("canMaintain: maintain and admin only; write, read, unknown users and odd logins are refused", async () => {
+  const levels = { a: "write", b: "maintain", c: "admin", d: "read" };
+  const app = fakeApp((m, path) => {
+    const login = path.split("/")[5];
+    if (login === "ghost") return Object.assign(new Error("nf"), { status: 404 });
+    // As the live API answers: the legacy field folds maintain into write.
+    const legacy = { maintain: "write", triage: "read" }[levels[login]] ?? levels[login];
+    return { permission: legacy, role_name: levels[login] };
+  });
+  const fx = createEffects({}, { app });
+  for (const [login, ok] of [["a", false], ["b", true], ["c", true], ["d", false], ["ghost", false]]) {
+    assert.equal(await fx.canMaintain("TanksterAI/x", login), ok, login);
+  }
+  assert.equal(await fx.canWrite("TanksterAI/x", "b"), true, "a maintainer is also a writer");
+  assert.equal(await fx.canMaintain("TanksterAI/x", "../admin"), false);
+});
+
 test("cloneToken is read-only and fresh for every run (the runner revokes it)", async () => {
   const app = fakeApp();
   await createEffects({}, { app }).cloneToken("TanksterAI/browser-relay");
@@ -393,4 +410,107 @@ test("ownThreads never returns a partial list: past its page limit it fails", as
   const app = fakeApp(() => page);
   await assert.rejects(createEffects({}, { app }).ownThreads("TanksterAI/x", 3, "tankster-ai-review"), /too many review threads/);
   assert.equal(app.log.calls.length, 20);
+});
+
+test("conversation: comments, reviews and every thread's replies, as who wrote them; bounded pages", async () => {
+  const page1 = Array.from({ length: 100 }, (_, i) => ({ id: i, user: { login: `u${i}`, type: "User" }, author_association: "NONE", body: `c${i}`, created_at: "t" }));
+  const app = fakeApp((m, path) => {
+    if (path === "/graphql") {
+      return { data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{
+        id: "T1", isResolved: false, isOutdated: true, path: "a.js", line: null, originalLine: 7, resolvedBy: null,
+        head: { nodes: [{ id: "c1", author: { login: "coderabbitai", __typename: "Bot" }, authorAssociation: "NONE", body: "finding", createdAt: "t1" }] },
+        tail: { nodes: [
+          { id: "c1", author: { login: "coderabbitai", __typename: "Bot" }, authorAssociation: "NONE", body: "finding", createdAt: "t1" },
+          { id: "c2", author: { login: "rishitank", __typename: "User" }, authorAssociation: "OWNER", body: "fixed", createdAt: "t2" },
+          { id: "c3", author: null, authorAssociation: null, body: null, createdAt: null },
+        ] },
+      }] } } } } };
+    }
+    if (path.includes("/issues/3/comments")) return path.endsWith("page=1") ? page1 : [{ id: 200, user: { login: "last", type: "Bot" }, author_association: "NONE", body: "x", created_at: "t" }];
+    if (path.includes("/pulls/3/reviews")) return [{ id: 5, user: { login: "coderabbitai[bot]", type: "Bot" }, author_association: "NONE", state: "CHANGES_REQUESTED", body: "b", submitted_at: "t" }];
+    return err(404);
+  });
+  const conv = await createEffects({}, { app }).conversation("TanksterAI/x", 3);
+  assert.deepEqual(app.log.tokens[0], { repos: ["x"], permissions: { contents: "read", pull_requests: "read" } });
+  assert.equal(conv.comments.length, 101, "a second page is read when the first is full");
+  assert.deepEqual(conv.comments.at(-1), { id: 200, login: "last", type: "Bot", association: "NONE", body: "x", at: "t" });
+  assert.deepEqual(conv.reviews[0], { id: 5, login: "coderabbitai[bot]", type: "Bot", association: "NONE", state: "CHANGES_REQUESTED", body: "b", at: "t" });
+  const t = conv.threads[0];
+  assert.deepEqual([t.id, t.resolved, t.outdated, t.path, t.line, t.originalLine], ["T1", false, true, "a.js", null, 7]);
+  assert.deepEqual(t.comments.map((c) => [c.login, c.type, c.association, c.body]), [["coderabbitai", "Bot", "NONE", "finding"], ["rishitank", "User", "OWNER", "fixed"], ["", "User", null, ""]]);
+  assert.equal(conv.moreThreads, false);
+  assert.match(app.log.calls.find((c) => c.path === "/graphql").body.query, /__typename/);
+});
+
+test("conversation: threads past four pages are said to be more, not silently cut", async () => {
+  const page = { data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: true, endCursor: "c" }, nodes: [] } } } } };
+  const app = fakeApp((m, path) => (path === "/graphql" ? page : []));
+  const conv = await createEffects({}, { app }).conversation("TanksterAI/x", 3);
+  assert.equal(conv.moreThreads, true);
+  assert.equal(app.log.calls.filter((c) => c.path === "/graphql").length, 4);
+});
+
+test("ciState: checks, statuses and workflow runs of one commit; a part it cannot read is named, not fatal", async () => {
+  const sha = "a".repeat(40);
+  const app = fakeApp((m, path) => {
+    if (path.includes("/check-runs")) return { check_runs: [{ name: "test", status: "completed", conclusion: "failure", output: { title: "T", summary: "s".repeat(900) } }] };
+    if (path.includes("/status")) return err(403);
+    if (path.includes("/actions/runs")) return { workflow_runs: [{ name: "CI", status: "completed", conclusion: "success", event: "pull_request" }] };
+    return {};
+  });
+  const ci = await createEffects({}, { app }).ciState("TanksterAI/x", sha);
+  assert.deepEqual(ci.checks, [{ name: "test", status: "completed", conclusion: "failure", title: "T", summary: "s".repeat(400) }]);
+  assert.deepEqual(ci.statuses, []);
+  assert.deepEqual(ci.runs, [{ name: "CI", status: "completed", conclusion: "success", event: "pull_request" }]);
+  assert.deepEqual(ci.missing, ["statuses"]);
+  assert.ok(app.log.calls.some((c) => c.path === `/repos/TanksterAI/x/actions/runs?head_sha=${sha}&per_page=30`));
+  await assert.rejects(createEffects({}, { app }).ciState("TanksterAI/x", "main"), /commit id/);
+  await assert.rejects(createEffects({}, { app }).ciState("Other/x", sha), /TanksterAI/);
+});
+
+test("conversation: a thread page that fails keeps what was read and says it is partial", async () => {
+  const app = fakeApp((m, path) => (path === "/graphql" ? err(502) : path.includes("/issues/3/comments") ? [{ id: 1, user: { login: "a", type: "User" }, author_association: "NONE", body: "x", created_at: "t" }] : []));
+  const conv = await createEffects({}, { app }).conversation("TanksterAI/x", 3);
+  assert.equal(conv.comments.length, 1);
+  assert.equal(conv.moreThreads, true);
+});
+
+test("conversation: three full pages of comments are said to be more", async () => {
+  const full = Array.from({ length: 100 }, (_, i) => ({ id: i, user: { login: "u", type: "User" }, author_association: "NONE", body: "x", created_at: "t" }));
+  const app = fakeApp((m, path) => (path === "/graphql" ? { data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] } } } } } : path.includes("/issues/3/comments") ? full : []));
+  const conv = await createEffects({}, { app }).conversation("TanksterAI/x", 3);
+  assert.equal(conv.comments.length, 300);
+  assert.equal(conv.moreTalk, true);
+});
+
+test("ciState: the checks are read with a token of their own", async () => {
+  const app = fakeApp(() => ({}));
+  await createEffects({}, { app }).ciState("TanksterAI/x", "b".repeat(40));
+  assert.deepEqual(app.log.tokens[0].permissions, { contents: "read", checks: "read", statuses: "read", actions: "read" });
+});
+
+test("installedRepos and openPulls read with a read-only installation-wide token", async () => {
+  const calls = [];
+  const app = {
+    async installationTokenAll(perms) { calls.push(["token", perms]); return "t"; },
+    async call(method, path) {
+      calls.push([method, path]);
+      if (path.startsWith("/installation/repositories")) return { repositories: [{ full_name: "TanksterAI/a", name: "a", private: true }, { full_name: "TanksterAI/old", name: "old", archived: true }] };
+      return [{ number: 4, draft: false, head: { sha: "c".repeat(40), ref: "f", repo: { full_name: "TanksterAI/a" } }, base: { sha: "d".repeat(40), ref: "main" }, user: { login: "u", type: "User" }, author_association: "MEMBER" }];
+    },
+  };
+  const fx = createEffects({}, { app });
+  assert.deepEqual([...(await fx.installedRepos())], [{ full: "TanksterAI/a", name: "a", private: true }], "archived repositories are left out");
+  const pulls = await fx.openPulls("TanksterAI/a");
+  assert.equal(pulls[0].number, 4);
+  assert.equal(pulls[0].head.repo, "TanksterAI/a");
+  assert.deepEqual(pulls[0].author, { login: "u", association: "MEMBER", bot: false });
+  assert.deepEqual(calls.filter((c) => c[0] === "token").map((c) => c[1]), [{ metadata: "read", pull_requests: "read" }, { metadata: "read", pull_requests: "read" }]);
+  assert.ok(calls.every((c) => c[0] === "token" || c[0] === "GET"), "read only");
+});
+
+test("installationTokenAll refuses anything but read permissions", async () => {
+  const { createGithubApp } = await import("../src/github-app.js");
+  const app = createGithubApp({ appId: 1, privateKeyPem: "x", fetcher: async () => { throw new Error("no network"); } });
+  await assert.rejects(app.installationTokenAll({ contents: "write" }), /read-only/);
 });

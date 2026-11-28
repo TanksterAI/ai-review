@@ -56,6 +56,7 @@ export function memoryKv() {
     ops: 0,
     async get(k) { kv.ops++; return m.has(k) ? m.get(k) : null; },
     async put(k, v) { kv.ops++; m.set(k, String(v)); },
+    async delete(k) { kv.ops++; m.delete(k); },
   };
   return kv;
 }
@@ -126,13 +127,14 @@ export function memoryStorage() {
 }
 
 // Fake GitHub side effects, recording every call.
-export function fakeEffects({ writers = [] } = {}) {
+export function fakeEffects({ writers = [], maintainers } = {}) {
   const calls = [];
   return {
     calls,
     async dispatch(jobId) { calls.push(["dispatch", jobId]); },
     async comment(repo, pr, body) { calls.push(["comment", repo, pr, body]); },
     async canWrite(repo, login) { calls.push(["canWrite", repo, login]); return writers.includes(login); },
+    async canMaintain(repo, login) { calls.push(["canMaintain", repo, login]); return (maintainers ?? writers).includes(login); },
     async setStatus(repo, sha, state, description) { calls.push(["setStatus", repo, sha, state, description]); return true; },
     async cloneToken(repo) { calls.push(["cloneToken", repo]); return "ghs_clone"; },
     async postReview(repo, pr, review) { calls.push(["postReview", repo, pr, review]); return { inline: review.comments.length }; },
@@ -151,4 +153,24 @@ export function askedFindings(user) {
 // (the verifier's time budget) never runs out unless a test makes it.
 export function testSleep(ms) {
   return ms >= 60_000 ? new Promise(() => {}) : Promise.resolve();
+}
+
+// A D1 look-alike over node:sqlite (FTS5 included), for the memory tests.
+import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
+
+export function fakeD1() {
+  const db = new DatabaseSync(":memory:");
+  // Every migration, in order. Triggers hold semicolons: split on a semicolon that ends a statement line.
+  for (const f of ["0001_memory.sql", "0002_memory_update_trigger.sql"]) {
+    const sql = readFileSync(new URL(`../migrations/${f}`, import.meta.url), "utf8");
+    for (const stmt of sql.split(/;\s*\n(?=CREATE|$)/).map((s) => s.trim()).filter(Boolean)) db.exec(`${stmt.replace(/;$/, "")};`);
+  }
+  const make = (text, args = []) => ({
+    bind: (...a) => make(text, a),
+    async all() { return { results: db.prepare(text).all(...args.map(clean)) }; },
+    async run() { const r = db.prepare(text).run(...args.map(clean)); return { meta: { last_row_id: Number(r.lastInsertRowid), changes: Number(r.changes) } }; },
+  });
+  const clean = (v) => (v === undefined ? null : v);
+  return { prepare: (t) => make(t), async batch(list) { return Promise.all(list.map((s) => s.run())); }, raw: db };
 }
