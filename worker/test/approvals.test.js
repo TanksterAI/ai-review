@@ -1202,13 +1202,15 @@ test("a withdrawal whose final summary edit fails files its change request once"
   m.fx.postReview = async (_r, _p, review) => { m.calls.push(["postReview", review]); return { inline: 0, event: review.event }; }; // 55 still listed
   const notice = m.obj.noticeApproval.bind(m.obj);
   let fail = true;
-  m.obj.noticeApproval = async (...a) => { if (fail) { fail = false; throw new Error("502"); } return notice(...a); };
+  let written = 0;
+  m.obj.noticeApproval = async (...a) => { if (fail) { fail = false; throw new Error("502"); } written++; return notice(...a); };
   await m.obj.outbox({ type: "decide", reopened: true });
   m.obj.ctx.storage.alarm = null;
   await m.obj.alarm().catch(() => {});
   m.setNow(NOW + 60_000);
   await drain(m.obj);
   assert.equal(m.calls.filter((c) => c[0] === "postReview" && c[1].event === "REQUEST_CHANGES").length, 1, "one change request");
+  assert.ok(written >= 1, "an ordinary decision writes the notice the withdrawal could not");
 });
 
 test("one unlisted resolver on two threads is checked once", async () => {

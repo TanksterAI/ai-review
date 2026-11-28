@@ -108,6 +108,56 @@ test("a redirect (a renamed repository) is followed by hand and counted, and nev
   assert.ok(s.subrequests() - before <= 4, "hops are bounded");
 });
 
+test("redirect edge cases: a relative 308 is followed, a loop stops at four requests, a bad Location fails at once", async () => {
+  const seen = [];
+  const cancelled = [];
+  const body = (name) => new ReadableStream({ cancel() { cancelled.push(name); } });
+  const fetcher = async (url) => {
+    seen.push(url);
+    if (url.endsWith("/repos/TanksterAI/moved")) return new Response(body("moved"), { status: 308, headers: { location: "/repositories/7" } });
+    if (url.endsWith("/repositories/7")) return Response.json({ id: 7 });
+    if (url.endsWith("/repos/TanksterAI/near")) return new Response(null, { status: 307, headers: { location: "far" } });
+    if (url.endsWith("/repos/TanksterAI/far")) return Response.json({ id: 8 });
+    if (url.endsWith("/repos/TanksterAI/loop")) return new Response(body("loop"), { status: 302, headers: { location: "https://api.github.com/repos/TanksterAI/loop" } });
+    if (url.endsWith("/repos/TanksterAI/nowhere")) return new Response(body("nowhere"), { status: 301 });
+    if (url.endsWith("/repos/TanksterAI/garbled")) return new Response(body("garbled"), { status: 307, headers: { location: "http://[bad" } });
+    return new Response(null, { status: 404 });
+  };
+  const s = createGithubApp({ appId: 1, privateKeyPem: privateKey, fetcher, now: () => NOW }).scope();
+  assert.deepEqual(await s.call("GET", "/repos/TanksterAI/moved", { token: "t" }), { id: 7 });
+  assert.equal(seen.at(-1), "https://api.github.com/repositories/7", "resolved against GitHub's API");
+  assert.equal(s.subrequests(), 2);
+  assert.ok(cancelled.includes("moved"), "a redirect's body is cancelled, not left open");
+  assert.deepEqual(await s.call("GET", "/repos/TanksterAI/near", { token: "t" }), { id: 8 }, "a relative path resolves against the URL it came from");
+  assert.equal(s.subrequests(), 4);
+
+  seen.length = 0;
+  await assert.rejects(s.call("GET", "/repos/TanksterAI/loop", { token: "t" }), (e) => e instanceof GithubAppError && /redirect/.test(e.message));
+  assert.equal(seen.length, 4, "the first request and three hops, no more");
+  assert.equal(s.subrequests(), 8, "each of them counted");
+  assert.ok(cancelled.includes("loop"));
+
+  for (const name of ["nowhere", "garbled"]) {
+    seen.length = 0;
+    await assert.rejects(s.call("GET", `/repos/TanksterAI/${name}`, { token: "t" }), (e) => e instanceof GithubAppError && /redirect/.test(e.message), name);
+    assert.equal(seen.length, 1, `${name}: fails at once`);
+    assert.ok(cancelled.includes(name), `${name}: its body is cancelled`);
+  }
+});
+
+test("an installation-wide read token is counted in its scope and cached", async () => {
+  const gh = fakeGithub();
+  const app = createGithubApp({ appId: 1, privateKeyPem: privateKey, fetcher: gh.fetcher, now: () => NOW });
+  const a = app.scope();
+  await a.installationTokenAll({ metadata: "read" });
+  assert.equal(a.subrequests(), gh.calls.length, "the lookup and the token are counted");
+  assert.equal(gh.calls.length, 2);
+  const b = app.scope();
+  await b.installationTokenAll({ metadata: "read" });
+  assert.equal(gh.calls.length, 2, "served from the cache");
+  assert.equal(b.subrequests(), 0);
+});
+
 test("a fresh token is minted every time and never cached or served from the cache", async () => {
   // Two runs on one repository: the first revokes its token when it ends, so
   // the second must never be handed the same one.

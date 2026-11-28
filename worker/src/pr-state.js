@@ -1579,13 +1579,14 @@ export class PrState {
       }
       // The summary's notice must not still say approved: it lists what is open.
       // Best effort: the withdrawal (and any change request) stands, and a
-      // retry for the notice alone would request changes again. The next
-      // decision writes it.
+      // retry of the withdrawal would request changes again. So an ordinary
+      // decision is queued instead: with threads open it only writes the notice.
       if (open.length || inBody.length) {
         try {
           await this.noticeApproval(fx, key, { withheld: head, open, inBody, slug });
         } catch (e) {
           console.log(JSON.stringify({ svc: "ai-review", ev: "notice_failed", pr: key.pr, error: String(e?.message ?? e).slice(0, 200) }));
+          await this.queueDecide({});
         }
       }
       return undefined;

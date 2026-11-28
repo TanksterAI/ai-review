@@ -6,9 +6,10 @@
 // - App JWTs are RS256, issued 60 s in the past (clock skew), valid for
 //   GitHub's maximum of 10 minutes, and reused for 7 (3 minutes of margin):
 //   RSA signing is the costly part of 10 ms of CPU.
-// - Installation tokens are always minted for named repositories and a named
-//   subset of permissions, never for the whole installation, and cached until
-//   five minutes before they expire. A token handed to someone else who will
+// - Installation tokens are minted for named repositories and a named subset
+//   of permissions, and cached until five minutes before they expire. The one
+//   installation-wide token (installationTokenAll) is read-only: it lists what
+//   is installed and which pull requests are open. A token handed to someone else who will
 //   revoke it (the runner deletes its token when its run ends) is minted fresh
 //   and never cached: a shared one would be revoked under every other run for
 //   the same repository.
@@ -115,8 +116,16 @@ export function createGithubApp({ appId, privateKeyPem, fetcher = fetch, now = (
         body: body ? JSON.stringify(body) : undefined,
       });
       if (![301, 302, 307, 308].includes(res.status)) break;
-      const next = new URL(res.headers.get("location") ?? "", url);
-      if (next.origin !== new URL(API).origin || hops >= 3) {
+      // A redirect's body is never read: cancelled, it frees the connection.
+      await res.body?.cancel().catch(() => {});
+      let next = null;
+      try {
+        const location = res.headers.get("location");
+        if (location) next = new URL(location, url);
+      } catch {
+        next = null; // a Location that is not a URL
+      }
+      if (!next || next.origin !== new URL(API).origin || hops >= 3) {
         throw new GithubAppError(`GitHub ${method} ${path.split("?")[0]} failed: a redirect it does not follow`, res.status);
       }
       hop();
