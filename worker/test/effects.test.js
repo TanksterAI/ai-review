@@ -72,6 +72,20 @@ test("canWrite: write, maintain and admin; not read, not unknown users, not odd 
   assert.deepEqual(app.log.tokens[0].permissions, { pull_requests: "write" });
 });
 
+test("canMaintain: maintain and admin only; write, read, unknown users and odd logins are refused", async () => {
+  const levels = { a: "write", b: "maintain", c: "admin", d: "read" };
+  const app = fakeApp((m, path) => {
+    const login = path.split("/")[5];
+    if (login === "ghost") return Object.assign(new Error("nf"), { status: 404 });
+    return { permission: levels[login] };
+  });
+  const fx = createEffects({}, { app });
+  for (const [login, ok] of [["a", false], ["b", true], ["c", true], ["d", false], ["ghost", false]]) {
+    assert.equal(await fx.canMaintain("TanksterAI/x", login), ok, login);
+  }
+  assert.equal(await fx.canMaintain("TanksterAI/x", "../admin"), false);
+});
+
 test("cloneToken is read-only and fresh for every run (the runner revokes it)", async () => {
   const app = fakeApp();
   await createEffects({}, { app }).cloneToken("TanksterAI/browser-relay");
