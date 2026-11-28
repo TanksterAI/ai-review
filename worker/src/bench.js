@@ -120,14 +120,27 @@ export async function handleBench(request, env, deps = {}) {
   }
   if (!Array.isArray(input?.files) || input.files.length === 0 || input.files.length > 200) return json(400, { status: "rejected", reason: "files must be an array of 1 to 200" });
 
+  const r = await runBench(env, input, deps);
+  return json(r.code, r.body);
+}
+
+// The measuring itself, apart from who may ask: the draft chain, then grounding,
+// then (unless off) the verifier, over the diff in `input`. Returns {code, body};
+// handleBench sends it, and the hourly suite (bench-suite.js) scores it.
+export async function runBench(env, input, deps = {}) {
+  const res = (code, body) => ({ code, body });
+  const cfg = config(env);
+  const now = deps.now ?? (() => Date.now());
+  const sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const fetchImpl = deps.fetch ?? ((...a) => fetch(...a));
   const chainText = input.chain === undefined ? null : cleanChain(input.chain);
-  if (input.chain !== undefined && !chainText) return json(400, { status: "rejected", reason: "chain must be kind:model entries (anthropic, gemini or workers-ai), at most 8" });
+  if (input.chain !== undefined && !chainText) return res(400, { status: "rejected", reason: "chain must be kind:model entries (anthropic, gemini or workers-ai), at most 8" });
   const verifyText = input.verify_chain === undefined ? null : cleanChain(input.verify_chain);
-  if (input.verify_chain !== undefined && !verifyText) return json(400, { status: "rejected", reason: "verify_chain must be kind:model entries" });
+  if (input.verify_chain !== undefined && !verifyText) return res(400, { status: "rejected", reason: "verify_chain must be kind:model entries" });
   const benchEnv = { ...env, ...(chainText ? { DRAFT_CHAIN: chainText } : {}), ...(verifyText ? { VERIFY_CHAIN: verifyText } : {}) };
 
   const prepared = prepareFiles(input.files, { maxChars: cfg.maxChars });
-  if (prepared.included.length === 0) return json(200, { status: "skipped", reason: "no reviewable text changes", omitted: prepared.omitted });
+  if (prepared.included.length === 0) return res(200, { status: "skipped", reason: "no reviewable text changes", omitted: prepared.omitted });
 
   const repository = "TanksterAI/bench";
   const { instructions, input: modelInput } = buildPrompt({ repository, title: input.title, body: input.body, prepared, tag: randomTag() });
@@ -138,7 +151,7 @@ export async function handleBench(request, env, deps = {}) {
   const drafted = await draftWithChain({ providers, instructions, modelInput, chars, cfg, deps: d, started, repository, pr: 0 });
   if (!drafted.answer) {
     const why = drafted.outcomes.map((o) => `${o.id ?? ""} ${o.kind}: ${o.reason ?? ""}`.trim());
-    return json(drafted.timedOut || drafted.late ? 503 : 502, { status: "failed", reason: "no model in the chain gave an answer", outcomes: why, usage: { drafting: { usd: drafted.usd, neurons: drafted.neurons, ...(drafted.late ? { partial: true } : {}) } } });
+    return res(drafted.timedOut || drafted.late ? 503 : 502, { status: "failed", reason: "no model in the chain gave an answer", outcomes: why, usage: { drafting: { usd: drafted.usd, neurons: drafted.neurons, ...(drafted.late ? { partial: true } : {}) } } });
   }
   const { answer, used } = drafted;
   const raw = Array.isArray(answer.findings) ? answer.findings : [];
@@ -155,7 +168,7 @@ export async function handleBench(request, env, deps = {}) {
   if (input.verify === false || verifyOff(benchEnv)) {
     out.shown = [...grounded.classified.inline, ...grounded.classified.general].map(brief);
     out.verified = null;
-    return json(200, out);
+    return res(200, out);
   }
   const verified = await verifyFindings({ classified: grounded.classified, prepared, title: input.title, body: input.body, drafter: used, env: benchEnv, cfg, deps: d, started });
   if (verified.outcome.kind !== "ok") {
@@ -163,7 +176,7 @@ export async function handleBench(request, env, deps = {}) {
     // still listed, unconfirmed, with the stage and the reason it stopped at.
     const reason = verified.outcome.reason ?? "";
     const unconfirmed = [...grounded.classified.inline, ...grounded.classified.general].map((f) => gone("verification", f, reason || `verification stopped (${verified.outcome.kind})`, "unverified"));
-    return json(200, { ...out, verified: { stopped: verified.outcome.kind, reason, calls: verified.calls, partial: true }, usage: { ...out.usage, verification: { usd: verified.usd, neurons: verified.neurons, partial: true } }, shown: [], hidden: unconfirmed });
+    return res(200, { ...out, verified: { stopped: verified.outcome.kind, reason, calls: verified.calls, partial: true }, usage: { ...out.usage, verification: { usd: verified.usd, neurons: verified.neurons, partial: true } }, shown: [], hidden: unconfirmed });
   }
   const { shown, hidden } = applyVerdicts(grounded.classified, grounded.dropped, verified.verdicts);
   out.shown = [...shown.inline, ...shown.general].map(brief);
@@ -172,5 +185,5 @@ export async function handleBench(request, env, deps = {}) {
   out.verified = { calls: verified.calls, hidden: refused.length, off: !!verified.off };
   out.hidden = refused.map((h) => gone("verification", h, h.reason, h.status));
   out.usage.verification = { usd: verified.usd, neurons: verified.neurons, ...(verified.late ? { partial: true } : {}) };
-  return json(200, out);
+  return res(200, out);
 }

@@ -228,6 +228,21 @@ export function createEffects(env, deps = {}) {
       }
     },
 
+    // A text file on the repository's default branch (at most 1 MB, as the
+    // contents API sends it), or null when it is not there or not a file.
+    async file(repoFull, path) {
+      const name = nameOf(repoFull);
+      const enc = String(path).split("/").map(encodeURIComponent).join("/");
+      try {
+        const out = await app.call("GET", `/repos/${ORG}/${name}/contents/${enc}`, { token: await app.installationToken([name], READ_SCOPE) });
+        if (Array.isArray(out) || out?.type !== "file" || typeof out.content !== "string") return null;
+        return new TextDecoder().decode(base64Bytes(out.content));
+      } catch (e) {
+        if (e.status === 404) return null;
+        throw e;
+      }
+    },
+
     // The commit status the merge gate reads (needs the App's statuses:write).
     // state: pending, success, failure or error. Returns false when the App
     // does not have that permission yet, rather than failing the review.
