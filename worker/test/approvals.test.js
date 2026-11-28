@@ -314,7 +314,9 @@ test("a withdrawal that GitHub accepts but whose approvals keep standing request
   assert.equal(((await m.storage.get("outbox")) ?? []).length, 0, "ended, not held forever");
   assert.equal(calls, 40, "each approval dismissed once, never again");
   assert.equal(m.calls.filter((c) => c[0] === "postReview" && c[1].event === "REQUEST_CHANGES").length, 1);
-  assert.equal(await m.storage.get("withdrawn"), undefined, "the withdrawal's record is cleared");
+  // GitHub still lists them: the record is kept (cleared by a complete read
+  // that no longer lists them, or by an approval), so none is dismissed twice.
+  assert.equal((await m.storage.get("withdrawn")).length, 40, "the accepted dismissals are kept");
 
   // A single batch whose ids were all dismissed already (an earlier
   // withdrawal was cut short): none is dismissed again; changes are requested.
@@ -1109,6 +1111,60 @@ test("only the latest approval's own record makes it not current", async () => {
   await m.storage.put("withdrawn", [55]);
   await decide(m);
   assert.equal(approvals(m.calls).length, 0, "77 stands at the head");
+});
+
+test("a change request does not forget the dismissals GitHub accepted: a retry never dismisses them twice", async () => {
+  const m = await make({ threads: [thread("t1", false)], decision: { state: "APPROVED", commitId: HEAD, id: 77, approvedIds: [55, 77] } });
+  const tried = [];
+  m.fx.dismissReview = async (_r, _p, id) => { tried.push(id); return id === 77; }; // 77 accepted (still listed), 55 refused
+  // The change request is filed, but GitHub's list still names both.
+  m.fx.postReview = async (_r, _p, review) => { m.calls.push(["postReview", review]); return { inline: 0, event: review.event }; };
+  const notice = m.obj.noticeApproval.bind(m.obj);
+  let fail = true;
+  m.obj.noticeApproval = async (...a) => { if (fail) { fail = false; throw new Error("502"); } return notice(...a); };
+  await m.obj.outbox({ type: "decide", reopened: true });
+  m.obj.ctx.storage.alarm = null;
+  await m.obj.alarm().catch(() => {});
+  m.setNow(NOW + 60_000);
+  await drain(m.obj);
+  assert.equal(tried.filter((x) => x === 77).length, 1, `77 dismissed once: ${tried}`);
+});
+
+test("a guessed withdrawal queues its re-decision before anything that can fail", async () => {
+  // Refused dismissal, and GitHub files the change request only as a
+  // comment (the alarm throws): the ordinary decision is already queued.
+  const people = writersOf(1001);
+  const m = await make({ threads: resolvedBy(writersOf(6, "late")), decision: { state: "APPROVED", commitId: HEAD, id: 7, approvedIds: [7] } });
+  const lim = limited(m, { writers: () => true, people });
+  m.fx.dismissReview = async () => false;
+  const post = m.fx.postReview;
+  m.fx.postReview = async (r, p, review) => (review.event === "REQUEST_CHANGES" ? (m.calls.push(["postReview", review]), { inline: 0, event: "COMMENT" }) : post(r, p, review));
+  await m.obj.outbox({ type: "decide", reopened: true });
+  await step(m, lim, NOW + 1000).catch(() => {});
+  assert.ok(m.calls.some((c) => c[0] === "postReview"), "the change request was tried");
+  assert.ok(((await m.storage.get("outbox")) ?? []).some((x) => x.type === "decide" && !x.reopened), "an ordinary decision is queued");
+});
+
+test("a recorded dismissal does not count as standing for the renewal gate: a writer's approve is a first approval", async () => {
+  for (const [recorded, approved] of [[[7], 1], [[], 0]]) {
+    const m = await make({ reviewed: "b".repeat(40), decision: { state: "APPROVED", commitId: "c".repeat(40), id: 7, approvedIds: [7] } });
+    await m.storage.put("withdrawn", recorded);
+    await decide(m, { force: true, login: "rishitank" });
+    assert.equal(approvals(m.calls).length, approved, `recorded=${recorded}`);
+  }
+});
+
+test("a complete read that no longer lists the dismissed approvals clears their record", async () => {
+  const m = await make({ threads: [thread("t1", false)], decision: { state: "CHANGES_REQUESTED", commitId: HEAD, id: 9, approvedIds: [] } });
+  await m.storage.put("withdrawn", [5, 7]);
+  await decide(m, { reopened: true });
+  assert.equal(await m.storage.get("withdrawn"), undefined, "cleared");
+  // A truncated read may hide them: kept (nothing open, so no withdrawal runs).
+  const t = await make({ threads: [thread("t1", true)], decision: { state: null, commitId: null, id: null, approvedIds: [], truncated: true } });
+  await t.storage.put("withdrawn", [5, 7]);
+  t.fx.dismissReview = async () => true;
+  await decide(t, { reopened: true });
+  assert.deepEqual(await t.storage.get("withdrawn"), [5, 7], "kept");
 });
 
 test("one unlisted resolver on two threads is checked once", async () => {

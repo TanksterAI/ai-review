@@ -1456,6 +1456,11 @@ export class PrState {
             await this.ctx.storage.put("withdrawn", [...done]);
           }
         }
+        // Withdrawn on an unchecked resolver: the ordinary decision is queued
+        // now, before anything that can fail (a notice, a change request filed
+        // only as a comment), as a retry may check them all, find writers and
+        // so never come back to it.
+        if (guessed) await this.queueDecide({});
         // More than one alarm's subrequests: the rest go in the next alarms
         // (each one reads the approvals still standing again), and the notice
         // says withheld meanwhile. Every batch, the last and a first-and-only
@@ -1472,10 +1477,6 @@ export class PrState {
           } catch (e) {
             console.log(JSON.stringify({ svc: "ai-review", ev: "notice_failed", pr: key.pr, error: String(e?.message ?? e).slice(0, 200) }));
           }
-          // Withdrawn on an unchecked resolver: the ordinary decision is queued
-          // now, as the next alarm may check them all, find writers and so
-          // never come back to it.
-          if (guessed) await this.queueDecide({});
           return { holdUntil: this.now() + 1000 };
         }
         if (!dismissed || decision?.truncated) {
@@ -1484,6 +1485,10 @@ export class PrState {
           // so fail and let the outbox try again within its limit.
           if (filed?.event && filed.event !== "REQUEST_CHANGES") throw new Error("the approval could not be withdrawn: GitHub filed the change request as a comment");
         }
+        // The accepted dismissals are kept (GitHub may still list them): a
+        // retry never dismisses them again. A complete read that no longer
+        // lists any of them clears the record (below), as does an approval.
+      } else if (!decision?.truncated && !standing.length) {
         await this.ctx.storage.delete("withdrawn");
       }
       // The summary's notice must not still say approved: it lists what is open.
@@ -1515,7 +1520,9 @@ export class PrState {
       await this.noticeApproval(fx, key, { approved: head });
       return undefined;
     }
-    const stands = decision?.state === "APPROVED" || (Array.isArray(decision?.approvedIds) && decision.approvedIds.length > 0);
+    // A dismissal it recorded does not stand, as the latest review or in the list.
+    const stands = (decision?.state === "APPROVED" && !withdrawn.has(decision.id))
+      || (Array.isArray(decision?.approvedIds) && decision.approvedIds.some((id) => !withdrawn.has(id)));
     if (stands && (await this.state()).lastCompleteReviewed !== head) {
       // An approval of an older commit is renewed only over a complete review
       // of the head, even when a writer's command forces the decision: the

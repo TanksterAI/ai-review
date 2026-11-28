@@ -80,10 +80,12 @@ test("writers: everyone with write access, from the collaborators list in pages 
   assert.equal(call.method, "GET");
   assert.match(call.path, /^\/repos\/TanksterAI\/x\/collaborators\?affiliation=all&per_page=100&page=1$/);
   // Ten full pages: there may be more, so it is incomplete.
-  const many = fakeApp((m, path) => people(100, (Number(path.split("page=")[1]) - 1) * 100));
+  const pageOf = (path) => Number(new URL(path, "https://x").searchParams.get("page"));
+  const many = fakeApp((m, path) => people(100, (pageOf(path) - 1) * 100));
   const big = await createEffects({}, { app: many }).writers("TanksterAI/x");
   assert.equal(big.complete, false);
-  assert.equal(many.log.calls.length, 10);
+  assert.deepEqual(many.log.calls.map((c) => pageOf(c.path)), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], "ten pages, in order");
+  assert.ok(big.logins.has("user-998"), "a writer from page 10 is read");
 });
 
 test("canWrite: write, maintain and admin; not read, not unknown users, not odd logins", async () => {
