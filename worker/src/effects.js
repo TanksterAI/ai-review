@@ -26,8 +26,12 @@ const STATUS_SCOPE = { statuses: "write" };
 // Reading threads through GraphQL names each comment's commit: Commit
 // objects need contents:read as well.
 const THREAD_SCOPE = { contents: "read", pull_requests: "write" };
-// The review's context reads (the file list, a file's text, a code search) are optional, so each has a deadline: one that gets no answer is skipped (review-run.js), and never holds the review's step open.
-export const READ_TIMEOUT_MS = 30_000;
+// Reading the pull request's conversation and the checks on its head: the
+// installation already holds these (accepted 14 Nov).
+const CONTEXT_SCOPE = { contents: "read", pull_requests: "read" };
+// The checks are read with a token of their own: an installation without one of
+// these permissions loses the checks, never the conversation.
+const CI_SCOPE = { contents: "read", checks: "read", statuses: "read", actions: "read" };
 export const STATUS_CONTEXT = "Tankster AI Review";
 export const MARKER = "<!-- tankster-ai-review -->";
 
@@ -154,16 +158,15 @@ export function createEffects(env, deps = {}) {
       return app.call("GET", `/repos/${ORG}/${name}/compare/${base}...${head}?per_page=100`, { token: await app.installationToken([name], READ_SCOPE) });
     },
 
-    // A blob's bytes (GitHub sends them base64-encoded), or null if it is gone. With maxBytes, a blob that cannot fit is never read whole: the answer is cut off at the size that many bytes make in GitHub's JSON (base64, a line break every 60 characters, a little else), and the result is {tooLarge: true, bytes: empty, size: Infinity}.
-    async blob(repoFull, sha, { maxBytes } = {}) {
+    // A blob's bytes (GitHub sends them base64-encoded), or null if it is gone.
+    async blob(repoFull, sha) {
       const name = nameOf(repoFull);
       if (!/^[0-9a-f]{40}$/.test(String(sha))) throw new Error("not a blob id");
       try {
-        const out = await app.call("GET", `/repos/${ORG}/${name}/git/blobs/${sha}`, { token: await app.installationToken([name], READ_SCOPE), timeoutMs: READ_TIMEOUT_MS, ...(maxBytes > 0 ? { maxBytes: Math.ceil(maxBytes * 1.4) + 4096 } : {}) });
+        const out = await app.call("GET", `/repos/${ORG}/${name}/git/blobs/${sha}`, { token: await app.installationToken([name], READ_SCOPE) });
         return { bytes: base64Bytes(out?.content ?? ""), size: Number(out?.size) || 0 };
       } catch (e) {
         if (e.status === 404) return null;
-        if (e.tooLarge) return { bytes: new Uint8Array(0), size: Number.POSITIVE_INFINITY, tooLarge: true };
         throw e;
       }
     },
@@ -180,24 +183,6 @@ export function createEffects(env, deps = {}) {
         if (e.status === 404) return null;
         throw e;
       }
-    },
-
-    // Every file of a commit (a tree, recursive), for the review's context.
-    // GitHub cuts a very large tree and says so (truncated).
-    async tree(repoFull, sha) {
-      const name = nameOf(repoFull);
-      if (!/^[0-9a-f]{40}$/.test(String(sha))) throw new Error("not a commit id");
-      return app.call("GET", `/repos/${ORG}/${name}/git/trees/${sha}?recursive=1`, { token: await app.installationToken([name], READ_SCOPE), timeoutMs: READ_TIMEOUT_MS });
-    },
-
-    // Where a name is used in the repository (code search of its default
-    // branch), with the matching fragments. Needs no more than contents:read.
-    async searchCode(repoFull, symbol) {
-      const name = nameOf(repoFull);
-      if (!/^[A-Za-z_$][\w$]{2,79}$/.test(String(symbol))) throw new Error("not a name to search for");
-      const q = encodeURIComponent(`"${symbol}" repo:${ORG}/${name}`);
-      const out = await app.call("GET", `/search/code?q=${q}&per_page=10`, { token: await app.installationToken([name], READ_SCOPE), accept: "application/vnd.github.text-match+json", timeoutMs: READ_TIMEOUT_MS });
-      return Array.isArray(out?.items) ? out.items : [];
     },
 
     // The commit status the merge gate reads (needs the App's statuses:write).
@@ -319,7 +304,7 @@ export function createEffects(env, deps = {}) {
         const conn = data?.repository?.pullRequest?.reviewThreads;
         for (const t of conn?.nodes ?? []) {
           const c = t?.comments?.nodes?.[0];
-          if (!c || c.author?.login !== botLogin) continue;
+          if (!c || String(c.author?.login ?? "").toLowerCase() !== String(botLogin).toLowerCase()) continue;
           out.push({
             id: t.id, resolved: Boolean(t.isResolved), outdated: Boolean(t.isOutdated), path: t.path ?? null,
             line: Number.isInteger(t.line) ? t.line : null, originalLine: Number.isInteger(t.originalLine) ? t.originalLine : null,
@@ -328,6 +313,8 @@ export function createEffects(env, deps = {}) {
             commentId: commentIdOf(c.fullDatabaseId ?? c.databaseId), body: String(c.body ?? ""), diffHunk: String(c.diffHunk ?? ""),
             originalCommit: c.originalCommit?.oid ?? null, findingId: findingIdOf(c.body),
             resolvedBy: t.resolvedBy?.login ?? null,
+            // Has this App already answered in the thread (so a person may have reopened it)?
+            repliedByUs: (t.tail?.nodes ?? []).some((n) => String(n?.body ?? "").includes(MARKER)),
           });
         }
         if (!conn?.pageInfo?.hasNextPage) return out;
@@ -338,12 +325,95 @@ export function createEffects(env, deps = {}) {
       throw new Error("too many review threads to list");
     },
 
+    // The pull request's conversation: comments, review bodies and review
+    // threads with their replies (the first comment and the latest four).
+    // Bounded: three pages of 100 comments and of reviews, four pages of 50
+    // threads. GitHub lists oldest first, so a pull request past a bound loses
+    // its newest, and `more` says so. A thread page that fails ends the list
+    // there (the comments and reviews already read are kept), and says so too.
+    async conversation(repoFull, pr) {
+      const name = nameOf(repoFull);
+      const token = await app.installationToken([name], CONTEXT_SCOPE);
+      let moreTalk = false;
+      const pages = async (path) => {
+        const out = [];
+        for (let page = 1; page <= 3; page++) {
+          const got = await app.call("GET", `${path}${path.includes("?") ? "&" : "?"}per_page=100&page=${page}`, { token });
+          if (!Array.isArray(got)) break;
+          out.push(...got);
+          if (got.length < 100) break;
+          if (page === 3) moreTalk = true;
+        }
+        return out;
+      };
+      const person = (u, assoc) => ({ login: String(u?.login ?? ""), type: u?.type ?? null, association: assoc ?? null });
+      const comments = (await pages(`/repos/${ORG}/${name}/issues/${Number(pr)}/comments`)).map((c) => ({ id: c.id, ...person(c.user, c.author_association), body: String(c.body ?? ""), at: c.created_at ?? null }));
+      const reviews = (await pages(`/repos/${ORG}/${name}/pulls/${Number(pr)}/reviews`)).map((r) => ({ id: r.id, ...person(r.user, r.author_association), state: r.state ?? "", body: String(r.body ?? ""), at: r.submitted_at ?? null }));
+      const threads = [];
+      let after = null;
+      let more = false;
+      try {
+        for (let page = 0; page < 4; page++) {
+          const data = await graphql(token, CONVERSATION_QUERY, { owner: ORG, name, pr: Number(pr), after });
+          const conn = data?.repository?.pullRequest?.reviewThreads;
+          for (const t of conn?.nodes ?? []) {
+            const seen = new Set();
+            const said = [...(t.head?.nodes ?? []), ...(t.tail?.nodes ?? [])].filter((c) => c && !seen.has(c.id) && seen.add(c.id));
+            threads.push({
+              id: t.id, resolved: Boolean(t.isResolved), outdated: Boolean(t.isOutdated), path: t.path ?? null,
+              line: Number.isInteger(t.line) ? t.line : null, originalLine: Number.isInteger(t.originalLine) ? t.originalLine : null,
+              resolvedBy: t.resolvedBy?.login ?? null,
+              comments: said.map((c) => ({ login: String(c?.author?.login ?? ""), type: c?.author?.__typename === "Bot" ? "Bot" : "User", association: c?.authorAssociation ?? null, body: String(c?.body ?? ""), at: c?.createdAt ?? null })),
+            });
+          }
+          more = Boolean(conn?.pageInfo?.hasNextPage);
+          if (!more) break;
+          after = conn.pageInfo.endCursor;
+        }
+      } catch {
+        more = true;
+      }
+      return { comments, reviews, threads, moreThreads: more, moreTalk };
+    },
+
+    // What the checks, statuses and workflow runs say about one commit. Each
+    // part that cannot be read (a permission the App lacks, say) is left out
+    // and named in `missing`; the others are still returned.
+    async ciState(repoFull, sha) {
+      const name = nameOf(repoFull);
+      if (!SHA.test(String(sha))) throw new Error("not a commit id");
+      const token = await app.installationToken([name], CI_SCOPE);
+      const missing = [];
+      let truncated = false;
+      const read = async (what, path, pick) => {
+        try {
+          return pick(await app.call("GET", path, { token }));
+        } catch (e) {
+          missing.push(what);
+          return [];
+        }
+      };
+      const base = `/repos/${ORG}/${name}`;
+      const checks = await read("checks", `${base}/commits/${sha}/check-runs?per_page=100`, (r) => { if ((r?.total_count ?? 0) > 100) truncated = true; return (r?.check_runs ?? []).map((c) => ({ name: c.name, status: c.status, conclusion: c.conclusion, title: c.output?.title ?? "", summary: String(c.output?.summary ?? "").slice(0, 400) })); });
+      const statuses = await read("statuses", `${base}/commits/${sha}/status?per_page=100`, (r) => (r?.statuses ?? []).map((x) => ({ context: x.context, state: x.state, description: x.description ?? "" })));
+      const runs = await read("workflow runs", `${base}/actions/runs?head_sha=${sha}&per_page=30`, (r) => (r?.workflow_runs ?? []).map((x) => ({ name: x.name, status: x.status, conclusion: x.conclusion, event: x.event })));
+      return { checks, statuses, runs, missing, truncated };
+    },
+
     async resolveThread(repoFull, threadId) {
       const name = nameOf(repoFull);
       if (!/^[A-Za-z0-9_-]{1,100}$/.test(String(threadId))) throw new Error("not a thread id");
       const token = await app.installationToken([name], THREAD_SCOPE);
       const data = await graphql(token, RESOLVE_MUTATION, { id: threadId });
       return data?.resolveReviewThread?.thread?.isResolved === true;
+    },
+
+    // A reply in a review thread (any thread of this pull request), marked as ours.
+    async replyToThread(repoFull, pr, commentId, body) {
+      const name = nameOf(repoFull);
+      if (!Number.isSafeInteger(commentId)) throw new Error("not a comment id");
+      const token = await app.installationToken([name], PR_SCOPE);
+      await app.call("POST", `/repos/${ORG}/${name}/pulls/${Number(pr)}/comments/${commentId}/replies`, { token, body: { body: `${MARKER}\n${body}` } });
     },
 
     async editReviewComment(repoFull, commentId, body) {
@@ -394,6 +464,22 @@ const THREADS_QUERY = `query($owner: String!, $name: String!, $pr: Int!, $after:
         nodes {
           id isResolved isOutdated path line originalLine resolvedBy { login }
           comments(first: 1) { nodes { fullDatabaseId author { login } body diffHunk originalCommit { oid } } }
+          tail: comments(last: 3) { nodes { body } }
+        }
+      }
+    }
+  }
+}`;
+// Every comment of every review thread (the replies too), with who wrote it.
+const CONVERSATION_QUERY = `query($owner: String!, $name: String!, $pr: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $pr) {
+      reviewThreads(first: 50, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id isResolved isOutdated path line originalLine resolvedBy { login }
+          head: comments(first: 1) { nodes { id author { login __typename } authorAssociation body createdAt } }
+          tail: comments(last: 4) { nodes { id author { login __typename } authorAssociation body createdAt } }
         }
       }
     }
