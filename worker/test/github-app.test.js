@@ -87,6 +87,27 @@ test("each scope counts only its own requests, sharing the App's tokens", async 
   assert.equal(a.subrequests(), first);
 });
 
+test("a redirect (a renamed repository) is followed by hand and counted, and never off GitHub's API", async () => {
+  const seen = [];
+  const fetcher = async (url, init) => {
+    seen.push([url, init.redirect]);
+    if (url.endsWith("/repos/TanksterAI/old")) return new Response(null, { status: 301, headers: { location: "https://api.github.com/repositories/42" } });
+    if (url.endsWith("/repositories/42")) return Response.json({ id: 42 });
+    if (url.endsWith("/repos/TanksterAI/away")) return new Response(null, { status: 307, headers: { location: "https://evil.example/steal" } });
+    if (url.endsWith("/repos/TanksterAI/loop")) return new Response(null, { status: 302, headers: { location: "https://api.github.com/repos/TanksterAI/loop" } });
+    return new Response(null, { status: 404 });
+  };
+  const s = createGithubApp({ appId: 1, privateKeyPem: privateKey, fetcher, now: () => NOW }).scope();
+  assert.deepEqual(await s.call("GET", "/repos/TanksterAI/old", { token: "t" }), { id: 42 });
+  assert.equal(s.subrequests(), 2, "the hop is counted");
+  assert.ok(seen.every(([, r]) => r === "manual"), "never followed by fetch itself");
+  await assert.rejects(s.call("GET", "/repos/TanksterAI/away", { token: "t" }), /redirect/);
+  assert.ok(!seen.some(([u]) => u.startsWith("https://evil.example")), "the token never leaves GitHub's API");
+  const before = s.subrequests();
+  await assert.rejects(s.call("GET", "/repos/TanksterAI/loop", { token: "t" }), /redirect/);
+  assert.ok(s.subrequests() - before <= 4, "hops are bounded");
+});
+
 test("a fresh token is minted every time and never cached or served from the cache", async () => {
   // Two runs on one repository: the first revokes its token when it ends, so
   // the second must never be handed the same one.

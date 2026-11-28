@@ -466,7 +466,7 @@ function limited(m, { writers = () => false, threadPages = 1, reviewPages = 10, 
     m.fx.writers = async () => {
       listed.calls++;
       spend();
-      const pages = Math.min(10, Math.max(1, Math.ceil(people.length / 100)));
+      const pages = Math.min(10, Math.floor(people.length / 100) + 1); // a full page is followed by one more (empty) read
       for (let i = 0; i < pages; i++) spend();
       // As the reader: ten full pages (1,000) may hide more, so incomplete.
       return { logins: new Set(people.slice(0, 1000).filter(writers).map((l) => l.toLowerCase())), complete: people.length < 1000 };
@@ -1194,6 +1194,21 @@ test("a guessed withdrawal with no approval standing still queues its re-decisio
   await m.obj.outbox({ type: "decide", reopened: true });
   await step(m, lim, NOW + 1000);
   assert.ok(((await m.storage.get("outbox")) ?? []).some((x) => x.type === "decide" && !x.reopened), "an ordinary decision is queued");
+});
+
+test("a withdrawal whose final summary edit fails files its change request once", async () => {
+  const m = await make({ threads: [thread("t1", false)], decision: { state: "APPROVED", commitId: HEAD, id: 55, approvedIds: [55] } });
+  m.fx.dismissReview = async () => false; // refused: changes are requested
+  m.fx.postReview = async (_r, _p, review) => { m.calls.push(["postReview", review]); return { inline: 0, event: review.event }; }; // 55 still listed
+  const notice = m.obj.noticeApproval.bind(m.obj);
+  let fail = true;
+  m.obj.noticeApproval = async (...a) => { if (fail) { fail = false; throw new Error("502"); } return notice(...a); };
+  await m.obj.outbox({ type: "decide", reopened: true });
+  m.obj.ctx.storage.alarm = null;
+  await m.obj.alarm().catch(() => {});
+  m.setNow(NOW + 60_000);
+  await drain(m.obj);
+  assert.equal(m.calls.filter((c) => c[0] === "postReview" && c[1].event === "REQUEST_CHANGES").length, 1, "one change request");
 });
 
 test("one unlisted resolver on two threads is checked once", async () => {

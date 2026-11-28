@@ -1578,7 +1578,16 @@ export class PrState {
         await this.ctx.storage.delete("withdrawn");
       }
       // The summary's notice must not still say approved: it lists what is open.
-      if (open.length || inBody.length) await this.noticeApproval(fx, key, { withheld: head, open, inBody, slug });
+      // Best effort: the withdrawal (and any change request) stands, and a
+      // retry for the notice alone would request changes again. The next
+      // decision writes it.
+      if (open.length || inBody.length) {
+        try {
+          await this.noticeApproval(fx, key, { withheld: head, open, inBody, slug });
+        } catch (e) {
+          console.log(JSON.stringify({ svc: "ai-review", ev: "notice_failed", pr: key.pr, error: String(e?.message ?? e).slice(0, 200) }));
+        }
+      }
       return undefined;
     }
     if (open.length || inBody.length) {

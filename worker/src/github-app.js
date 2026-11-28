@@ -95,18 +95,33 @@ export function createGithubApp({ appId, privateKeyPem, fetcher = fetch, now = (
     return token;
   }
 
-  async function send(method, path, { token, body } = {}) {
-    const res = await fetcher(`${API}${path}`, {
-      method,
-      headers: {
-        accept: "application/vnd.github+json",
-        "x-github-api-version": "2022-11-28",
-        "user-agent": UA,
-        authorization: `Bearer ${token}`,
-        ...(body ? { "content-type": "application/json" } : {}),
-      },
-      body: body ? JSON.stringify(body) : undefined,
-    });
+  // Redirects (a renamed repository answers 301 or 307) are followed by hand:
+  // each hop is a request Workers counts, so the caller counts it too (hop),
+  // and the token only ever goes to GitHub's API. A few hops at most.
+  async function send(method, path, { token, body } = {}, hop = () => {}) {
+    let url = `${API}${path}`;
+    let res;
+    for (let hops = 0; ; hops++) {
+      res = await fetcher(url, {
+        method,
+        redirect: "manual",
+        headers: {
+          accept: "application/vnd.github+json",
+          "x-github-api-version": "2022-11-28",
+          "user-agent": UA,
+          authorization: `Bearer ${token}`,
+          ...(body ? { "content-type": "application/json" } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      if (![301, 302, 307, 308].includes(res.status)) break;
+      const next = new URL(res.headers.get("location") ?? "", url);
+      if (next.origin !== new URL(API).origin || hops >= 3) {
+        throw new GithubAppError(`GitHub ${method} ${path.split("?")[0]} failed: a redirect it does not follow`, res.status);
+      }
+      hop();
+      url = next.href;
+    }
     if (!res.ok) throw new GithubAppError(`GitHub ${method} ${path.split("?")[0]} failed: ${res.status}`, res.status);
     return res.status === 204 ? null : res.json();
   }
@@ -117,7 +132,7 @@ export function createGithubApp({ appId, privateKeyPem, fetcher = fetch, now = (
   function scope() {
     let sent = 0;
     const subrequests = () => sent;
-    const call = (method, path, opts) => { sent++; return send(method, path, opts); };
+    const call = (method, path, opts) => { sent++; return send(method, path, opts, () => { sent++; }); };
 
     async function installation() {
       installationId ??= (await call("GET", `/orgs/${org}/installation`, { token: await appJwt() })).id;
