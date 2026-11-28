@@ -6,17 +6,16 @@
 // - App JWTs are RS256, issued 60 s in the past (clock skew), valid for
 //   GitHub's maximum of 10 minutes, and reused for 7 (3 minutes of margin):
 //   RSA signing is the costly part of 10 ms of CPU.
-// - Installation tokens are always minted for named repositories and a named
-//   subset of permissions, never for the whole installation, and cached until
-//   five minutes before they expire. A token handed to someone else who will
+// - Installation tokens are minted for named repositories and a named subset
+//   of permissions, and cached until five minutes before they expire. The one
+//   installation-wide token (installationTokenAll) is read-only: it lists what
+//   is installed and which pull requests are open. A token handed to someone else who will
 //   revoke it (the runner deletes its token when its run ends) is minted fresh
 //   and never cached: a shared one would be revoked under every other run for
 //   the same repository.
 
 const API = "https://api.github.com";
 const UA = "tankster-ai-review";
-// Minting a token is the first step of every read, so it has a deadline too: a call that gets no answer is cut off (an abort that reads as a timeout) instead of holding a review's step open.
-export const TOKEN_TIMEOUT_MS = 20_000;
 
 export class GithubAppError extends Error {
   constructor(message, status) {
@@ -97,95 +96,92 @@ export function createGithubApp({ appId, privateKeyPem, fetcher = fetch, now = (
     return token;
   }
 
-  // The answer's JSON, read as it arrives and never past maxBytes: an answer that declares more, or turns out to be more, is cancelled and throws an error marked tooLarge (no status), so a huge answer is never held in memory whole.
-  async function readBounded(res, maxBytes, what) {
-    const tooLarge = () => Object.assign(new GithubAppError(`${what} answered with more than ${maxBytes} bytes`), { tooLarge: true });
-    const declared = Number(res.headers?.get?.("content-length"));
-    if (declared > maxBytes) {
-      await res.body?.cancel?.().catch(() => {});
-      throw tooLarge();
-    }
-    if (!res.body?.getReader) {
-      const text = await res.text();
-      if (text.length > maxBytes) throw tooLarge();
-      return JSON.parse(text);
-    }
-    const reader = res.body.getReader();
-    const parts = [];
-    let total = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw tooLarge();
+  // Redirects (a renamed repository answers 301 or 307) are followed by hand:
+  // each hop is a request Workers counts, so the caller counts it too (hop),
+  // and the token only ever goes to GitHub's API. A few hops at most.
+  async function send(method, path, { token, body } = {}, hop = () => {}) {
+    let url = `${API}${path}`;
+    let res;
+    for (let hops = 0; ; hops++) {
+      res = await fetcher(url, {
+        method,
+        redirect: "manual",
+        headers: {
+          accept: "application/vnd.github+json",
+          "x-github-api-version": "2022-11-28",
+          "user-agent": UA,
+          authorization: `Bearer ${token}`,
+          ...(body ? { "content-type": "application/json" } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      if (![301, 302, 307, 308].includes(res.status)) break;
+      // A redirect's body is never read: cancelled, it frees the connection.
+      await res.body?.cancel().catch(() => {});
+      let next = null;
+      try {
+        const location = res.headers.get("location");
+        if (location) next = new URL(location, url);
+      } catch {
+        next = null; // a Location that is not a URL
       }
-      parts.push(value);
+      if (!next || next.origin !== new URL(API).origin || hops >= 3) {
+        throw new GithubAppError(`GitHub ${method} ${path.split("?")[0]} failed: a redirect it does not follow`, res.status);
+      }
+      hop();
+      url = next.href;
     }
-    const all = new Uint8Array(total);
-    let at = 0;
-    for (const p of parts) { all.set(p, at); at += p.byteLength; }
-    return JSON.parse(new TextDecoder().decode(all));
-  }
-
-  // timeoutMs: a deadline for the whole call, answer included. Past it the call is aborted and throws a TimeoutError (no status), which a caller that can do without the answer treats as no answer. Without it the call has no deadline of its own.
-  // maxBytes: the most of the answer that is read (see readBounded); without it the answer is read whole.
-  async function call(method, path, { token, body, accept, timeoutMs, maxBytes } = {}) {
-    const res = await fetcher(`${API}${path}`, {
-      method,
-      ...(timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
-      headers: {
-        accept: accept ?? "application/vnd.github+json",
-        "x-github-api-version": "2022-11-28",
-        "user-agent": UA,
-        authorization: `Bearer ${token}`,
-        ...(body ? { "content-type": "application/json" } : {}),
-      },
-      body: body ? JSON.stringify(body) : undefined,
-    });
     if (!res.ok) throw new GithubAppError(`GitHub ${method} ${path.split("?")[0]} failed: ${res.status}`, res.status);
-    if (res.status === 204) return null;
-    return maxBytes > 0 ? readBounded(res, maxBytes, `GitHub ${method} ${path.split("?")[0]}`) : res.json();
+    return res.status === 204 ? null : res.json();
   }
 
-  async function installation() {
-    installationId ??= (await call("GET", `/orgs/${org}/installation`, { token: await appJwt(), timeoutMs: TOKEN_TIMEOUT_MS })).id;
-    return installationId;
-  }
+  // A scope counts the requests sent through it (Workers Free allows 50 an
+  // invocation, and one client serves every Durable Object in the isolate),
+  // sharing the key, the JWT, the installation and the tokens.
+  function scope() {
+    let sent = 0;
+    const subrequests = () => sent;
+    const call = (method, path, opts) => { sent++; return send(method, path, opts, () => { sent++; }); };
 
-  // repos: bare repository names in the org. permissions: e.g. {contents: "read"}.
-  // fresh: mint a new token and keep it out of the cache (see the top).
-  async function installationToken(repos, permissions, { fresh = false } = {}) {
-    const names = [...new Set(repos)].sort();
-    if (!names.length || names.some((r) => !/^[A-Za-z0-9._-]+$/.test(r))) {
-      throw new GithubAppError("installation tokens are only minted for named repositories");
+    async function installation() {
+      installationId ??= (await call("GET", `/orgs/${org}/installation`, { token: await appJwt() })).id;
+      return installationId;
     }
-    const k = `${names.join(",")}|${JSON.stringify(Object.entries(permissions).sort())}`;
-    const hit = fresh ? null : tokens.get(k);
-    if (hit && hit.expires - 5 * 60_000 > now()) return hit.token;
-    const out = await call("POST", `/app/installations/${await installation()}/access_tokens`, {
-      token: await appJwt(),
-      body: { repositories: names, permissions },
-      timeoutMs: TOKEN_TIMEOUT_MS,
-    });
-    if (!fresh) tokens.set(k, { token: out.token, expires: Date.parse(out.expires_at) });
-    return out.token;
+
+    // repos: bare repository names in the org. permissions: e.g. {contents: "read"}.
+    // fresh: mint a new token and keep it out of the cache (see the top).
+    async function installationToken(repos, permissions, { fresh = false } = {}) {
+      const names = [...new Set(repos)].sort();
+      if (!names.length || names.some((r) => !/^[A-Za-z0-9._-]+$/.test(r))) {
+        throw new GithubAppError("installation tokens are only minted for named repositories");
+      }
+      const k = `${names.join(",")}|${JSON.stringify(Object.entries(permissions).sort())}`;
+      const hit = fresh ? null : tokens.get(k);
+      if (hit && hit.expires - 5 * 60_000 > now()) return hit.token;
+      const out = await call("POST", `/app/installations/${await installation()}/access_tokens`, {
+        token: await appJwt(),
+        body: { repositories: names, permissions },
+      });
+      if (!fresh) tokens.set(k, { token: out.token, expires: Date.parse(out.expires_at) });
+      return out.token;
+    }
+
+    // A token for every repository the App is installed on, with the given
+    // (read-only) permissions: for listing what is installed and which pull
+    // requests are open. Never used to write; cached like the others.
+    async function installationTokenAll(permissions) {
+      // Installation-wide tokens are for reading only.
+      if (Object.values(permissions).some((v) => v !== "read")) throw new Error("installationTokenAll is read-only");
+      const k = `*|${JSON.stringify(Object.entries(permissions).sort())}`;
+      const hit = tokens.get(k);
+      if (hit && hit.expires - 5 * 60_000 > now()) return hit.token;
+      const out = await call("POST", `/app/installations/${await installation()}/access_tokens`, { token: await appJwt(), body: { permissions } });
+      tokens.set(k, { token: out.token, expires: Date.parse(out.expires_at) });
+      return out.token;
+    }
+
+    return { appJwt, installation, installationToken, installationTokenAll, call, subrequests };
   }
 
-  // A token for every repository the App is installed on, with the given
-  // (read-only) permissions: for listing what is installed and which pull
-  // requests are open. Never used to write; cached like the others.
-  async function installationTokenAll(permissions) {
-    // Installation-wide tokens are for reading only.
-    if (Object.values(permissions).some((v) => v !== "read")) throw new Error("installationTokenAll is read-only");
-    const k = `*|${JSON.stringify(Object.entries(permissions).sort())}`;
-    const hit = tokens.get(k);
-    if (hit && hit.expires - 5 * 60_000 > now()) return hit.token;
-    const out = await call("POST", `/app/installations/${await installation()}/access_tokens`, { token: await appJwt(), body: { permissions } });
-    tokens.set(k, { token: out.token, expires: Date.parse(out.expires_at) });
-    return out.token;
-  }
-
-  return { appJwt, installation, installationToken, installationTokenAll, call };
+  return { ...scope(), scope };
 }

@@ -29,8 +29,6 @@ const STATUS_SCOPE = { statuses: "write" };
 // Reading threads through GraphQL names each comment's commit: Commit
 // objects need contents:read as well.
 const THREAD_SCOPE = { contents: "read", pull_requests: "write" };
-// The review's context reads (the file list, a file's text, a code search) are optional, so each has a deadline: one that gets no answer is skipped (review-run.js), and never holds the review's step open.
-export const READ_TIMEOUT_MS = 30_000;
 // Reading the pull request's conversation and the checks on its head: the
 // installation already holds these (accepted 14 Nov).
 const CONTEXT_SCOPE = { contents: "read", pull_requests: "read" };
@@ -65,6 +63,9 @@ export function createEffects(env, deps = {}) {
     if (!apps.has(cfg.appId)) apps.set(cfg.appId, createGithubApp({ appId: cfg.appId, privateKeyPem: cfg.pem, org: ORG }));
     app = apps.get(cfg.appId);
   }
+  // Its own count of requests: the client (and its tokens) are shared by the
+  // isolate, the 50 an invocation are not.
+  if (typeof app.scope === "function") app = app.scope();
 
   async function hasLevel(repoFull, login, levels) {
     if (!/^[A-Za-z0-9-]{1,39}$/.test(String(login))) return false;
@@ -82,6 +83,12 @@ export function createEffects(env, deps = {}) {
 
   return {
     app,
+
+    // The requests the App has sent (0 if it does not count them): a caller
+    // takes the difference to stay inside one invocation's 50.
+    subrequests() {
+      return typeof app.subrequests === "function" ? app.subrequests() : 0;
+    },
 
     // workflow_dispatch needs only actions:write on ai-review, not contents.
     async dispatch(jobId) {
@@ -115,6 +122,25 @@ export function createEffects(env, deps = {}) {
         if (e.status === 404) return false;
         throw e;
       }
+    },
+
+    // Everyone with write access to the repository (organization owners and
+    // members through teams included), from the collaborators list: 100 a
+    // page, ten pages at most. complete is false when ten full pages were
+    // read (there may be more). Logins in lower case (GitHub's ignore case).
+    async writers(repoFull) {
+      const name = nameOf(repoFull);
+      const token = await app.installationToken([name], PR_SCOPE);
+      const logins = new Set();
+      for (let page = 1; page <= 10; page++) {
+        const list = await app.call("GET", `/repos/${ORG}/${name}/collaborators?affiliation=all&per_page=100&page=${page}`, { token });
+        for (const c of list ?? []) {
+          const p = c?.permissions ?? {};
+          if (typeof c?.login === "string" && (p.push === true || p.maintain === true || p.admin === true || WRITE_LEVELS.has(c.role_name))) logins.add(c.login.toLowerCase());
+        }
+        if (!list || list.length < 100) return { logins, complete: true };
+      }
+      return { logins, complete: false };
     },
 
     async canWrite(repoFull, login) {
@@ -203,16 +229,15 @@ export function createEffects(env, deps = {}) {
       return app.call("GET", `/repos/${ORG}/${name}/compare/${base}...${head}?per_page=100`, { token: await app.installationToken([name], READ_SCOPE) });
     },
 
-    // A blob's bytes (GitHub sends them base64-encoded), or null if it is gone. With maxBytes, a blob that cannot fit is never read whole: the answer is cut off at the size that many bytes make in GitHub's JSON (base64, a line break every 60 characters, a little else), and the result is {tooLarge: true, bytes: empty, size: Infinity}.
-    async blob(repoFull, sha, { maxBytes } = {}) {
+    // A blob's bytes (GitHub sends them base64-encoded), or null if it is gone.
+    async blob(repoFull, sha) {
       const name = nameOf(repoFull);
       if (!/^[0-9a-f]{40}$/.test(String(sha))) throw new Error("not a blob id");
       try {
-        const out = await app.call("GET", `/repos/${ORG}/${name}/git/blobs/${sha}`, { token: await app.installationToken([name], READ_SCOPE), timeoutMs: READ_TIMEOUT_MS, ...(maxBytes > 0 ? { maxBytes: Math.ceil(maxBytes * 1.4) + 4096 } : {}) });
+        const out = await app.call("GET", `/repos/${ORG}/${name}/git/blobs/${sha}`, { token: await app.installationToken([name], READ_SCOPE) });
         return { bytes: base64Bytes(out?.content ?? ""), size: Number(out?.size) || 0 };
       } catch (e) {
         if (e.status === 404) return null;
-        if (e.tooLarge) return { bytes: new Uint8Array(0), size: Number.POSITIVE_INFINITY, tooLarge: true };
         throw e;
       }
     },
@@ -231,22 +256,19 @@ export function createEffects(env, deps = {}) {
       }
     },
 
-    // Every file of a commit (a tree, recursive), for the review's context.
-    // GitHub cuts a very large tree and says so (truncated).
-    async tree(repoFull, sha) {
+    // A text file on the repository's default branch (at most 1 MB, as the
+    // contents API sends it), or null when it is not there or not a file.
+    async file(repoFull, path) {
       const name = nameOf(repoFull);
-      if (!/^[0-9a-f]{40}$/.test(String(sha))) throw new Error("not a commit id");
-      return app.call("GET", `/repos/${ORG}/${name}/git/trees/${sha}?recursive=1`, { token: await app.installationToken([name], READ_SCOPE), timeoutMs: READ_TIMEOUT_MS });
-    },
-
-    // Where a name is used in the repository (code search of its default
-    // branch), with the matching fragments. Needs no more than contents:read.
-    async searchCode(repoFull, symbol) {
-      const name = nameOf(repoFull);
-      if (!/^[A-Za-z_$][\w$]{2,79}$/.test(String(symbol))) throw new Error("not a name to search for");
-      const q = encodeURIComponent(`"${symbol}" repo:${ORG}/${name}`);
-      const out = await app.call("GET", `/search/code?q=${q}&per_page=10`, { token: await app.installationToken([name], READ_SCOPE), accept: "application/vnd.github.text-match+json", timeoutMs: READ_TIMEOUT_MS });
-      return Array.isArray(out?.items) ? out.items : [];
+      const enc = String(path).split("/").map(encodeURIComponent).join("/");
+      try {
+        const out = await app.call("GET", `/repos/${ORG}/${name}/contents/${enc}`, { token: await app.installationToken([name], READ_SCOPE) });
+        if (Array.isArray(out) || out?.type !== "file" || typeof out.content !== "string") return null;
+        return new TextDecoder().decode(base64Bytes(out.content));
+      } catch (e) {
+        if (e.status === 404) return null;
+        throw e;
+      }
     },
 
     // The commit status the merge gate reads (needs the App's statuses:write).
@@ -270,7 +292,8 @@ export function createEffects(env, deps = {}) {
     },
 
     // event: COMMENT, or REQUEST_CHANGES while the review has findings (as
-    // CodeRabbit's Automatic Approvals do).
+    // CodeRabbit's Automatic Approvals do). Returns {inline, event}: event is
+    // what GitHub filed, COMMENT when it refused the decision itself.
     async postReview(repoFull, pr, { commitId, body, comments, event = "COMMENT" }) {
       const name = nameOf(repoFull);
       if (!REVIEW_EVENTS.has(event)) throw new Error("not a review event");
@@ -278,7 +301,7 @@ export function createEffects(env, deps = {}) {
       const path = `/repos/${ORG}/${name}/pulls/${Number(pr)}/reviews`;
       try {
         await app.call("POST", path, { token, body: { commit_id: commitId, event, body, comments } });
-        return { inline: comments.length };
+        return { inline: comments.length, event };
       } catch (e) {
         if (e.status !== 422) throw e;
         // A comment position GitHub refuses, or the commit left the PR: keep
@@ -289,6 +312,7 @@ export function createEffects(env, deps = {}) {
         const text = [body, `Reviewed commit ${String(commitId).slice(0, 7)}.`, listed && `#### Findings (GitHub would not place them inline)\n\n${listed}`]
           .filter(Boolean)
           .join("\n\n");
+        let filed = event;
         try {
           await app.call("POST", path, { token, body: { event, body: text } });
         } catch (e2) {
@@ -296,8 +320,9 @@ export function createEffects(env, deps = {}) {
           // pull requests): the findings are still posted, as a comment.
           if (e2.status !== 422 || event === "COMMENT") throw e2;
           await app.call("POST", path, { token, body: { event: "COMMENT", body: text } });
+          filed = "COMMENT";
         }
-        return { inline: 0 };
+        return { inline: 0, event: filed };
       }
     },
 
@@ -326,19 +351,33 @@ export function createEffects(env, deps = {}) {
 
     // The App's own review decision as GitHub counts it: its latest review
     // that approved, requested changes or was dismissed (comments change
-    // nothing). {state, commitId}, or null.
+    // nothing), with the ids of every approval of its own never dismissed (a
+    // renewed approval leaves the older one listed too, and GitHub keeps one a
+    // later change request overrode listed as approved, so a withdrawal
+    // dismisses them all). {state, commitId, id, approvedIds, truncated}, or
+    // null. truncated: ten full pages were read and there may be more, so the
+    // answer may be out of date; then state is null if none of the App's
+    // decisions was among them.
     async reviewDecision(repoFull, pr, botLogin) {
       const name = nameOf(repoFull);
       const token = await app.installationToken([name], PR_SCOPE);
       let last = null;
+      const approvedIds = [];
+      let truncated = false;
       for (let page = 1; page <= 10; page++) {
         const list = await app.call("GET", `/repos/${ORG}/${name}/pulls/${Number(pr)}/reviews?per_page=100&page=${page}`, { token });
         for (const r of list ?? []) {
-          if (r?.user?.type === "Bot" && r.user.login === botLogin && DECISIONS.has(r.state)) last = { state: r.state, commitId: r.commit_id ?? null, id: r.id ?? null };
+          if (r?.user?.type !== "Bot" || r.user.login !== botLogin || !DECISIONS.has(r.state)) continue;
+          last = { state: r.state, commitId: r.commit_id ?? null, id: r.id ?? null };
+          if (r.state === "APPROVED" && Number.isSafeInteger(r.id)) approvedIds.push(r.id);
         }
         if (!list || list.length < 100) break;
+        if (page === 10) truncated = true;
       }
-      return last;
+      // Nothing of the App's in ten full pages is not "never decided": the
+      // answer is unknown (state null), so a caller approves nothing.
+      if (!last) return truncated ? { state: null, commitId: null, id: null, approvedIds, truncated } : null;
+      return { ...last, approvedIds, truncated };
     },
 
     // Withdraws one of the App's own reviews (an approval no longer true), as
