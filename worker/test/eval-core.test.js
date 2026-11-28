@@ -1,0 +1,162 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { SEEDED } from "../eval/seeded.js";
+import { HISTORY } from "../eval/history.js";
+import { LINE_SLACK, MIN_JUDGED, PRECISION_GATE, buildPairs, caseRev, demote, demotedDrafters, freeEscalation, idOf, isPaidDay, newFailures, planNight, scoreCell, standing, summarise, validateCase } from "../src/eval-core.js";
+import { rotatedChain } from "../src/review-run.js";
+import { config } from "../src/config.js";
+
+const kase = (over = {}) => ({
+  id: "k-one", source: "seeded", exhaustive: false, title: "t", body: "",
+  files: [{ filename: "a.js", status: "added", additions: 12, deletions: 0, patch: `@@ -0,0 +1,12 @@\n${Array.from({ length: 12 }, (_, i) => `+line ${i + 1}`).join("\n")}` }],
+  expect: [{ path: "a.js", line: 2, note: "real" }], reject: [{ path: "a.js", line: 10, note: "wrong" }],
+  ...over,
+});
+const at = (path, line) => ({ path, line });
+
+test("every case in the repository is valid, uniquely named, and has its labels on lines the diff shows", () => {
+  const ids = new Set();
+  for (const c of [...SEEDED, ...HISTORY]) {
+    const v = validateCase(c);
+    assert.ok(v.ok, `${c.id}: ${v.errors?.join("; ")}`);
+    assert.ok(!ids.has(c.id), `${c.id} twice`);
+    ids.add(c.id);
+  }
+  assert.ok(SEEDED.length >= 12);
+  // A real defect, a trap and a clean change are all there.
+  assert.ok(SEEDED.some((c) => c.expect.length), "defects");
+  assert.ok(SEEDED.some((c) => c.reject.length && c.context), "traps with context");
+  assert.ok(SEEDED.some((c) => !c.expect.length && !c.reject.length && c.exhaustive), "clean changes");
+});
+
+test("a bad case is named, not run: labels off the diff, labels too close, no labels without exhaustive, two batches", () => {
+  const bad = (over) => validateCase(kase(over), { batchChars: 60_000 }).errors?.join(" | ") ?? "";
+  assert.match(bad({ expect: [{ path: "a.js", line: 99, note: "x" }] }), /not a line the diff shows/);
+  assert.match(bad({ expect: [{ path: "a.js", line: 2, note: "x" }], reject: [{ path: "a.js", line: 2 + 2 * LINE_SLACK, note: "y" }] }), /too close to tell apart/);
+  assert.equal(bad({ expect: [{ path: "a.js", line: 2, note: "x" }], reject: [{ path: "a.js", line: 3 + 2 * LINE_SLACK, note: "y" }] }), "");
+  assert.match(bad({ expect: [], reject: [], exhaustive: false }), /must be exhaustive/);
+  assert.match(bad({ id: "X" }), /id must be/);
+  assert.match(bad({ exhaustive: "yes" }), /exhaustive must be true or false/);
+  assert.match(bad({ files: [] }), /files: 1 to 8/);
+  assert.match(bad({ context: { guidelines: Array.from({ length: 7 }, () => ({ path: "p", text: "t" })) } }), /at most 6/);
+  assert.match(bad({ context: { related: [{ for: "elsewhere.js", symbol: "f", path: "p", text: "t" }] } }), /a file the diff changes/);
+  assert.equal(bad({ context: { related: [{ for: "a.js", symbol: "f", path: "p", text: "t" }] } }), "");
+  const big = { filename: "b.js", status: "added", additions: 1, deletions: 0, patch: `@@ -0,0 +1,1 @@\n+${"x".repeat(100)}` };
+  assert.match(validateCase(kase({ expect: [], reject: [], exhaustive: true, files: [big, { ...big, filename: "c.js" }] }), { batchChars: 150 }).errors.join(), /one batch/);
+});
+
+test("scoring: a finding at a label is a true positive once; a repeat is a duplicate; a reject label is a false positive", () => {
+  const c = kase();
+  assert.deepEqual(scoreCell([at("a.js", 2)], c), { posted: 1, tp: 1, dup: 0, fp: 0, unjudged: 0, expected: 1, missed: 0 });
+  assert.deepEqual(scoreCell([at("a.js", 2), at("a.js", 2 + LINE_SLACK)], c), { posted: 2, tp: 1, dup: 1, fp: 0, unjudged: 0, expected: 1, missed: 0 });
+  assert.deepEqual(scoreCell([at("a.js", 10 - LINE_SLACK)], c), { posted: 1, tp: 0, dup: 0, fp: 1, unjudged: 0, expected: 1, missed: 1 });
+  assert.deepEqual(scoreCell([], c), { posted: 0, tp: 0, dup: 0, fp: 0, unjudged: 0, expected: 1, missed: 1 });
+});
+
+test("a finding elsewhere is unjudged unless the author vouched the case is exhaustive; other files and general findings never match a label", () => {
+  const loose = kase();
+  assert.equal(scoreCell([at("a.js", 6)], loose).unjudged, 1);
+  assert.equal(scoreCell([at("a.js", 6)], loose).fp, 0);
+  const exact = kase({ exhaustive: true });
+  assert.equal(scoreCell([at("a.js", 6)], exact).fp, 1);
+  assert.equal(scoreCell([at("b.js", 2)], exact).tp, 0);
+  assert.equal(scoreCell([at("b.js", 2)], exact).fp, 1);
+  assert.equal(scoreCell([{ path: "a.js", line: null }], exact).fp, 1);
+  assert.equal(scoreCell([{ path: "a.js", line: NaN }], loose).unjudged, 1);
+});
+
+test("standing: precision is true over true plus false positives; it needs 20 judged findings, and the gate is 95%", () => {
+  const cell = (tp, fp, extra = {}) => ({ posted: tp + fp, tp, fp, dup: 0, unjudged: 0, expected: tp + 1, missed: 1, ...extra });
+  assert.equal(PRECISION_GATE, 0.95);
+  assert.equal(MIN_JUDGED, 20);
+  assert.equal(standing([cell(19, 1)]).status, "pass");
+  assert.equal(standing([cell(19, 1)]).precision, 0.95);
+  assert.equal(standing([cell(18, 2)]).status, "fail");
+  assert.equal(standing([cell(10, 9)]).status, "insufficient");
+  assert.equal(standing([]).status, "insufficient");
+  assert.equal(standing([]).precision, null);
+  // Cells that could not run (an error) are not counted at all.
+  const s = standing([cell(19, 1), { error: "out of quota", kind: "deferred" }, cell(0, 0, { expected: 0, missed: 0 })]);
+  assert.equal(s.cases, 2);
+  assert.equal(s.judged, 20);
+  assert.ok(Math.abs(s.recall - 19 / 20) < 1e-9);
+  // Unjudged findings are reported, never held against the pair.
+  assert.equal(standing([cell(20, 0, { unjudged: 5, posted: 25 })]).precision, 1);
+});
+
+test("a case that changed has no results: its old cells are ignored", () => {
+  const c = kase();
+  const rev = caseRev(c);
+  assert.notEqual(caseRev({ ...c, expect: [] }), rev);
+  assert.equal(caseRev(structuredClone(c)), rev);
+  const cells = [{ pair: "a>b", caseId: "k-one", rev, at: 5, tp: 1, fp: 0, posted: 1, expected: 1, dup: 0, unjudged: 0, missed: 0 }, { pair: "a>b", caseId: "k-one", rev: "old", at: 4, tp: 0, fp: 9, posted: 9, expected: 0, dup: 0, unjudged: 0, missed: 0 }];
+  const s = summarise(cells, { caseRevs: new Map([["k-one", rev]]), now: 7 });
+  assert.equal(s.pairs.length, 1);
+  assert.equal(s.pairs[0].fp, 0);
+  assert.equal(s.pairs[0].drafter, "a");
+  assert.equal(s.pairs[0].verifier, "b");
+  assert.equal(summarise(cells, { caseRevs: new Map(), now: 7 }).pairs.length, 0);
+});
+
+test("a drafter is demoted only when it has judged pairs and none passes; one passing pair keeps its place", () => {
+  const p = (drafter, verifier, status) => ({ pair: `${drafter}>${verifier}`, drafter, verifier, status });
+  const sum = { pairs: [p("d1", "v1", "fail"), p("d1", "v2", "fail"), p("d2", "v1", "fail"), p("d2", "v2", "pass"), p("d3", "v1", "insufficient"), p("d4", "v1", "fail"), p("d4", "v2", "insufficient")] };
+  assert.deepEqual(demotedDrafters(sum), ["d1", "d4"]);
+  assert.deepEqual(demotedDrafters({ pairs: [] }), []);
+});
+
+test("an alert is for a pair that newly fails, not for one that has been failing", () => {
+  const f = (pair, status) => ({ pair, status });
+  assert.deepEqual(newFailures({ pairs: [f("a>b", "fail")] }, { pairs: [f("a>b", "fail"), f("c>b", "fail"), f("d>b", "pass")] }).map((x) => x.pair), ["c>b"]);
+  assert.equal(newFailures(null, { pairs: [f("a>b", "fail")] }).length, 1);
+  assert.equal(newFailures({ pairs: [f("a>b", "fail")] }, { pairs: [f("a>b", "pass")] }).length, 0);
+});
+
+test("demote moves ids behind the rest and removes nothing; rotation keeps the demoted after the other free models and before the paid", () => {
+  const chain = [{ kind: "gemini", model: "a" }, { kind: "gemini", model: "b" }, { kind: "workers-ai", model: "c" }, { kind: "anthropic", model: "h" }];
+  assert.deepEqual(demote(chain, ["gemini:a"]).map((x) => x.model), ["b", "c", "h", "a"]);
+  assert.equal(demote(chain, []), chain);
+  assert.deepEqual(demote(chain, ["nope"]).map((x) => x.model), ["a", "b", "c", "h"]);
+  assert.deepEqual(rotatedChain(chain, 0, ["gemini:a"]).map((x) => x.model), ["b", "c", "a", "h"]);
+  assert.deepEqual(rotatedChain(chain, 1, ["gemini:a"]).map((x) => x.model), ["c", "b", "a", "h"]);
+  assert.deepEqual(rotatedChain(chain, 1, []).map((x) => x.model), ["b", "c", "a", "h"]);
+  // Every model still in the chain, however many are demoted.
+  assert.equal(rotatedChain(chain, 3, ["gemini:a", "gemini:b", "workers-ai:c"]).length, 4);
+});
+
+test("pairs: every drafter with every verifier but itself; the Anthropic ones are paid; the free escalation excludes them", () => {
+  const env = { DRAFT_CHAIN: "gemini:g1,workers-ai:w1,anthropic:claude-haiku-5-5", VERIFY_CHAIN: "anthropic:claude-haiku-5-5", VERIFY_FALLBACK: "gemini:g1,workers-ai:w1" };
+  const pairs = buildPairs(env, config(env));
+  assert.deepEqual(pairs.map((p) => p.id), [
+    "gemini:g1>anthropic:claude-haiku-5-5", "gemini:g1>workers-ai:w1",
+    "workers-ai:w1>anthropic:claude-haiku-5-5", "workers-ai:w1>gemini:g1",
+    "anthropic:claude-haiku-5-5>gemini:g1", "anthropic:claude-haiku-5-5>workers-ai:w1",
+  ]);
+  assert.deepEqual(pairs.map((p) => p.paid), [true, false, true, false, true, true]);
+  assert.equal(freeEscalation(env), "gemini:g1,workers-ai:w1");
+  assert.equal(idOf({ kind: "gemini", model: "m" }), "gemini:m");
+});
+
+test("planning: the stalest pairs first, each worked through whole, paid pairs only when asked, fresh cells skipped, capped", () => {
+  const pairs = ["p1", "p2", "p3", "p4"].map((id, i) => ({ id, paid: i === 3 }));
+  const caseRevs = new Map([["c1", "r1"], ["c2", "r2"], ["c3", "r3"]]);
+  const now = 100 * 3600_000;
+  const cells = new Map([["p1|c1", { at: now - 1000, rev: "r1" }], ["p1|c2", { at: now - 1000, rev: "r2" }], ["p1|c3", { at: now - 1000, rev: "r3" }], ["p2|c1", { at: now - 30 * 3600_000, rev: "r1" }]]);
+  const plan = (over = {}) => planNight({ pairs, caseRevs, cells, now, maxPairs: 2, maxCells: 40, includePaid: false, ...over });
+  // p3 has never run (oldest), then p2 (stale, partly done); p1 is fresh and p4 is paid.
+  assert.deepEqual(plan(), [{ pair: "p3", caseId: "c1" }, { pair: "p3", caseId: "c2" }, { pair: "p3", caseId: "c3" }, { pair: "p2", caseId: "c1" }, { pair: "p2", caseId: "c2" }, { pair: "p2", caseId: "c3" }]);
+  assert.deepEqual(plan({ maxCells: 4 }).length, 4);
+  assert.ok(plan({ includePaid: true, maxPairs: 1 }).every((x) => x.pair === "p3" || x.pair === "p4"));
+  assert.ok(plan({ includePaid: true, maxPairs: 3 }).some((x) => x.pair === "p4"));
+  // A cell of an edited case is not fresh.
+  const edited = new Map(cells).set("p1|c1", { at: now - 1000, rev: "old" });
+  assert.ok(planNight({ pairs: [pairs[0]], caseRevs, cells: edited, now, maxPairs: 1, maxCells: 9, includePaid: false }).some((x) => x.caseId === "c1"));
+  assert.deepEqual(planNight({ pairs: [pairs[0]], caseRevs, cells, now, maxPairs: 1, maxCells: 9, includePaid: false }), []);
+  assert.deepEqual(planNight({ pairs, caseRevs: new Map(), cells, now, maxPairs: 2, maxCells: 9, includePaid: false }), []);
+});
+
+test("Sunday, UTC, is the paid day", () => {
+  assert.equal(isPaidDay(Date.UTC(2026, 10, 22, 1)), true);
+  assert.equal(isPaidDay(Date.UTC(2026, 10, 23, 1)), false);
+  assert.equal(isPaidDay(Date.UTC(2026, 10, 28, 23, 59)), false);
+});
