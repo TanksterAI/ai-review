@@ -2282,3 +2282,19 @@ test("teaching: a writer's learn is saved, listed and forgotten; a stranger's is
   await fire(bare);
   assert.match(comments(fx2).at(-1), /Teaching is not set up/);
 });
+
+test("peek: an object that has seen nothing is idle; a push makes it busy; a reviewed head is reported", async () => {
+  const { obj } = make();
+  const idle = await obj.peek();
+  assert.deepEqual(idle, { known: false, reviewed: null, attempted: null, closed: false, paused: false, busy: false });
+  await obj.onEvent({ delivery: "p1", ev: review({ action: "synchronize" }) });
+  const after = await obj.peek();
+  assert.equal(after.known, true);
+  assert.equal(after.busy, true, "a debounce or alarm is pending");
+  const st = await obj.state();
+  st.lastCompleteReviewed = "a".repeat(40);
+  await obj.ctx.storage.put("state", st);
+  assert.equal((await obj.peek()).reviewed, "a".repeat(40));
+  const out = await obj.fetch(new Request("https://pr-state/", { method: "POST", body: JSON.stringify({ op: "peek" }) }));
+  assert.equal((await out.json()).reviewed, "a".repeat(40), "reachable through the object's fetch");
+});

@@ -5,6 +5,8 @@
   "main": "src/index.js",
   "compatibility_date": "2026-11-01",
   "workers_dev": true,
+  // The hourly sweep (src/sweep.js): replays what lost webhooks missed. Free.
+  "triggers": { "crons": ["23 * * * *"] },
   "ai": { "binding": "AI" },
   // The deployed version id, sent as the Sentry release (src/report.js).
   "version_metadata": { "binding": "CF_VERSION_METADATA" },
