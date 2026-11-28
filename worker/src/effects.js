@@ -16,6 +16,8 @@ export function commentIdOf(v) {
 export const ORG = "TanksterAI";
 export const RUNNER_REPO = "ai-review";
 const WRITE_LEVELS = new Set(["admin", "maintain", "write"]);
+// Who may teach or erase lessons: they steer every later review of a repository.
+const MAINTAIN_LEVELS = new Set(["admin", "maintain"]);
 // One scope for everything the Worker does on a reviewed repository, so one
 // cached token serves comments, permission checks and reviews. Every
 // installation token can read metadata (the permission check needs it).
@@ -63,6 +65,20 @@ export function createEffects(env, deps = {}) {
     app = apps.get(cfg.appId);
   }
 
+  async function hasLevel(repoFull, login, levels) {
+    if (!/^[A-Za-z0-9-]{1,39}$/.test(String(login))) return false;
+    const name = nameOf(repoFull);
+    const token = await app.installationToken([name], PR_SCOPE);
+    try {
+      const out = await app.call("GET", `/repos/${ORG}/${name}/collaborators/${login}/permission`, { token });
+      // GitHub's legacy `permission` folds maintain into write; `role_name` has the real role.
+      return levels.has(out?.role_name) || levels.has(out?.permission);
+    } catch (e) {
+      if (e.status === 404) return false;
+      throw e;
+    }
+  }
+
   return {
     app,
 
@@ -101,16 +117,12 @@ export function createEffects(env, deps = {}) {
     },
 
     async canWrite(repoFull, login) {
-      if (!/^[A-Za-z0-9-]{1,39}$/.test(String(login))) return false;
-      const name = nameOf(repoFull);
-      const token = await app.installationToken([name], PR_SCOPE);
-      try {
-        const out = await app.call("GET", `/repos/${ORG}/${name}/collaborators/${login}/permission`, { token });
-        return WRITE_LEVELS.has(out?.permission);
-      } catch (e) {
-        if (e.status === 404) return false;
-        throw e;
-      }
+      return hasLevel(repoFull, login, WRITE_LEVELS);
+    },
+
+    // maintain or admin: the right to teach the reviewer (`learn`, `forget`).
+    async canMaintain(repoFull, login) {
+      return hasLevel(repoFull, login, MAINTAIN_LEVELS);
     },
 
     // Read-only, for the runner's clone: contents and pull requests of one repo.
