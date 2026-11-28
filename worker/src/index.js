@@ -42,7 +42,7 @@ import { appConfig, handleSetupCallback, handleSetupStart } from "./setup.js";
 import { report } from "./report.js";
 import { lastSweep, sweep } from "./sweep.js";
 import { BENCH_CRON, benchTick, lastBench } from "./bench-suite.js";
-import { EVAL_CRON, evalHealth, startEval } from "./eval-run.js";
+import { EVAL_HOUR_UTC, evalHealth, startEval } from "./eval-run.js";
 
 export { PrState } from "./pr-state.js";
 export { placeComments, titleLine } from "./review.js";
@@ -467,22 +467,24 @@ export default {
     }
   },
 
-  // Two crons (wrangler.jsonc "triggers"), kept apart because Workers Free allows
+  // Two crons (wrangler.jsonc "triggers"; the account has no room for a third), kept apart because Workers Free allows
   // 50 external requests per invocation and the sweep can use most of them:
   // the hourly sweep replays what lost webhooks missed; the benchmark
   // (bench-suite.js) runs from its own cron and only when a merged request file asks.
   async scheduled(event, env, ctx) {
     const work = (async () => {
       try {
-        if (event?.cron === EVAL_CRON) {
-          // The nightly shadow evaluation (eval-run.js): its own cron, its own Durable Object.
+        // The nightly shadow evaluation (eval-run.js) rides the benchmark's cron once a day,
+        // at EVAL_HOUR_UTC: Workers Free allows 5 Cron Triggers an account, and this account
+        // uses all 5. It needs no GitHub App, so it starts before the App is looked up, and a
+        // failure there is logged, never thrown, and does not stop the benchmark.
+        if (event?.cron === BENCH_CRON && new Date(event.scheduledTime ?? Date.now()).getUTCHours() === EVAL_HOUR_UTC) {
           try {
             const r = await startEval(env);
             log({ ev: "eval_cron", started: r.started, reason: r.reason ?? null });
           } catch (e) {
             log({ ev: "eval_cron_failed", error: String(e?.message ?? e).slice(0, 120) });
           }
-          return;
         }
         const app = await appConfig(env);
         if (!app?.appId) return;

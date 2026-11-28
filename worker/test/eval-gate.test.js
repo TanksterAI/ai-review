@@ -92,7 +92,7 @@ test("the record has nothing for a model that is no longer in a chain", () => {
 test("the evaluation is wired in the Worker's configuration: the object, its migration, the cron and its limits", () => {
   assert.ok(wrangler.durable_objects.bindings.some((b) => b.name === "EVAL_STATE" && b.class_name === "EvalState"));
   assert.ok(wrangler.migrations.some((m) => m.new_sqlite_classes?.includes("EvalState")), "SQLite-backed (the Free plan)");
-  assert.deepEqual(wrangler.triggers.crons, ["23 * * * *", "53 * * * *", "0 1 * * *"], "the sweep, the benchmark and the evaluation each have their own cron");
+  assert.deepEqual(wrangler.triggers.crons, ["23 * * * *", "53 * * * *"], "Workers Free allows 5 Cron Triggers an account and this account uses all 5: the evaluation rides the benchmark's");
   const total = Number(wrangler.vars.DAILY_NEURON_CAP) + Number(wrangler.vars.EVAL_NEURON_CAP);
   assert.ok(total <= 10_000, `live ${wrangler.vars.DAILY_NEURON_CAP} + eval ${wrangler.vars.EVAL_NEURON_CAP} neurons must fit the 10,000 free a day`);
   assert.ok(Number(wrangler.vars.EVAL_USD_CAP) <= 0.25, "the eval's own dollar limit stays small");

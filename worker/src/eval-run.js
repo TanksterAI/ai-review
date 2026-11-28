@@ -31,8 +31,9 @@ import { applyVerdicts, verifyFindings } from "./verify.js";
 import { config } from "./config.js";
 import { buildPairs, caseRev, demotedDrafters, freeEscalation, idOf, isPaidDay, newFailures, planNight, preparedFor, scoreCell, summarise, validateCase } from "./eval-core.js";
 
-// The cron that starts a run (wrangler.jsonc "triggers"): 01:00 UTC, just after the free neurons reset.
-export const EVAL_CRON = "0 1 * * *";
+// The UTC hour at which the benchmark's cron (53 * * * *) also starts a run: 01:53, just after the
+// free neurons reset. It shares that cron because Workers Free allows 5 Cron Triggers an account.
+export const EVAL_HOUR_UTC = 1;
 export const SUMMARY_KEY = "eval:summary";
 export const DEMOTED_KEY = "eval:demoted"; // review-run.js reads the same key
 export const ALERT_KEY = "eval:alert";
@@ -280,7 +281,10 @@ export class EvalState {
     run.spend.neurons += result.neurons ?? 0;
     run.spend.usd += result.usd ?? 0;
     const stored = { pair: pair.id, caseId: kase.id, rev: caseRev(kase), at: this.now(), ...result };
-    await this.ctx.storage.put(cellKey(pair.id, kase.id), stored);
+    // A night that could not run a cell (out of quota, busy) must not erase the last good result.
+    const kept = result.error ? await this.ctx.storage.get(cellKey(pair.id, kase.id)) : null;
+    if (kept && !kept.error && kept.rev === stored.rev) await this.ctx.storage.put(cellKey(pair.id, kase.id), { ...kept, lastError: { at: stored.at, error: result.error, kind: result.kind } });
+    else await this.ctx.storage.put(cellKey(pair.id, kase.id), stored);
     run.ran++;
     // The pair could not run (out of quota, busy): its other cells tonight
     // would say the same, so they wait for tomorrow.

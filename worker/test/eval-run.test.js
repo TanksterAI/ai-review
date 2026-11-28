@@ -232,6 +232,21 @@ test("a pair that cannot run (its drafter out of quota) leaves error cells, and 
   assert.equal(summary(s).pairs[0].cases, 0);
 });
 
+test("a night that cannot run a cell does not erase that cell's last good result", async () => {
+  const s = setup({ models: transport({ draftFail: () => geminiDay }) });
+  const [pair] = buildPairs(s.env, config(s.env));
+  const kase = SEEDED[0];
+  const good = { pair: pair.id, caseId: kase.id, rev: caseRev(kase), at: s.now() - 2 * 24 * 3600_000, posted: 2, tp: 2, fp: 0, dup: 0, unjudged: 0, expected: 2, missed: 0, neurons: 0, usd: 0 };
+  await s.storage.put(`cell:${pair.id}|${kase.id}`, good);
+  await start(s);
+  await runToEnd(s);
+  const kept = await s.storage.get(`cell:${pair.id}|${kase.id}`);
+  assert.equal(kept.tp, 2, "the earlier result is still there");
+  assert.equal(kept.at, good.at);
+  assert.equal(kept.error, undefined);
+  assert.equal(kept.lastError?.kind, "deferred", "and the failed night is noted beside it");
+});
+
 test("a pair below the gate is alerted once, its drafter is demoted, and a recovery clears the demotion", async () => {
   const s = setup({ env: { ALERT_WEBHOOK_URL: "https://alerts.example/hook" } });
   const [pair] = buildPairs(s.env, config(s.env));
