@@ -1128,6 +1128,7 @@ test("a change request does not forget the dismissals GitHub accepted: a retry n
   m.setNow(NOW + 60_000);
   await drain(m.obj);
   assert.equal(tried.filter((x) => x === 77).length, 1, `77 dismissed once: ${tried}`);
+  assert.ok(((await m.storage.get("withdrawn")) ?? []).includes(77), "the accepted dismissal is still recorded");
 });
 
 test("a guessed withdrawal queues its re-decision before anything that can fail", async () => {
@@ -1836,6 +1837,77 @@ test("a reopen after the approval turns the summary's notice back to withheld, w
   assert.equal(summaries.length, 1);
   assert.match(summaries[0], /\*\*Automatic approval withheld\*\*[\s\S]*#discussion_r501/);
   assert.doesNotMatch(summaries[0], /approved at commit/);
+});
+
+test("a failed withdrawal notice on a head with no complete review yet is written later as withheld, with one change request", async () => {
+  // A push, then a reopen: the older approval is withdrawn before the new head is reviewed.
+  const m = await make({ reviewed: "b".repeat(40), threads: [{ ...thread("t1", false), commentId: 501 }], decision: { state: "APPROVED", commitId: "b".repeat(40), id: 55, approvedIds: [55] } });
+  m.fx.dismissReview = async () => false; // refused: changes are requested
+  m.fx.postReview = async (_r, _p, review) => { m.calls.push(["postReview", review]); return { inline: 0, event: review.event }; };
+  const summaries = [];
+  let fail = true;
+  m.fx.upsertSummary = async (_r, _p, _id, body) => { if (fail) { fail = false; throw new Error("502"); } summaries.push(body); return 9; };
+  await m.storage.put("summaryBase", "### Tankster AI Review");
+  await m.obj.outbox({ type: "decide", reopened: true });
+  m.obj.ctx.storage.alarm = null;
+  await m.obj.alarm().catch(() => {});
+  m.setNow(NOW + 60_000);
+  await drain(m.obj);
+  assert.equal(m.calls.filter((c) => c[0] === "postReview" && c[1].event === "REQUEST_CHANGES").length, 1, "one change request");
+  assert.ok(summaries.length >= 1, "the notice is written");
+  assert.match(summaries.at(-1), /\*\*Automatic approval withheld\*\*[\s\S]*#discussion_r501/);
+  assert.doesNotMatch(summaries.at(-1), /pending/);
+});
+
+test("a notice-only decision is its own kind: an ordinary one waiting does not stand in for it", async () => {
+  const m = await make({ threads: [thread("t1", true)] });
+  await m.obj.queueDecide({});
+  await m.obj.queueDecide({ noticeOnly: true });
+  await m.obj.queueDecide({ noticeOnly: true });
+  const box = (await m.storage.get("outbox")) ?? [];
+  assert.equal(box.filter((x) => x.type === "decide" && !x.noticeOnly).length, 1);
+  assert.equal(box.filter((x) => x.type === "decide" && x.noticeOnly).length, 1, "queued once");
+});
+
+test("a notice-only retry with nothing open says pending on an unreviewed head and never approves", async () => {
+  const m = await make({ reviewed: "b".repeat(40), threads: [thread("t1", true)] });
+  const summaries = [];
+  m.fx.upsertSummary = async (_r, _p, _id, body) => { summaries.push(body); return 9; };
+  await m.storage.put("summaryBase", "### Tankster AI Review");
+  await decide(m, { noticeOnly: true });
+  assert.equal(approvals(m.calls).length, 0);
+  assert.match(summaries.at(-1), /\*\*Automatic approval pending\*\*/);
+});
+
+test("when resolver checks stop at the first outsider, the notice says at least that many threads are open", async () => {
+  const two = await make({ threads: [{ ...resolvedBy(["outsider-1"])[0], commentId: 601 }, { ...thread("t2", true), resolvedBy: "outsider-2", commentId: 602 }] });
+  const lt = limited(two, { writers: () => false, people: ["someone-else"] });
+  const summaries = [];
+  two.fx.upsertSummary = async (_r, _p, _id, body) => { summaries.push(body); return 9; };
+  await two.storage.put("summaryBase", "### Tankster AI Review");
+  await two.obj.outbox({ type: "decide" });
+  await run(two, lt, 3);
+  assert.equal(approvals(two.calls).length, 0);
+  assert.match(summaries.at(-1), /At least 1 review thread is still open/);
+
+  // The last resolver checked is the outsider: nothing left unclassified.
+  const last = await make({ threads: [{ ...resolvedBy(["outsider-1"])[0], commentId: 801 }] });
+  const ll = limited(last, { writers: () => false, people: ["someone-else"] });
+  const s0 = [];
+  last.fx.upsertSummary = async (_r, _p, _id, body) => { s0.push(body); return 9; };
+  await last.storage.put("summaryBase", "### Tankster AI Review");
+  await last.obj.outbox({ type: "decide" });
+  await run(last, ll, 3);
+  assert.match(s0.at(-1), /\n1 review thread is still open/);
+
+  // Every thread classified: the exact count.
+  const one = await make({ threads: [{ ...thread("t1", false), commentId: 701 }] });
+  const s1 = [];
+  one.fx.upsertSummary = async (_r, _p, _id, body) => { s1.push(body); return 9; };
+  await one.storage.put("summaryBase", "### Tankster AI Review");
+  await decide(one);
+  assert.match(s1.at(-1), /\n1 review thread is still open/);
+  assert.doesNotMatch(s1.at(-1), /At least/);
 });
 
 test("a thread reopened after a resolve command was posted is left open, not resolved by the App", async () => {

@@ -1318,10 +1318,13 @@ export class PrState {
 
   // One decision waiting at a time of each kind: a burst of resolved threads
   // is decided once.
-  async queueDecide({ reopened = false, force = false, login = null }) {
+  // noticeOnly: a decision queued to write the notice a withdrawal could not.
+  // Ordinary in every other way (it never withdraws), except that it judges
+  // what is open before the head's review: withheld beats pending.
+  async queueDecide({ reopened = false, force = false, login = null, noticeOnly = false }) {
     const box = (await this.ctx.storage.get("outbox")) ?? [];
-    if (!force && box.some((x) => x.type === "decide" && Boolean(x.reopened) === reopened && !x.force)) return;
-    await this.outbox({ type: "decide", reopened, force, login });
+    if (!force && box.some((x) => x.type === "decide" && Boolean(x.reopened) === reopened && Boolean(x.noticeOnly) === noticeOnly && !x.force)) return;
+    await this.outbox({ type: "decide", reopened, force, login, ...(noticeOnly ? { noticeOnly } : {}) });
   }
 
   // Approves the head when (as CodeRabbit's requirements) the latest commit has
@@ -1359,7 +1362,7 @@ export class PrState {
     const pr = await fx.pullRequest(key.repo, key.pr);
     const head = pr?.head?.sha;
     if (pr?.state !== "open" || pr.draft || !/^[0-9a-f]{40}$/.test(String(head))) return undefined;
-    if (!item.reopened && !item.force && st.lastCompleteReviewed !== head) {
+    if (!item.reopened && !item.force && !item.noticeOnly && st.lastCompleteReviewed !== head) {
       // A review of this head is still to come (or failed): say so.
       await this.noticeApproval(fx, key, { pending: head, slug });
       return undefined;
@@ -1370,6 +1373,8 @@ export class PrState {
     // new one is queued. Every reopen bumps reopenSeq together with its mark
     // and the lost acceptance; a snapshot taken across a bump is taken again.
     let open, inBody, decision, seqAtSnapshot, settled = false;
+    // Resolver checks stopped at the first outsider: open is a lower bound.
+    let atLeast = false;
     // Out of requests before the snapshot was whole: held, and taken again at
     // the next alarm with the permission answers kept so far.
     let short = false;
@@ -1484,9 +1489,11 @@ export class PrState {
       // nothing is known to be open, a thread or a kept finding: once one is,
       // the outcome is the same (no approval, or a withdrawal) whoever
       // resolved the rest.
-      for (const t of open.length || inBody.length ? [] : byOthers) {
+      atLeast = false;
+      const toCheck = open.length || inBody.length ? [] : byOthers;
+      for (const [i, t] of toCheck.entries()) {
         if (!(await isWriter(t.resolvedBy))) open.push(t);
-        if (short || open.length) break;
+        if (short || open.length) { atLeast = open.length > 0 && i < toCheck.length - 1; break; }
       }
       if (short) break;
       decision = await fx.reviewDecision(key.repo, key.pr, `${slug}[bot]`);
@@ -1500,7 +1507,7 @@ export class PrState {
     if (usedRec && this.now() - usedRec.at >= WRITER_MAX_MS) return { holdUntil: this.now() + 1000 };
     if (!settled) {
       // Reopens kept arriving: decide again from scratch, never from this snapshot.
-      await this.outbox({ type: "decide", reopened: Boolean(item.reopened), force: Boolean(item.force), login: item.login ?? null });
+      await this.outbox({ type: "decide", reopened: Boolean(item.reopened), force: Boolean(item.force), login: item.login ?? null, ...(item.noticeOnly ? { noticeOnly: true } : {}) });
       return undefined;
     }
     if (item.reopened) {
@@ -1558,7 +1565,7 @@ export class PrState {
           // Best effort: a failed summary edit must not end the batch (the
           // dismissals stand); the next batch or the final notice writes it.
           try {
-            await this.noticeApproval(fx, key, { withheld: head, open, inBody, slug });
+            await this.noticeApproval(fx, key, { withheld: head, open, inBody, atLeast, slug });
           } catch (e) {
             console.log(JSON.stringify({ svc: "ai-review", ev: "notice_failed", pr: key.pr, error: String(e?.message ?? e).slice(0, 200) }));
           }
@@ -1583,16 +1590,22 @@ export class PrState {
       // decision is queued instead: with threads open it only writes the notice.
       if (open.length || inBody.length) {
         try {
-          await this.noticeApproval(fx, key, { withheld: head, open, inBody, slug });
+          await this.noticeApproval(fx, key, { withheld: head, open, inBody, atLeast, slug });
         } catch (e) {
           console.log(JSON.stringify({ svc: "ai-review", ev: "notice_failed", pr: key.pr, error: String(e?.message ?? e).slice(0, 200) }));
-          await this.queueDecide({});
+          await this.queueDecide({ noticeOnly: true });
         }
       }
       return undefined;
     }
     if (open.length || inBody.length) {
-      await this.noticeApproval(fx, key, { withheld: head, open, inBody, slug });
+      await this.noticeApproval(fx, key, { withheld: head, open, inBody, atLeast, slug });
+      return undefined;
+    }
+    // Queued for the notice alone, and nothing is open: on a head still to be
+    // reviewed, pending (as an ordinary decision); otherwise it goes on as one.
+    if (item.noticeOnly && (await this.state()).lastCompleteReviewed !== head) {
+      await this.noticeApproval(fx, key, { pending: head, slug });
       return undefined;
     }
     if (decision?.truncated) {
@@ -1632,7 +1645,7 @@ export class PrState {
     // A reopen since the snapshot: decide again, of the same kind (a reopened
     // decision never approves, so an ordinary one must stay ordinary), rather
     // than approve from it.
-    const again = () => this.outbox({ type: "decide", reopened: Boolean(item.reopened), force: Boolean(item.force), login: item.login ?? null });
+    const again = () => this.outbox({ type: "decide", reopened: Boolean(item.reopened), force: Boolean(item.force), login: item.login ?? null, ...(item.noticeOnly ? { noticeOnly: true } : {}) });
     if (((await this.ctx.storage.get("reopenSeq")) ?? 0) !== seqAtSnapshot) { await again(); return undefined; }
     // A retarget since the snapshot: the review is of the old base, so decide
     // again (it then finds no complete review of this head and says pending).
@@ -1655,7 +1668,7 @@ export class PrState {
   // approval withheld"): why the pull request is not approved, with links to
   // the open threads, or that it is. Written only when it changes, and only
   // once a review has written the summary.
-  async noticeApproval(fx, key, { pending, withheld, approved, open = [], inBody = [], slug = DEFAULT_SLUG }) {
+  async noticeApproval(fx, key, { pending, withheld, approved, open = [], inBody = [], atLeast = false, slug = DEFAULT_SLUG }) {
     if (typeof fx.upsertSummary !== "function") return;
     const base = await this.ctx.storage.get(SUMMARY_BASE);
     if (typeof base !== "string") return;
@@ -1666,7 +1679,8 @@ export class PrState {
     else {
       const lines = ["**Automatic approval withheld**", ""];
       if (open.length) {
-        lines.push(`${open.length === 1 ? "1 review thread is" : `${open.length} review threads are`} still open and must be resolved first:`, "");
+        const count = open.length === 1 ? "1 review thread is" : `${open.length} review threads are`;
+        lines.push(`${atLeast ? `At least ${count}` : count} still open and must be resolved first:`, "");
         for (const [i, t] of open.slice(0, 20).entries()) lines.push(Number.isSafeInteger(t.commentId) ? `- [Thread ${i + 1}](${url(t)})` : `- Thread ${i + 1}`);
         if (open.length > 20) lines.push(`- …and ${open.length - 20} more`);
         lines.push("");
