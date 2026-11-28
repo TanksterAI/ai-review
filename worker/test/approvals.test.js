@@ -1859,6 +1859,120 @@ test("a failed withdrawal notice on a head with no complete review yet is writte
   assert.doesNotMatch(summaries.at(-1), /pending/);
 });
 
+test("resolvers left unchecked because a thread is already open make the count a lower bound", async () => {
+  // One unresolved, one resolved by an outsider: both count as open by policy,
+  // but the second is never looked up once the first is known.
+  const m = await make({ threads: [{ ...thread("t1", false), commentId: 901 }, { ...thread("t2", true), resolvedBy: "outsider-1", commentId: 902 }] });
+  const lim = limited(m, { writers: () => false, people: ["someone-else"] });
+  const summaries = [];
+  m.fx.upsertSummary = async (_r, _p, _id, body) => { summaries.push(body); return 9; };
+  await m.storage.put("summaryBase", "### Tankster AI Review");
+  await m.obj.outbox({ type: "decide" });
+  await run(m, lim, 3);
+  assert.deepEqual(lim.checked, [], "not looked up");
+  assert.match(summaries.at(-1), /At least 1 review thread is still open/);
+
+  // Only a kept finding open, and a resolver unchecked: said, though no thread is listed.
+  const f = await make({ threads: [{ ...thread("t1", true), resolvedBy: "outsider-1", commentId: 903 }] });
+  const lf = limited(f, { writers: () => false, people: ["someone-else"] });
+  const s2 = [];
+  f.fx.upsertSummary = async (_r, _p, _id, body) => { s2.push(body); return 9; };
+  await f.storage.put("summaryBase", "### Tankster AI Review");
+  await f.storage.put("openfinding:k1", { id: "k1", severe: true, path: "a.js", text: "x" });
+  await f.obj.outbox({ type: "decide" });
+  await run(f, lf, 3);
+  assert.match(s2.at(-1), /1 finding listed in a review body is still open/);
+  assert.match(s2.at(-1), /resolved threads may also count as open/i);
+});
+
+test("a withdrawal's notice says at least, too, when resolver checks stop early", async () => {
+  const m = await make({ threads: resolvedBy(["outsider-1", "outsider-2"]), decision: { state: "APPROVED", commitId: HEAD, id: 77, approvedIds: [77] } });
+  const lim = limited(m, { writers: () => false, people: ["someone-else"] });
+  m.fx.dismissReview = async () => true;
+  const summaries = [];
+  m.fx.upsertSummary = async (_r, _p, _id, body) => { summaries.push(body); return 9; };
+  await m.storage.put("summaryBase", "### Tankster AI Review");
+  await m.obj.outbox({ type: "decide", reopened: true });
+  await run(m, lim, 6);
+  assert.ok(summaries.some((b) => /At least 1 review thread is still open/.test(b)), summaries.join("\n---\n"));
+});
+
+test("a lower bound from one snapshot is not carried into the next", async () => {
+  // Try 1: two outsiders, stopped at the first (at least). A reopen bump makes
+  // the snapshot be taken again; try 2 finds t1 unresolved and the rest
+  // resolved by the App itself (nothing left to check): exact.
+  const threads = [{ ...thread("t1", true), resolvedBy: "outsider-1", commentId: 1001 }, { ...thread("t2", true), resolvedBy: "outsider-2", commentId: 1002 }];
+  // No request budget here (no counter): both tries run in one alarm.
+  const m = await make({ threads });
+  const summaries = [];
+  m.fx.upsertSummary = async (_r, _p, _id, body) => { summaries.push(body); return 9; };
+  await m.storage.put("summaryBase", "### Tankster AI Review");
+  const rd = m.fx.reviewDecision;
+  let bumped = false;
+  m.fx.reviewDecision = async (...a) => {
+    if (!bumped) {
+      bumped = true;
+      await m.storage.put("reopenSeq", ((await m.storage.get("reopenSeq")) ?? 0) + 1);
+      m.w.threads = [{ ...thread("t1", false), commentId: 1001 }, { ...thread("t2", true), commentId: 1002 }];
+    }
+    return rd(...a);
+  };
+  await m.obj.outbox({ type: "decide" });
+  m.obj.ctx.storage.alarm = null;
+  await m.obj.alarm();
+  assert.ok(bumped);
+  assert.equal(summaries.length, 1, "one alarm, one notice");
+  assert.match(summaries.at(-1), /\n1 review thread is still open/);
+  assert.doesNotMatch(summaries.at(-1), /At least/);
+});
+
+test("a notice-only decision taken again (a reopen during its snapshot) stays notice-only", async () => {
+  const m = await make({ reviewed: "b".repeat(40), threads: [{ ...thread("t1", false), commentId: 1101 }] });
+  const summaries = [];
+  m.fx.upsertSummary = async (_r, _p, _id, body) => { summaries.push(body); return 9; };
+  await m.storage.put("summaryBase", "### Tankster AI Review");
+  const rd = m.fx.reviewDecision;
+  let bumps = 0;
+  // Every try is overtaken by a reopen: the decision is queued again from scratch.
+  m.fx.reviewDecision = async (...a) => { if (bumps < 3) { bumps++; await m.storage.put("reopenSeq", bumps); } return rd(...a); };
+  await m.obj.outbox({ type: "decide", noticeOnly: true });
+  m.obj.ctx.storage.alarm = null;
+  await m.obj.alarm();
+  const again = ((await m.storage.get("outbox")) ?? []).filter((x) => x.type === "decide");
+  assert.equal(again.length, 1);
+  assert.equal(again[0].noticeOnly, true, "queued again as notice-only");
+  await drain(m.obj);
+  assert.match(summaries.at(-1), /\*\*Automatic approval withheld\*\*/);
+});
+
+test("a notice-only decision overtaken by a reopen before approving is queued again as notice-only", async () => {
+  // Nothing open, the head reviewed: it goes on as an ordinary decision, and
+  // a reopen between the snapshot and the approval queues it again, flag kept.
+  const m = await make({ threads: [thread("t1", true)] });
+  const pr = m.fx.pullRequest;
+  let calls = 0;
+  m.fx.pullRequest = async (...a) => { if (++calls === 2) await m.storage.put("reopenSeq", 9); return pr(...a); };
+  await m.obj.outbox({ type: "decide", noticeOnly: true });
+  m.obj.ctx.storage.alarm = null;
+  await m.obj.alarm();
+  const again = ((await m.storage.get("outbox")) ?? []).filter((x) => x.type === "decide");
+  assert.equal(again.length, 1);
+  assert.equal(again[0].noticeOnly, true);
+  assert.equal(approvals(m.calls).length, 0);
+});
+
+test("queueDecide never combines notice-only with a withdrawal, and an ordinary decision defers to a waiting notice-only one", async () => {
+  const m = await make({ threads: [thread("t1", true)] });
+  await m.obj.queueDecide({ reopened: true, noticeOnly: true });
+  let box = (await m.storage.get("outbox")) ?? [];
+  assert.ok(box.every((x) => !(x.reopened && x.noticeOnly)), "never both");
+  await m.storage.put("outbox", []);
+  await m.obj.queueDecide({ noticeOnly: true });
+  await m.obj.queueDecide({});
+  box = (await m.storage.get("outbox")) ?? [];
+  assert.equal(box.filter((x) => x.type === "decide").length, 1, "the notice-only one covers it");
+});
+
 test("a notice-only decision is its own kind: an ordinary one waiting does not stand in for it", async () => {
   const m = await make({ threads: [thread("t1", true)] });
   await m.obj.queueDecide({});

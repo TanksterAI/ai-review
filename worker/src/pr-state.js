@@ -1321,9 +1321,13 @@ export class PrState {
   // noticeOnly: a decision queued to write the notice a withdrawal could not.
   // Ordinary in every other way (it never withdraws), except that it judges
   // what is open before the head's review: withheld beats pending.
+  // It does everything an ordinary decision does, so a waiting one covers an
+  // ordinary request (never the reverse), and it is never a withdrawal.
   async queueDecide({ reopened = false, force = false, login = null, noticeOnly = false }) {
+    if (noticeOnly) reopened = false;
     const box = (await this.ctx.storage.get("outbox")) ?? [];
-    if (!force && box.some((x) => x.type === "decide" && Boolean(x.reopened) === reopened && Boolean(x.noticeOnly) === noticeOnly && !x.force)) return;
+    const covers = (x) => x.type === "decide" && !x.force && Boolean(x.reopened) === reopened && (noticeOnly ? Boolean(x.noticeOnly) : true);
+    if (!force && box.some(covers)) return;
     await this.outbox({ type: "decide", reopened, force, login, ...(noticeOnly ? { noticeOnly } : {}) });
   }
 
@@ -1489,8 +1493,9 @@ export class PrState {
       // nothing is known to be open, a thread or a kept finding: once one is,
       // the outcome is the same (no approval, or a withdrawal) whoever
       // resolved the rest.
-      atLeast = false;
       const toCheck = open.length || inBody.length ? [] : byOthers;
+      // Not looked up because something is already open: they may be open too.
+      atLeast = !toCheck.length && byOthers.length > 0;
       for (const [i, t] of toCheck.entries()) {
         if (!(await isWriter(t.resolvedBy))) open.push(t);
         if (short || open.length) { atLeast = open.length > 0 && i < toCheck.length - 1; break; }
@@ -1686,6 +1691,7 @@ export class PrState {
         lines.push("");
       }
       if (inBody.length) lines.push(`${inBody.length === 1 ? "1 finding listed in a review body is" : `${inBody.length} findings listed in review bodies are`} still open.`, "");
+      if (atLeast && !open.length) lines.push("Resolved threads may also count as open: who resolved them was not checked.", "");
       lines.push(`Address them and push, resolve the threads on the pull request, or post \`@${slug} approve\` as a new top-level comment to resolve them and request approval.`, "", `Commit: \`${String(withheld).slice(0, 12)}\`.`);
       notice = lines.join("\n");
     }
