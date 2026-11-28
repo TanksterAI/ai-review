@@ -20,8 +20,9 @@ import { parseHeader } from "./labels.js";
 import { ACCEPTED, MAX_RUN_LIFE_MS, REOPENED, RUN, RUN_META, SUMMARY_BASE, SUMMARY_KEY, SUMMARY_NOTICE, withNotice, acceptThreads, acceptedSet, activeRun, clearOpenFindings, clearPrefix, dropRun, listOpenFindings, reopenMark, startRun, stepRun } from "./review-run.js";
 
 const JOB_TTL_MS = 2 * 3600_000;
-// When a job last showed life: its claim, else its dispatch, else its creation.
-const jobActivityAt = (j) => j?.claimedAt ?? j?.dispatchedAt ?? j?.createdAt ?? 0;
+// When a job last showed life: its claim, dispatch or creation.
+// The latest of them, because a held job has its createdAt moved forward to keep it alive.
+const jobActivityAt = (j) => Math.max(j?.claimedAt ?? 0, j?.dispatchedAt ?? 0, j?.createdAt ?? 0);
 const KEEP_DELIVERIES = 200;
 // New commits are reviewed incrementally once the pushes stop, as CodeRabbit
 // does: the review starts DEBOUNCE_S after the last push, and at most

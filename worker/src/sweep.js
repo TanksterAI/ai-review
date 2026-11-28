@@ -99,6 +99,7 @@ export async function sweep(env, { effects, ask, now = () => Date.now(), log = (
     pulls = [...pulls].sort((a, b) => a.number - b.number);
     const after = resume && resume.repo === repo.full ? resume.after : 0;
     let done = after;
+    let failed = null; // lowest pull request number whose peek or replay failed
     for (const pull of pulls) {
       if (pull.number <= after) continue;
       summary.prs += 1;
@@ -111,7 +112,8 @@ export async function sweep(env, { effects, ask, now = () => Date.now(), log = (
       if (await env.LEDGER.get(mark)) { summary.skipped += 1; done = pull.number; continue; }
       if (summary.replayed.length >= MAX_REPLAYS || peeks >= MAX_PEEKS) {
         summary.prs -= 1;
-        stop = { i, after: done };
+        // A pull request that failed is tried again next tick, not skipped past.
+        stop = { i, after: failed != null ? Math.min(done, failed - 1) : done };
         break outer;
       }
       let seen;
@@ -121,6 +123,7 @@ export async function sweep(env, { effects, ask, now = () => Date.now(), log = (
       } catch (e) {
         summary.errors.push(`${repo.full}#${pull.number}: ${String(e?.message ?? e).slice(0, 120)}`);
         summary.complete = false;
+        failed ??= pull.number;
         done = pull.number;
         continue;
       }
@@ -139,6 +142,7 @@ export async function sweep(env, { effects, ask, now = () => Date.now(), log = (
       } catch (e) {
         summary.errors.push(`${repo.full}#${pull.number}: ${String(e?.message ?? e).slice(0, 120)}`);
         summary.complete = false;
+        failed ??= pull.number;
         continue;
       }
       // Counted once the object has taken it, before the mark is written: a failing
@@ -152,12 +156,18 @@ export async function sweep(env, { effects, ask, now = () => Date.now(), log = (
       }
     }
   }
-  if (stop) {
+  try {
+    if (stop) {
+      summary.complete = false;
+      await env.LEDGER.put(CURSOR, String((cursor + stop.i) % Math.max(1, repos.length)));
+      await env.LEDGER.put(RESUME, `${batch[stop.i].full}#${stop.after}`, { expirationTtl: KEEP_S });
+    } else if (resume) {
+      await env.LEDGER.delete(RESUME);
+    }
+  } catch (e) {
+    // The summary must still be saved, or /healthz shows a stale tick.
+    summary.errors.push(`resume: ${String(e?.message ?? e).slice(0, 100)}`);
     summary.complete = false;
-    await env.LEDGER.put(CURSOR, String((cursor + stop.i) % Math.max(1, repos.length)));
-    await env.LEDGER.put(RESUME, `${batch[stop.i].full}#${stop.after}`, { expirationTtl: KEEP_S });
-  } else if (resume) {
-    await env.LEDGER.delete(RESUME);
   }
   await save(env, summary);
   log({ ev: "sweep", repos: summary.repos, prs: summary.prs, replayed: summary.replayed.length, errors: summary.errors.length, complete: summary.complete });

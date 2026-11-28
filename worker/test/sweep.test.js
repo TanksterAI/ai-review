@@ -223,3 +223,24 @@ test("when the replays run out, the next tick resumes at the same repository", a
   assert.ok(out.replayed[0].startsWith("TanksterAI/a#"), "the second tick carries on in the same repository");
   assert.ok(out.replayed.some((x) => x.startsWith("TanksterAI/b#")), "and reaches the next one");
 });
+
+test("a pull request whose peek failed is tried again after a limit stop, not skipped past", async () => {
+  const many = Array.from({ length: MAX_PEEKS + 2 }, (_, i) => pull(i + 1, SHA(i + 1)));
+  const r = rig({ pulls: { "TanksterAI/r": many } });
+  const ask = r.deps.ask;
+  let failOnce = true;
+  r.deps.ask = async (k, m) => { if (m.op === "peek" && k.endsWith("#2") && failOnce) { failOnce = false; throw new Error("do down"); } return ask(k, m); };
+  await sweep(r.env, r.deps);
+  assert.equal(await r.env.LEDGER.get("sweep:resume"), "TanksterAI/r#1", "resumes just before the failed one");
+});
+
+test("a failing resume write still saves the summary", async () => {
+  const many = Array.from({ length: MAX_REPLAYS + 2 }, (_, i) => pull(i + 1, SHA(i + 1)));
+  const r = rig({ pulls: { "TanksterAI/r": many } });
+  const put = r.env.LEDGER.put;
+  r.env.LEDGER.put = async (k, v, o) => { if (k === "sweep:resume") throw new Error("kv down"); return put(k, v, o); };
+  const out = await sweep(r.env, r.deps);
+  assert.equal(out.complete, false);
+  assert.ok(out.errors.some((e) => e.startsWith("resume:")));
+  assert.ok(await lastSweep(r.env), "the tick is still shown on /healthz");
+});
