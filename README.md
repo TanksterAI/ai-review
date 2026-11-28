@@ -182,11 +182,11 @@ The review used to put the whole diff in one prompt of at most 90,000 characters
 
 ## Reading the conversation and the checks
 
-Before it drafts, a review reads what others have already said on the pull request and what its checks report, so it does not repeat an open finding, can see why something was rejected, and knows whether CI is failing (`worker/src/context.js`, a step of the run between reading the files and planning).
+Before it drafts, a review reads what others have already said on the pull request and what its checks report, so it does not repeat an open finding, can see why something was rejected, and knows whether CI is failing (`worker/src/conversation.js`, a step of the run between reading the files and planning; the repository's own files are a separate step, see "Review context").
 
 - **Read:** issue comments, review bodies, and every review thread with its replies, by people and by any bot; plus the check runs, commit statuses and workflow runs on the head commit. Two pages of 100 comments and reviews and four pages of 50 threads are read at most, and the review says when part could not be read.
 - **Trust:** each line is labelled by who wrote it (this App, a maintainer, a contributor, a bot). The label is a hint for the model, not a permission. Everything is fenced as data, never instructions, and is never evidence: another reviewer reporting a problem does not confirm it. The verifier is told so.
-- **Cleaned:** hidden HTML, collapsed sections and the "prompt for AI agents" blocks bots add are dropped (they are instructions by design), links and images are flattened, tokens, keys and private keys are redacted, rate-limit and acknowledgement notices are dropped, and each item is cut to a few hundred characters inside a total budget (`CONTEXT_CHARS`, 6,000 by default; maintainers' words first, then open findings by others, then resolved ones).
+- **Cleaned:** hidden HTML, collapsed sections and the "prompt for AI agents" blocks bots add are dropped (they are instructions by design), links and images are flattened, tokens, keys and private keys are redacted, rate-limit and acknowledgement notices are dropped, and each item is cut to a few hundred characters inside a total budget (`CONVERSATION_CHARS`, 6,000 by default; maintainers' words first, then open findings by others, then resolved ones).
 - **Used by:** the drafter (do not repeat an open finding unless the cause differs; report a listed finding that is wrong, or a resolved one that is still true) and the verifier (a maintainer's explanation can refute a finding; another reviewer's agreement cannot confirm one).
 - **Never fatal:** if GitHub cannot be read, the review goes on from the diff alone and says so in "About this review". `REVIEW_CONTEXT=off` switches it off.
 - **Permissions:** read on checks, commit statuses and actions, as well as contents and pull requests (all already granted to the installation).
@@ -276,9 +276,10 @@ Deploy only what is on `main`.
 
 - **With wrangler:** `npx wrangler deploy -c worker/wrangler.jsonc`.
 - **Through the Cloudflare API** (what Claude sessions use, via the Cloudflare connector):
-  - Upload all seventeen modules in `worker/src`: `index.js`, `config.js`, `providers.js`, `oidc.js`, `review.js`, `grounding.js`, `verify.js`, `budget.js`, `github-app.js`, `webhook.js`, `pr-state.js`, `effects.js`, `setup.js`, `draft.js`, `coverage.js`, `linediff.js` and `review-run.js`.
+  - Upload every module in `worker/src` (all of its `.js` files, none left out): `index.js`, `config.js`, `providers.js`, `oidc.js`, `review.js`, `grounding.js`, `verify.js`, `budget.js`, `github-app.js`, `webhook.js`, `pr-state.js`, `effects.js`, `setup.js`, `draft.js`, `coverage.js`, `linediff.js`, `review-run.js`, `context.js`, `conversation.js`, `memory.js`, `report.js`, `addressed.js`, `labels.js` and `mcp.js`.
   - Set `main_module: "index.js"` and include the bindings and settings from `wrangler.jsonc`.
   - Add the Durable Object bindings `{type: "durable_object_namespace", name: "PR_STATE", class_name: "PrState"}` and `{type: "durable_object_namespace", name: "APP_SECRETS", class_name: "AppSecrets"}`.
+  - Add the D1 binding `{type: "d1", name: "MEMORY", id: <the id in wrangler.jsonc>}` (and keep it on every later deploy); apply `worker/migrations/*.sql` in order first.
   - Keep the dashboard secrets with `keep_bindings: ["secret_text"]`.
   - On the first deploy only, send the migration `migrations: {new_tag: "v1", new_sqlite_classes: ["PrState", "AppSecrets"]}`.
 
@@ -328,7 +329,7 @@ No model text reaches a review unless it has passed a deterministic grounding ch
 4. **Placement**, following CodeRabbit's `chill` profile.
 
 | Finding | Where it goes |
-|---|---|
+| --- | --- |
 | Confirmed issue or refactor, minor or above, on a diff line | An inline comment, with its suggestion and agent prompt where the verifiers passed them |
 | Confirmed nitpick, or trivial or info severity | `chill`: a collapsed "🧹 Nitpick comments" section of the review body, with its agent prompt only if the prompt passed verification, and never a suggestion. `assertive`: inline. `quiet`: collapsed in the same section, with everything below major (as CodeRabbit's quiet profile). `chill` also shows at most 20 inline comments: the least severe beyond them are collapsed in that section, never dropped, and still count as actionable |
 | Confirmed, outside the diff | A collapsed "Outside diff range comments" section (`quiet` collapses its nitpicks into the Nitpick section) |
@@ -340,7 +341,7 @@ No model text reaches a review unless it has passed a deterministic grounding ch
 - **What the footer says.** A count line covers the findings shown. One verification line says how many were confirmed and by which models, and how many were not shown and why (counts only). For example: "Verified: 4 findings confirmed by `claude-haiku-5-5` (2 also by `claude-sonnet-5-5`); 3 not shown (1 refuted, 1 unconfirmed, 1 failed the evidence check)." The cost line adds what verification spent.
 
 | Setting | Default | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | `VERIFY_CHAIN` | `anthropic:claude-haiku-5-5` | Verifies every finding |
 | `ESCALATE_CHAIN` | `anthropic:claude-sonnet-5-5` | The second verifier critical and major findings need |
 | `VERIFY_FALLBACK` | `gemini:gemini-3.5-flash-lite,workers-ai:@cf/openai/gpt-oss-120b,workers-ai:@cf/zai-org/glm-4.7-flash` | Used only when no `VERIFY_CHAIN` provider can run |
@@ -407,7 +408,7 @@ This runs the following, against stand-ins:
 - webhook signatures and normalisation;
 - the PR Durable Object, including outbox retries, rate limits and job claims;
 - full coverage: batching and splitting (`coverage.test.js`), the line diff (`linediff.test.js`, against random edits), the review in steps (`review-run.test.js`: PR #9's shape at 100%, quota hand-over, waiting only when everything is out, files without a patch, the 50-subrequest bound, incremental reviews) and the PR object running it (`worker-mode.test.js`, including a PR closed mid-step);
-- review context: what is read and what is never read, redaction, the budget and the fencing (`context.test.js`);
+- review context: what is read and what is never read, redaction, the budget and the fencing (`context.test.js`); the conversation and checks (`conversation.test.js`);
 - the GitHub side effects;
 - the workflows' own `github-script` steps, exactly as written in `review.yml`, `release-v1.yml` and `runner.yml`.
 
