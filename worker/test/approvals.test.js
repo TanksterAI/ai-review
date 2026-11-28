@@ -1178,6 +1178,24 @@ test("a guessed withdrawal queues its re-decision before its first dismissal: a 
   assert.ok(((await m.storage.get("outbox")) ?? []).some((x) => x.type === "decide" && !x.reopened), "an ordinary decision is queued");
 });
 
+test("a reopened decision with nothing open keeps the record while GitHub still lists the dismissal, so the next decision approves again", async () => {
+  const m = await make({ threads: [thread("t1", true)], decision: { state: "APPROVED", commitId: HEAD, id: 7, approvedIds: [7] } });
+  await m.storage.put("withdrawn", [7]);
+  await decide(m, { reopened: true });
+  assert.deepEqual(await m.storage.get("withdrawn"), [7], "kept: 7 is still listed");
+  await decide(m);
+  assert.equal(approvals(m.calls).length, 1, "approved again");
+});
+
+test("a guessed withdrawal with no approval standing still queues its re-decision", async () => {
+  const people = writersOf(1001);
+  const m = await make({ threads: resolvedBy(writersOf(6, "late")), decision: { state: "DISMISSED", commitId: HEAD, id: 7, approvedIds: [] } });
+  const lim = limited(m, { writers: () => true, people });
+  await m.obj.outbox({ type: "decide", reopened: true });
+  await step(m, lim, NOW + 1000);
+  assert.ok(((await m.storage.get("outbox")) ?? []).some((x) => x.type === "decide" && !x.reopened), "an ordinary decision is queued");
+});
+
 test("one unlisted resolver on two threads is checked once", async () => {
   const m = await make({ threads: [{ ...thread("t1", true), resolvedBy: "late-1" }, { ...thread("t2", true), resolvedBy: "late-1" }] });
   const lim = limited(m, { writers: () => true, people: writersOf(1001) });

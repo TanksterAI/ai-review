@@ -1485,8 +1485,9 @@ export class PrState {
           if (filed?.event && filed.event !== "REQUEST_CHANGES") throw new Error("the approval could not be withdrawn: GitHub filed the change request as a comment");
         }
         // The accepted dismissals are kept (GitHub may still list them): a
-        // retry never dismisses them again. A complete read that no longer
-        // lists any of them clears the record (below), as does an approval.
+        // retry never dismisses them again. A withdrawal's complete read that
+        // lists no approval of the App's clears the record (below), as does
+        // an approval filed or found at the head.
       } else if (!decision?.truncated && !standing.length) {
         await this.ctx.storage.delete("withdrawn");
       }
