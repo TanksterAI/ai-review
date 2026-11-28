@@ -329,7 +329,7 @@ No model text reaches a review unless it has passed a deterministic grounding ch
 4. **Placement**, following CodeRabbit's `chill` profile.
 
 | Finding | Where it goes |
-| --- | --- |
+|---|---|
 | Confirmed issue or refactor, minor or above, on a diff line | An inline comment, with its suggestion and agent prompt where the verifiers passed them |
 | Confirmed nitpick, or trivial or info severity | `chill`: a collapsed "🧹 Nitpick comments" section of the review body, with its agent prompt only if the prompt passed verification, and never a suggestion. `assertive`: inline. `quiet`: collapsed in the same section, with everything below major (as CodeRabbit's quiet profile). `chill` also shows at most 20 inline comments: the least severe beyond them are collapsed in that section, never dropped, and still count as actionable |
 | Confirmed, outside the diff | A collapsed "Outside diff range comments" section (`quiet` collapses its nitpicks into the Nitpick section) |
@@ -341,7 +341,7 @@ No model text reaches a review unless it has passed a deterministic grounding ch
 - **What the footer says.** A count line covers the findings shown. One verification line says how many were confirmed and by which models, and how many were not shown and why (counts only). For example: "Verified: 4 findings confirmed by `claude-haiku-5-5` (2 also by `claude-sonnet-5-5`); 3 not shown (1 refuted, 1 unconfirmed, 1 failed the evidence check)." The cost line adds what verification spent.
 
 | Setting | Default | Meaning |
-| --- | --- | --- |
+|---|---|---|
 | `VERIFY_CHAIN` | `anthropic:claude-haiku-5-5` | Verifies every finding |
 | `ESCALATE_CHAIN` | `anthropic:claude-sonnet-5-5` | The second verifier critical and major findings need |
 | `VERIFY_FALLBACK` | `gemini:gemini-3.5-flash-lite,workers-ai:@cf/openai/gpt-oss-120b,workers-ai:@cf/zai-org/glm-4.7-flash` | Used only when no `VERIFY_CHAIN` provider can run |
