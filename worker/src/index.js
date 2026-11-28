@@ -40,6 +40,7 @@ import { handleMcp } from "./mcp.js";
 import { handleBench } from "./bench.js";
 import { appConfig, handleSetupCallback, handleSetupStart } from "./setup.js";
 import { report } from "./report.js";
+import { lastSweep, sweep } from "./sweep.js";
 
 export { PrState } from "./pr-state.js";
 export { placeComments, titleLine } from "./review.js";
@@ -462,6 +463,23 @@ export default {
       throw e;
     }
   },
+
+  // The hourly sweep (wrangler.jsonc "triggers"): replays what lost webhooks missed.
+  async scheduled(_event, env, ctx) {
+    const work = (async () => {
+      try {
+        const app = await appConfig(env);
+        if (!app?.appId) return;
+        const out = await sweep(env, { effects: createEffects(env, { config: app }), ask: (key, msg) => askPr(env, key, msg), log });
+        // Counts only reach Sentry (report.js never sends a message); names stay in KV and the logs.
+        if (out.errors.length) await report(env, new Error(`sweep: ${out.errors.length} errors`), "sweep");
+      } catch (e) {
+        await report(env, e, "sweep");
+      }
+    })();
+    if (ctx?.waitUntil) ctx.waitUntil(work);
+    else await work;
+  },
 };
 
 async function route(request, env, ctx) {
@@ -477,7 +495,7 @@ async function route(request, env, ctx) {
       providers.push({ id: p.id, configured: p.configured, exhausted_until: until ? new Date(until).toISOString() : null });
     }
     const lead = draftChain(env, cfg).find((x) => providers.find((p) => p.id === `${x.kind}:${x.model}`)?.configured);
-    return json(200, { ok: true, model: lead?.model ?? cfg.model, budget: { day: utcDay(), cap: cfg.cap, spent: Math.round(spent) }, providers });
+    return json(200, { ok: true, sweep: await lastSweep(env), model: lead?.model ?? cfg.model, budget: { day: utcDay(), cap: cfg.cap, spent: Math.round(spent) }, providers });
   }
   if (url.pathname === "/v1/github/webhook" && request.method === "POST") return handleWebhook(request, env);
   if (url.pathname === "/v1/setup/github-app" && request.method === "GET") return handleSetupStart(request, env);

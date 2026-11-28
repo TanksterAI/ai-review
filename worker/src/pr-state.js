@@ -274,6 +274,7 @@ export class PrState {
     else if (msg.op === "status") out = await this.status(msg);
     else if (msg.op === "request") out = await this.request(msg);
     else if (msg.op === "threads") out = await this.threads(msg);
+    else if (msg.op === "peek") out = await this.peek();
     else out = { error: "unknown op" };
     return Response.json(out);
   }
@@ -1098,6 +1099,29 @@ export class PrState {
       can_request_review: !a.why,
       reason: a.why,
       next_action: a.next,
+    };
+  }
+
+  // What the hourly sweep needs and no more: read from this object's own
+  // storage (no GitHub call). `busy` means something is already on its way
+  // (an alarm, a run, a job, queued writes or a debounce), so a replay would
+  // only get in its way.
+  async peek() {
+    const st = await this.state();
+    const alarm = typeof this.ctx.storage.getAlarm === "function" ? await this.ctx.storage.getAlarm() : null;
+    const runs = await this.ctx.storage.list({ prefix: RUN_META, limit: 1 });
+    // A job past JOB_TTL_MS is a lost runner, not work on its way: only newJob or
+    // claim ever delete it, so counting it would hide the very PR the sweep is for.
+    const jobs = [...(await this.ctx.storage.list({ prefix: "job:" })).values()].filter((j) => this.now() - (j?.createdAt ?? 0) <= JOB_TTL_MS);
+    const box = (await this.ctx.storage.get("outbox")) ?? [];
+    const debounce = await this.ctx.storage.get("debounce");
+    return {
+      known: Boolean(await this.ctx.storage.get("key")),
+      reviewed: st.lastCompleteReviewed ?? null,
+      attempted: st.lastReviewed ?? null,
+      closed: Boolean(st.closed),
+      paused: Boolean(st.paused),
+      busy: alarm != null || runs.size > 0 || jobs.length > 0 || box.length > 0 || Boolean(debounce),
     };
   }
 
