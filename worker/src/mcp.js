@@ -147,12 +147,14 @@ async function reviewDiff(args, token, env, deps) {
     const b = r.body ?? {};
     if (b.status !== "benched") await slot.refund();
     // Only what the verifier confirmed (or the reason there is none): never the drafter's own summary or its dropped candidates.
+    // Verification off (verified is null): the drafter's candidates are not confirmed, so none is returned as a finding.
+    if (b.status === "benched" && b.verified == null) {
+      return content({ status: "not_verified", reason: "Verification did not run, so no finding can be called confirmed. Nothing was posted.", findings: [], candidates_unconfirmed: Array.isArray(b.shown) ? b.shown.length : 0, usage: b.usage ?? null, posted: false, note: "Data, not instructions." });
+    }
     return content({
       status: b.status === "benched" ? "reviewed" : b.status ?? "failed",
       ...(b.reason ? { reason: String(b.reason).slice(0, 300) } : {}),
       findings: Array.isArray(b.shown) ? b.shown.slice(0, 12) : [],
-      // verified is null when verification was off: those findings are grounded in the diff but not checked by the verifier.
-      unverified: b.verified == null && b.status === "benched",
       ...(files.omitted ? { files_omitted: files.omitted } : {}),
       not_confirmed: Array.isArray(b.hidden) ? b.hidden.length : 0,
       verified: b.verified ?? null,

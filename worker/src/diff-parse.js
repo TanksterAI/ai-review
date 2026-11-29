@@ -7,6 +7,8 @@ const MAX_FILES = 50;
 const clean = (s) => String(s).replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 200);
 const strip = (p) => clean(p.replace(/^"|"$/g, "").replace(/^[ab]\//, ""));
 
+const nullPath = (l) => l.slice(4).split("\t")[0].trim() === "/dev/null";
+
 export function parseUnifiedDiff(text) {
   const lines = String(text).replace(/\r\n/g, "\n").split("\n");
   const files = [];
@@ -44,8 +46,9 @@ export function parseUnifiedDiff(text) {
     const h = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(l);
     if (h) { cur.rem = { o: h[1] === undefined ? 1 : Number(h[1]), n: h[2] === undefined ? 1 : Number(h[2]) }; cur.lines.push(l); continue; }
     if (cur.lines.some((x) => x.startsWith("@@"))) { cur.lines.push(l); continue; }
-    if (/^new file mode/.test(l) || (l.startsWith("--- ") && l.includes("/dev/null"))) cur.status = "added";
-    else if (/^deleted file mode/.test(l) || (l.startsWith("+++ ") && l.includes("/dev/null"))) cur.status = "removed";
+    // Only a header whose whole path is /dev/null says added or removed (a file named dev/null.js does not).
+    if (/^new file mode/.test(l) || (l.startsWith("--- ") && nullPath(l))) cur.status = "added";
+    else if (/^deleted file mode/.test(l) || (l.startsWith("+++ ") && nullPath(l))) cur.status = "removed";
     else if (/^rename to /.test(l)) { cur.name = strip(l.slice(10)); cur.status = "renamed"; }
     cur.lines.push(l);
   }

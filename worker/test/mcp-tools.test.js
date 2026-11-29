@@ -40,7 +40,9 @@ const DIFF = [
 const answer = JSON.stringify({ summary: "Adds y.", findings: [{ path: "src/a.js", line: 3, severity: "major", category: "bug", title: "Division by zero", evidence: "const ratio = total / 0;", body: "Guard it." }] });
 const ai = (t) => { const calls = []; return { calls, async run(model, input) { calls.push({ model, input }); return responsesResult(t); } }; };
 const base = (a, over = {}) => ({ OWNER_ID, DAILY_NEURON_CAP: "6000", VERIFY: "off", LEDGER: memoryKv(), AI: a, DRAFT_CHAIN: "workers-ai:@cf/openai/gpt-oss-120b", ...over });
-const real = (env) => ({ bench: (input) => runBench(env, input, { now: () => 1_794_500_000_000, fetch: async () => new Response("{}", { status: 404 }), sleep: (ms) => (ms >= 60_000 ? new Promise(() => {}) : Promise.resolve()) }) });
+// The real draft and grounding code with the verifier stubbed off in these envs: the result is marked verified so the tool returns it (the off path has its own test).
+const real = (env) => ({ bench: async (input) => { const r = await benchOff(env, input); if (r.body?.verified === null) r.body.verified = { calls: 0, off: false }; return r; } });
+const benchOff = (env, input) => runBench(env, input, { now: () => 1_794_500_000_000, fetch: async () => new Response("{}", { status: 404 }), sleep: (ms) => (ms >= 60_000 ? new Promise(() => {}) : Promise.resolve()) });
 const asker = () => { const asked = []; return { asked, ask: async (...a) => { asked.push(a); return { ok: true }; } }; };
 
 // ---- hard safety rules ----
@@ -77,7 +79,7 @@ test("safety: calling a forbidden operation by name is a JSON-RPC error and reac
 test("safety: extra arguments that would pick a provider, chain, budget or status are never passed on (positive control: diff, title and description are)", async () => {
   const gh = github();
   let seen;
-  const deps = { fetch: gh.fetchImpl, ...asker(), bench: async (input) => { seen = input; return { code: 200, body: { status: "benched", shown: [], hidden: [], usage: {} } }; } };
+  const deps = { fetch: gh.fetchImpl, ...asker(), bench: async (input) => { seen = input; return { code: 200, body: { status: "benched", shown: [], hidden: [], verified: { calls: 1 }, usage: {} } }; } };
   const env = base(ai(answer));
   const res = await handleMcp(post(call("review_diff", { diff: DIFF, title: "T", description: "D", chain: "anthropic:claude-sonnet-5-5", verify_chain: "x", verify: false, status: "success", daily_cap: 999 })), env, deps);
   assert.equal((await text(res)).status, "reviewed");
@@ -276,11 +278,22 @@ test("review_diff: a stale release leaves another run's lock alone; a skipped or
   assert.equal(out.findings.length, 0);
 });
 
-test("review_diff: says when verification was off and when files beyond the cap were not reviewed", async () => {
+test("review_diff: with verification off no draft finding is returned as confirmed (positive control: a verified run returns it)", async () => {
+  const shown = [{ path: "a.js", line: 1, severity: "major", title: "T" }];
+  const run = async (verified) => text(await handleMcp(post(call("review_diff", { diff: DIFF })), base(ai(answer)), { fetch: github().fetchImpl, ...asker(), bench: async () => ({ code: 200, body: { status: "benched", shown, hidden: [], verified } }) }));
+  const off = await run(null);
+  assert.equal(off.status, "not_verified");
+  assert.deepEqual(off.findings, []);
+  assert.equal(off.candidates_unconfirmed, 1);
+  const on = await run({ calls: 1 });
+  assert.equal(on.status, "reviewed");
+  assert.equal(on.findings.length, 1);
+});
+
+test("review_diff: says when files beyond the cap were not reviewed", async () => {
   const many = Array.from({ length: 52 }, (_, i) => `diff --git a/f${i}.js b/f${i}.js\n--- a/f${i}.js\n+++ b/f${i}.js\n@@ -1 +1 @@\n-a\n+b`).join("\n");
   const env = base(ai(answer));
-  const out = await text(await handleMcp(post(call("review_diff", { diff: many })), env, { fetch: github().fetchImpl, ...asker(), bench: async () => ({ code: 200, body: { status: "benched", shown: [], hidden: [], verified: null } }) }));
-  assert.equal(out.unverified, true);
+  const out = await text(await handleMcp(post(call("review_diff", { diff: many })), env, { fetch: github().fetchImpl, ...asker(), bench: async () => ({ code: 200, body: { status: "benched", shown: [], hidden: [], verified: { calls: 1 } } }) }));
   assert.equal(out.files_omitted, 2);
   assert.match(out.note, /not reviewed/);
 });
@@ -314,4 +327,6 @@ test("parseUnifiedDiff: git and plain diffs, new, deleted and renamed files, bin
   assert.equal(tricky[0].additions, 1);
   assert.equal(tricky[0].deletions, 1);
   assert.equal(parseUnifiedDiff("x").omitted, 0);
+  const named = parseUnifiedDiff(["diff --git a/dev/null.js b/dev/null.js", "--- a/dev/null.js", "+++ b/dev/null.js", "@@ -1 +1 @@", "-a", "+b"].join("\n"));
+  assert.equal(named[0].status, "modified");
 });
