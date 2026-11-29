@@ -250,6 +250,41 @@ test("skills extension: declared, listed with a matching digest, fetched, and re
   assert.equal(noTok.status, 401);
 });
 
+test("oversized MCP bodies without a length header are refused while streaming", async () => {
+  const stream = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("x".repeat(200_000))); c.enqueue(new TextEncoder().encode("x".repeat(200_000))); c.close(); } });
+  const req = new Request("https://w/mcp", { method: "POST", headers: { authorization: "Bearer ghu_good" }, body: stream, duplex: "half" });
+  const res = await handleMcp(req, base(ai(answer)), { fetch: github().fetchImpl, ...asker() });
+  assert.equal(res.status, 413);
+  assert.equal((await res.json()).error.code, -32600);
+  const ok = await handleMcp(post(rpc("ping", {})), base(ai(answer)), { fetch: github().fetchImpl, ...asker() });
+  assert.equal(ok.status, 200);
+});
+
+test("review_diff: a stale release leaves another run's lock alone; a skipped or failed run refunds its daily slot", async () => {
+  const env = base(ai(answer), { MCP_DIFF_DAILY: "1" });
+  const gh = github();
+  const swap = async () => { await env.LEDGER.put("mcp:diff:lock", "someone-else"); return { code: 200, body: { status: "benched", shown: [], hidden: [], verified: null } }; };
+  await handleMcp(post(call("review_diff", { diff: DIFF })), env, { fetch: gh.fetchImpl, ...asker(), bench: swap });
+  assert.equal(await env.LEDGER.get("mcp:diff:lock"), "someone-else");
+  await env.LEDGER.delete("mcp:diff:lock");
+  const day = [...env.LEDGER.map.keys()].find((k) => k.startsWith("mcp:diff:2"));
+  await env.LEDGER.delete(day);
+  const skipped = { fetch: gh.fetchImpl, ...asker(), bench: async () => ({ code: 200, body: { status: "skipped", reason: "none" } }) };
+  await handleMcp(post(call("review_diff", { diff: DIFF })), env, skipped);
+  const out = await text(await handleMcp(post(call("review_diff", { diff: DIFF })), env, skipped));
+  assert.equal(out.status, "skipped", "the skipped run did not use up the single daily slot");
+  assert.equal(out.findings.length, 0);
+});
+
+test("review_diff: says when verification was off and when files beyond the cap were not reviewed", async () => {
+  const many = Array.from({ length: 52 }, (_, i) => `diff --git a/f${i}.js b/f${i}.js\n--- a/f${i}.js\n+++ b/f${i}.js\n@@ -1 +1 @@\n-a\n+b`).join("\n");
+  const env = base(ai(answer));
+  const out = await text(await handleMcp(post(call("review_diff", { diff: many })), env, { fetch: github().fetchImpl, ...asker(), bench: async () => ({ code: 200, body: { status: "benched", shown: [], hidden: [], verified: null } }) }));
+  assert.equal(out.unverified, true);
+  assert.equal(out.files_omitted, 2);
+  assert.match(out.note, /not reviewed/);
+});
+
 test("oversized MCP bodies are refused before parsing", async () => {
   const big = rpc("tools/call", { name: "review_diff", arguments: { diff: "x".repeat(400_000) } });
   const res = await handleMcp(post(big), base(ai(answer)), { fetch: github().fetchImpl, ...asker() });
@@ -272,5 +307,11 @@ test("parseUnifiedDiff: git and plain diffs, new, deleted and renamed files, bin
   const plain = parseUnifiedDiff(["--- a/p.txt\t2026", "+++ b/p.txt\t2026", "@@ -1 +1 @@", "-a", "+b"].join("\n"));
   assert.equal(plain[0].filename, "p.txt");
   assert.equal(parseUnifiedDiff("diff --git a/x\u0007y b/x\u0007y\n@@ -1 +1 @@\n-a\n+b")[0].filename, "xy");
-  assert.deepEqual(parseUnifiedDiff("not a diff"), []);
+  assert.equal(parseUnifiedDiff("not a diff").length, 0);
+  // Content that looks like headers, inside a hunk, stays content (SQL comments, a mention of /dev/null).
+  const tricky = parseUnifiedDiff(["diff --git a/q.sql b/q.sql", "--- a/q.sql", "+++ b/q.sql", "@@ -1,3 +1,3 @@", " keep", "--- x", "+++ y", " tail", "diff --git a/z.js b/z.js", "--- a/z.js", "+++ b/z.js", "@@ -1 +1 @@", "--- see /dev/null", "+++ now /dev/null"].join("\n"));
+  assert.deepEqual(tricky.map((f) => [f.filename, f.status]), [["q.sql", "modified"], ["z.js", "modified"]]);
+  assert.equal(tricky[0].additions, 1);
+  assert.equal(tricky[0].deletions, 1);
+  assert.equal(parseUnifiedDiff("x").omitted, 0);
 });

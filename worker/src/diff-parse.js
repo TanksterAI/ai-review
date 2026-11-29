@@ -23,6 +23,14 @@ export function parseUnifiedDiff(text) {
   };
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
+    // Inside a hunk, the header's own line counts say what is content: a removed
+    // line that starts "-- " or a line that mentions /dev/null is never a header.
+    if (cur?.rem && (cur.rem.o > 0 || cur.rem.n > 0) && !l.startsWith("\\")) {
+      const c = l[0];
+      if (c === "-") cur.rem.o--; else if (c === "+") cur.rem.n--; else { cur.rem.o--; cur.rem.n--; }
+      cur.lines.push(l);
+      continue;
+    }
     const g = /^diff --git (?:"?a\/)(.+?)"? "?b\/(.+?)"?$/.exec(l);
     if (g) { close(); cur = { name: strip(g[2]), status: "modified", lines: [] }; continue; }
     // A plain `diff -u` has no "diff --git" line: a ---/+++ pair opens a file.
@@ -33,11 +41,16 @@ export function parseUnifiedDiff(text) {
       cur = { name: strip(to === "/dev/null" ? from : to), status: "modified", lines: [] };
     }
     if (!cur) continue;
+    const h = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(l);
+    if (h) { cur.rem = { o: h[1] === undefined ? 1 : Number(h[1]), n: h[2] === undefined ? 1 : Number(h[2]) }; cur.lines.push(l); continue; }
+    if (cur.lines.some((x) => x.startsWith("@@"))) { cur.lines.push(l); continue; }
     if (/^new file mode/.test(l) || (l.startsWith("--- ") && l.includes("/dev/null"))) cur.status = "added";
     else if (/^deleted file mode/.test(l) || (l.startsWith("+++ ") && l.includes("/dev/null"))) cur.status = "removed";
     else if (/^rename to /.test(l)) { cur.name = strip(l.slice(10)); cur.status = "renamed"; }
     cur.lines.push(l);
   }
   close();
-  return files.slice(0, MAX_FILES);
+  const kept = files.slice(0, MAX_FILES);
+  kept.omitted = files.length - kept.length;
+  return kept;
 }
