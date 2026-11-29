@@ -366,6 +366,24 @@ test("an alert that could not be stored is tried again: the failing summary is w
   assert.equal(hooks.length, 1, "and sent once");
 });
 
+test("a summary that could not be stored does not send the webhook twice", async () => {
+  const s = setup({ env: { ALERT_WEBHOOK_URL: "https://alerts.example/hook" } });
+  const [pair] = buildPairs(s.env, config(s.env));
+  const cases = new Map(SEEDED.map((c) => [c.id, caseRev(c)]));
+  for (const [i, id] of [...cases.keys()].entries()) await s.storage.put(`cell:${pair.id}|${id}`, { pair: pair.id, caseId: id, rev: cases.get(id), at: s.now(), posted: 0, tp: i < 9 ? 2 : 0, fp: i < 3 ? 1 : 0, dup: 0, unjudged: 0, expected: 0, missed: 0, neurons: 0, usd: 0 });
+  const hooks = [];
+  s.state.fetchImpl = async (url, init) => { hooks.push(JSON.parse(init.body)); return reply(200, {}); };
+  const put = s.kv.put.bind(s.kv);
+  let fail = true;
+  s.env.LEDGER = { ...s.kv, get: s.kv.get.bind(s.kv), put: async (k, ...a) => { if (fail && k === SUMMARY_KEY) { fail = false; throw new Error("KV hiccup"); } return put(k, ...a); } };
+  s.state.env = s.env;
+  await start(s);
+  while (await s.storage.get("run")) await s.state.alarm();
+  assert.equal(summary(s).pairs[0].status, "fail");
+  assert.ok(s.kv.map.has(ALERT_KEY));
+  assert.equal(hooks.length, 1);
+});
+
 test("/healthz carries the precision exactly, so a record copied from it cannot round up to the gate", async () => {
   const kv = memoryKv();
   const pairs = [{ pair: "a>b", status: "fail", precision: 132 / 139, recall: 0.5, judged: 139 }];

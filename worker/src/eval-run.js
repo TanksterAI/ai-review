@@ -312,16 +312,18 @@ export class EvalState {
     next.demoted = demoted;
     await c.raw.put(DEMOTED_KEY, JSON.stringify(demoted));
     const failures = newFailures(previous, next);
+    let alert = null;
     if (failures.length) {
-      const alert = { at: this.now(), failures: failures.map((p) => ({ pair: p.pair, precision: p.precision, judged: p.judged })), demoted };
+      alert = { at: this.now(), failures: failures.map((p) => ({ pair: p.pair, precision: p.precision, judged: p.judged })), demoted };
       for (const f of alert.failures) this.log({ ev: "eval_pair_below_gate", ...f, gate: next.gate });
       await c.raw.put(ALERT_KEY, JSON.stringify(alert));
-      await this.notify(alert);
     }
-    // The summary goes last: it is what "newly failing" is compared with, so a
-    // step that throws before here finds the failure still new and tries the
-    // alert again.
+    // The summary goes after the stored alert: it is what "newly failing" is
+    // compared with, so a step that throws before here finds the failure still
+    // new and stores the alert again. The webhook goes last and is best effort
+    // (the alert key keeps what it would have said), so a retry never sends it twice.
     await c.raw.put(SUMMARY_KEY, JSON.stringify(next));
+    if (alert) await this.notify(alert);
     this.log({ ev: "eval_done", cells: run.ran, pairs: next.pairs.length, failing: next.pairs.filter((p) => p.status === "fail").length, demoted: demoted.length });
     await this.ctx.storage.delete("run");
   }
