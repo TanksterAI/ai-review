@@ -410,7 +410,7 @@ Verification narrows errors; this section measures what is left, as a number, ni
 
 **What it costs.** Nothing by default.
 - **Neurons:** its own, `EVAL_NEURON_CAP` (1,500), apart from `DAILY_NEURON_CAP`; the two together stay inside the 10,000 free a day. Its out-of-quota flags are its own too, so it cannot mark a model exhausted for live reviews.
-- **Anthropic:** pairs that use it run on Sundays (UTC) only, at most `EVAL_USD_CAP` ($0.15) a run, counted in the same daily ledger as live reviews so `ANTHROPIC_DAILY_USD_CAP` ($5) still bounds everything.
+- **Anthropic:** pairs that use it run on Sundays (UTC) only, about `EVAL_USD_CAP` ($0.15) a run (a paid cell starts only if the dearest one so far would still fit, so one cell can overshoot a little), counted in the same daily ledger as live reviews so `ANTHROPIC_DAILY_USD_CAP` ($5) still bounds everything.
 - `EVAL=off` stops it. It never posts or comments anywhere.
 
 **Adding a model.** A model needs a measured record before it may sit in a chain, so it is measured first, outside the chains:
