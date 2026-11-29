@@ -291,13 +291,14 @@ Deploy only what is on `main`.
 
 - **With wrangler:** `npx wrangler deploy -c worker/wrangler.jsonc`.
 - **Through the Cloudflare API** (what Claude sessions use, via the Cloudflare connector):
-  - Upload every `.js` file in `worker/src` as its own module part (the set grows; run `ls worker/src` rather than trusting a list here). Today that is `addressed.js`, `bench.js`, `budget.js`, `config.js`, `context.js`, `conversation.js`, `coverage.js`, `draft.js`, `effects.js`, `github-app.js`, `grounding.js`, `index.js`, `labels.js`, `linediff.js`, `mcp.js`, `memory.js`, `oidc.js`, `pr-state.js`, `providers.js`, `report.js`, `review-run.js`, `review.js`, `setup.js`, `sweep.js`, `verify.js` and `webhook.js`. A bundle of them in one `worker.js` (esbuild) works the same, with `main_module: "worker.js"`.
-  - Set `main_module: "index.js"` and include the bindings and settings from `wrangler.jsonc`.
+  - Upload one bundled module: `esbuild worker/src/index.js --bundle --format=esm --minify --external:'cloudflare:*' --outfile=worker.js`, with `main_module: "worker.js"`. (Uploading each `.js` file in `worker/src` as its own part no longer works on its own: `eval-run.js` imports `../eval/seeded.js` and `../eval/history.js`, outside `worker/src`, which an upload of that directory alone leaves out. The bundle holds them and is what Claude sessions deploy.)
+  - Include the bindings and settings from `wrangler.jsonc`.
   - Add the Durable Object bindings `{type: "durable_object_namespace", name: "PR_STATE", class_name: "PrState"}` and `{type: "durable_object_namespace", name: "APP_SECRETS", class_name: "AppSecrets"}`.
   - Add the D1 binding `{type: "d1", name: "MEMORY", id: <the id in wrangler.jsonc>}` (and keep it on every later deploy); apply `worker/migrations/*.sql` in order first.
   - Keep the dashboard secrets with `keep_bindings: ["secret_text"]`.
-  - Register the hourly sweep with a second call, because uploading a script does not set its cron triggers: `PUT /accounts/{account_id}/workers/scripts/tankster-ai-review/schedules` with the body `[{"cron":"23 * * * *"},{"cron":"53 * * * *"}]` (the second is the benchmark's). Without it neither runs. Check `/healthz` for `sweep` after the first tick.
-  - On the first deploy only, send the migration `migrations: {new_tag: "v1", new_sqlite_classes: ["PrState", "AppSecrets"]}`.
+  - Register the hourly sweep with a second call, because uploading a script does not set its cron triggers: `PUT /accounts/{account_id}/workers/scripts/tankster-ai-review/schedules` with the body `[{"cron":"23 * * * *"},{"cron":"53 * * * *"}]` (the second is the benchmark's, which also starts the nightly evaluation at 01:53 UTC: Workers Free allows 5 Cron Triggers an account). Without it neither runs. Check `/healthz` for `sweep` after the first tick.
+  - Add the Durable Object binding `{type: "durable_object_namespace", name: "EVAL_STATE", class_name: "EvalState"}` for the nightly evaluation.
+  - Send the migrations once each: on the first deploy `migrations: {new_tag: "v1", new_sqlite_classes: ["PrState", "AppSecrets"]}`; on the first deploy that has the evaluation `migrations: {old_tag: "v1", new_tag: "v2", new_sqlite_classes: ["EvalState"]}`. Without the second, the upload is refused (a binding to a class that has no migration).
 
 ## Errors to Sentry
 
@@ -390,6 +391,35 @@ The verifier sees the same guidelines as the drafter and, for the file a finding
 
 `CONTEXT_CHARS` (default 36,000) caps what one batch carries, a quarter of it at most for the guidelines; `CONTEXT=off` sends the diff alone. A `.claude/rules` file may scope its rule with `paths:` or `globs:`; a scope with more than three runs of `*`, or with runs of `*` and brace alternatives past a small total, applies to every file, and a path over 200 characters matches no scope. The review's About block says what the models were shown, and when something was read but none of it fit the allowance. Context costs no extra model calls, only a few GitHub reads within the step's subrequest budget, and a read GitHub refuses is noted in the review's summary and skipped, and one that gets no answer at all is tried once more and then skipped the same way, so the review still runs on what was read.
 
+## Measuring precision
+
+Verification narrows errors; this section measures what is left, as a number, nightly (PR D). Of the findings a model pair would post, how many are real?
+
+**The golden set** (`worker/eval/`). Small pull requests whose findings are known:
+- `seeded.js`: cases written for the purpose, with no private code (21 expected findings in all, so a pair that finds nearly all of them reaches the 20 judged findings the gate wants on the bundled cases alone; private cases add more). Each is a real defect (`expect`: a posted finding within two lines of it is a true positive), a trap (`reject`: a plausible finding that is wrong, with the context that shows why, such as a handler that looks unverified but sits behind middleware that verifies), or a clean change (any finding is wrong).
+- `history.js`: findings from this repository's own public pull requests: fixed ones are true positives, ones dismissed as wrong are false positives.
+- **Private cases** (from private repositories) never go in this public repository. They live in the Worker's KV: `eval:cases` holds a JSON list of ids and `eval:case:<id>` the case itself (same shape; at most 30). A case that does not validate is skipped and logged, never run.
+
+**The measure.** A pair is a drafter and a verifier (a model never checks itself). For each case the pair runs the same pipeline as a review, one batch: the draft, the grounding gate, the verifier, and for critical and major findings a free second check. (Live reviews use Sonnet for that second check, and Haiku for the first; on weekdays the evaluation uses the free fallback verifiers for both, so it is a conservative measure, and a drafter is demoted only when none of its measured pairs passes.) What would be posted is scored against the labels: precision is true positives over true plus false positives, recall is true positives over what was expected. A finding no label covers is *unjudged* (reported, not held against the pair) unless the author marked the case exhaustive.
+
+**The gate.** Precision of at least 95% over at least 20 judged findings is `pass`; under it, `fail`; fewer than 20 judged findings, `insufficient`. Two things follow:
+- **At runtime.** A drafter with at least one judged pair and none passing goes behind the other free drafters in the chain (still before the paid one, and never removed): the Worker reads the list from KV (`eval:demoted`) each drafting step. A pair that newly fails is logged (`eval_pair_below_gate`), written to KV (`eval:alert`), and posted to `ALERT_WEBHOOK_URL` when that is set.
+- **At promotion.** `worker/eval/models.json` records the measured precision of each model in the chains. `test/eval-gate.test.js` fails the build when a model is in `DRAFT_CHAIN`, `VERIFY_CHAIN`, `VERIFY_FALLBACK` or `ESCALATE_CHAIN` without a record at the gate with at least 20 judged findings. The models that were there before the evaluation are marked `grandfathered`; no new one may be.
+
+**When it runs.** The benchmark's cron (`53 * * * *`) starts, once a day at 01:53 UTC (just after the free neurons reset), a Durable Object (`EvalState`) that works one case a step, each inside Workers Free's 50 subrequests. Each night it takes the three pairs with the fewest or oldest results and runs each over the cases it has no fresh result for, at most 40 cells. Results are kept per (pair, case); a case that is edited has no results until it runs again. The latest numbers are in `/healthz` under `eval`.
+
+**What it costs.** Nothing by default.
+- **Neurons:** its own, `EVAL_NEURON_CAP` (1,500), apart from `DAILY_NEURON_CAP`; the two together stay inside the 10,000 free a day. Its out-of-quota flags are its own too, so it cannot mark a model exhausted for live reviews.
+- **Anthropic:** pairs that use it run on Sundays (UTC) only, about `EVAL_USD_CAP` ($0.15) a run (a paid cell starts only if the dearest one so far would still fit, so one cell can overshoot a little), counted in the same daily ledger as live reviews so `ANTHROPIC_DAILY_USD_CAP` ($5) still bounds everything.
+- `EVAL=off` stops it. It never posts or comments anywhere.
+
+**Adding a model.** A model needs a measured record before it may sit in a chain, so it is measured first, outside the chains:
+1. Set `EVAL_CANDIDATES` (a comma list like `DRAFT_CHAIN`, e.g. `gemini:gemini-4-flash`) on the Worker. Each candidate is paired, as a drafter and as a verifier, with the models already in the chains, and the nightly evaluation measures it. An Anthropic candidate runs on a Sunday.
+2. When its pairs show at least 20 judged findings and precision at the gate in `/healthz` (`eval`), add it to a chain **and** to `eval/models.json` in one change, as `{"status": "measured", "precision": ..., "judged": ..., "at": "YYYY-MM-DD"}` (precision exactly as `/healthz` gives it). The promotion gate then accepts the change.
+3. Remove it from `EVAL_CANDIDATES`. A model below the gate stays out.
+
+**What it does not do.** Two models can still agree on a wrong finding that no case covers, and a set of 17 seeded cases is a floor, not a sample of your code: the number is only as good as the cases, so add one whenever a review is wrong or a bug slips past. The live dismissal-rate alert (more than 10% of a week's findings dismissed) needs the resolve and dismiss tracking of TAN-285 and is not part of this.
+
 ## Limits worth knowing
 
 - **What it reads.** It sees the diff, not the whole repository, so it can miss problems that need wider context. The App's review (REVIEW_MODE=worker) reads every reviewable file, in batches (see "Full coverage"). The single-prompt paths (v1's `review.yml`, and REVIEW_MODE=runner) still read at most 90,000 characters of diff, 20,000 per file, and list what they did not read; they set no coverage status, so they never satisfy the merge gate.
@@ -425,6 +455,7 @@ This runs the following, against stand-ins:
 - the PR Durable Object, including outbox retries, rate limits and job claims;
 - full coverage: batching and splitting (`coverage.test.js`), the line diff (`linediff.test.js`, against random edits), the review in steps (`review-run.test.js`: PR #9's shape at 100%, quota hand-over, waiting only when everything is out, files without a patch, the 50-subrequest bound, incremental reviews) and the PR object running it (`worker-mode.test.js`, including a PR closed mid-step);
 - review context: what is read and what is never read, redaction, the budget and the fencing (`context.test.js`); the conversation and checks (`conversation.test.js`);
+- the shadow evaluation: scoring, the gate, pair planning and standing (`eval-core.test.js`), the runner and its Durable Object, including budgets and give-up (`eval-run.test.js`), and the promotion gate on the model chains plus the wrangler wiring (`eval-gate.test.js`);
 - the GitHub side effects;
 - the workflows' own `github-script` steps, exactly as written in `review.yml`, `release-v1.yml` and `runner.yml`.
 

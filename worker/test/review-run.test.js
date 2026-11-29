@@ -1373,3 +1373,21 @@ test("PEER_RESOLVE: trimmed, case-insensitive, no repeats, never our own App, of
   assert.deepEqual(peerLogins(""), []);
   assert.deepEqual(peerLogins("a-b,c d,x".replace("c d", "cd")), ["a-b", "cd", "x"]);
 });
+
+test("a drafter the nightly evaluation demoted drafts after the other free models; no list, or an unreadable one, changes nothing", async () => {
+  const first = async (value) => {
+    const s = setup();
+    if (value !== undefined) s.env.LEDGER.map.set("eval:demoted", value);
+    await runAll(s);
+    return s.models.calls.find((c) => c.files).model;
+  };
+  assert.equal(await first(undefined), "gemini-3.5-flash-lite");
+  assert.equal(await first(JSON.stringify(["gemini:gemini-3.5-flash-lite"])), "gemma-4-31b-it");
+  assert.equal(await first("not json"), "gemini-3.5-flash-lite");
+  assert.equal(await first(JSON.stringify({ not: "a list" })), "gemini-3.5-flash-lite");
+  // Demoted, not removed: with only that model left to draft, it still does.
+  const s = setup({ env: { DRAFT_CHAIN: "gemini:gemini-3.5-flash-lite,anthropic:claude-haiku-5-5" } });
+  s.env.LEDGER.map.set("eval:demoted", JSON.stringify(["gemini:gemini-3.5-flash-lite"]));
+  await runAll(s);
+  assert.equal(s.github.posted.length, 1);
+});

@@ -5,7 +5,9 @@
   "main": "src/index.js",
   "compatibility_date": "2026-11-01",
   "workers_dev": true,
-  // The hourly sweep (src/sweep.js): replays what lost webhooks missed. Free.
+  // The hourly sweep (src/sweep.js): replays what lost webhooks missed. Free. The benchmark's
+  // cron also starts the nightly evaluation at 01:53 UTC (src/eval-run.js): Workers Free allows
+  // 5 Cron Triggers an account and this account uses all 5.
   "triggers": { "crons": ["23 * * * *", "53 * * * *"] },
   "ai": { "binding": "AI" },
   // The deployed version id, sent as the Sentry release (src/report.js).
@@ -24,10 +26,15 @@
   "durable_objects": {
     "bindings": [
       { "name": "PR_STATE", "class_name": "PrState" },
-      { "name": "APP_SECRETS", "class_name": "AppSecrets" }
+      { "name": "APP_SECRETS", "class_name": "AppSecrets" },
+      // The nightly shadow evaluation (eval-run.js).
+      { "name": "EVAL_STATE", "class_name": "EvalState" }
     ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["PrState", "AppSecrets"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["PrState", "AppSecrets"] },
+    { "tag": "v2", "new_sqlite_classes": ["EvalState"] }
+  ],
   "vars": {
     // Only the App's runner, on main, may claim jobs.
     "RUNNER_REFS": "TanksterAI/ai-review/.github/workflows/runner.yml@refs/heads/main",
@@ -69,7 +76,15 @@
     "BATCH_CHARS": "60000",
     "MAX_PR_CHARS": "5000000",
     // Reasoning counts as output: room for both, all reserved in the budget check.
-    "MAX_OUTPUT_TOKENS": "12000"
+    "MAX_OUTPUT_TOKENS": "12000",
+    // The nightly shadow evaluation (README.md, "Measuring precision"). Its own
+    // neurons, apart from DAILY_NEURON_CAP; its Anthropic dollars count against
+    // ANTHROPIC_DAILY_USD_CAP as well as this run limit. EVAL=off stops it.
+    "EVAL": "on",
+    "EVAL_NEURON_CAP": "1500",
+    "EVAL_USD_CAP": "0.15",
+    "EVAL_MAX_PAIRS": "3",
+    "EVAL_MAX_CELLS": "40"
   },
   "observability": { "enabled": true, "head_sampling_rate": 1 }
 }

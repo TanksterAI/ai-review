@@ -1,0 +1,51 @@
+{
+  "_": "Which models may sit in the chains (wrangler.jsonc DRAFT_CHAIN, VERIFY_CHAIN, VERIFY_FALLBACK, ESCALATE_CHAIN). A model that is in a chain needs a record here. 'grandfathered' covers the models that were in the chains before the shadow evaluation existed; no new one may be added that way (test/eval-gate.test.js keeps the list). 'measured' needs the nightly evaluation's precision at the gate or better, over enough judged findings: copy the numbers from /healthz (its `eval` block). See README.md, 'Measuring precision'.",
+  "gate": 0.95,
+  "minJudged": 20,
+  "drafters": {
+    "gemini:gemini-3.5-flash-lite": {
+      "status": "grandfathered"
+    },
+    "gemini:gemini-3.1-flash-lite": {
+      "status": "grandfathered"
+    },
+    "gemini:gemma-4-31b-it": {
+      "status": "grandfathered"
+    },
+    "gemini:gemma-4-26b-a4b-it": {
+      "status": "grandfathered"
+    },
+    "workers-ai:@cf/zai-org/glm-4.7-flash": {
+      "status": "grandfathered"
+    },
+    "workers-ai:@cf/google/gemma-4-26b-a4b-it": {
+      "status": "grandfathered"
+    },
+    "workers-ai:@cf/openai/gpt-oss-120b": {
+      "status": "grandfathered"
+    },
+    "anthropic:claude-haiku-5-5": {
+      "status": "grandfathered"
+    }
+  },
+  "verifiers": {
+    "anthropic:claude-haiku-5-5": {
+      "status": "grandfathered"
+    },
+    "gemini:gemini-3.5-flash-lite": {
+      "status": "grandfathered"
+    },
+    "gemini:gemini-3.1-flash-lite": {
+      "status": "grandfathered"
+    },
+    "workers-ai:@cf/openai/gpt-oss-120b": {
+      "status": "grandfathered"
+    },
+    "workers-ai:@cf/zai-org/glm-4.7-flash": {
+      "status": "grandfathered"
+    },
+    "anthropic:claude-sonnet-5-5": {
+      "status": "grandfathered"
+    }
+  }
+}
