@@ -274,17 +274,24 @@ export class EvalState {
     // tried again on the same cell.
     const done = run.index + 1;
     if (!pair || !kase) { run.index = done; return; }
-    // The paid pairs stop when the run's dollars are spent.
-    if (pair.paid && run.spend.usd >= ev.usdCap) { run.skippedPaid = (run.skippedPaid ?? 0) + 1; run.index = done; if (run.index >= run.queue.length) run.stage = "finish"; return; }
+    // The paid pairs stop when the run's dollars are spent: a cell starts only
+    // if the dearest cell so far would still fit under the cap, so the cap is
+    // kept to within what one cell can overshoot by (the daily ledger stops
+    // every Anthropic call at ANTHROPIC_DAILY_USD_CAP regardless).
+    if (pair.paid && run.spend.usd + (run.maxCellUsd ?? 0) >= ev.usdCap) { run.skippedPaid = (run.skippedPaid ?? 0) + 1; run.index = done; if (run.index >= run.queue.length) run.stage = "finish"; return; }
     const result = await runCell({ env: c.env, cfg: c.cfg, deps: c.deps, pair, kase, budget: c.budget });
-    run.index = done;
+    // What the cell spent is spent whether or not its result is stored.
     run.spend.neurons += result.neurons ?? 0;
     run.spend.usd += result.usd ?? 0;
+    run.maxCellUsd = Math.max(run.maxCellUsd ?? 0, result.usd ?? 0);
     const stored = { pair: pair.id, caseId: kase.id, rev: caseRev(kase), at: this.now(), ...result };
     // A night that could not run a cell (out of quota, busy) must not erase the last good result.
     const kept = result.error ? await this.ctx.storage.get(cellKey(pair.id, kase.id)) : null;
     if (kept && !kept.error && kept.rev === stored.rev) await this.ctx.storage.put(cellKey(pair.id, kase.id), { ...kept, lastError: { at: stored.at, error: result.error, kind: result.kind } });
     else await this.ctx.storage.put(cellKey(pair.id, kase.id), stored);
+    // The cursor moves only after the result is stored: if the write throws,
+    // the step is tried again on this same cell (alarm() saves the run).
+    run.index = done;
     run.ran++;
     // The pair could not run (out of quota, busy): its other cells tonight
     // would say the same, so they wait for tomorrow.
@@ -303,7 +310,6 @@ export class EvalState {
     try { previous = JSON.parse((await c.raw.get(SUMMARY_KEY)) ?? "null"); } catch { previous = null; }
     const demoted = demotedDrafters(next);
     next.demoted = demoted;
-    await c.raw.put(SUMMARY_KEY, JSON.stringify(next));
     await c.raw.put(DEMOTED_KEY, JSON.stringify(demoted));
     const failures = newFailures(previous, next);
     if (failures.length) {
@@ -312,6 +318,10 @@ export class EvalState {
       await c.raw.put(ALERT_KEY, JSON.stringify(alert));
       await this.notify(alert);
     }
+    // The summary goes last: it is what "newly failing" is compared with, so a
+    // step that throws before here finds the failure still new and tries the
+    // alert again.
+    await c.raw.put(SUMMARY_KEY, JSON.stringify(next));
     this.log({ ev: "eval_done", cells: run.ran, pairs: next.pairs.length, failing: next.pairs.filter((p) => p.status === "fail").length, demoted: demoted.length });
     await this.ctx.storage.delete("run");
   }
@@ -347,9 +357,10 @@ export async function evalHealth(kv) {
   try {
     const s = JSON.parse((await kv.get(SUMMARY_KEY)) ?? "null");
     if (!s) return null;
+    // Precision is exact, not rounded: it is copied into models.json, and the CI gate must not see 0.9496 as 0.95.
     return {
       at: new Date(s.at).toISOString(), gate: s.gate, min_judged: s.minJudged, cases: s.cases, demoted: s.demoted ?? [],
-      pairs: s.pairs.map((p) => ({ pair: p.pair, status: p.status, precision: p.precision === null ? null : Number(p.precision.toFixed(3)), recall: p.recall === null ? null : Number(p.recall.toFixed(3)), judged: p.judged })),
+      pairs: s.pairs.map((p) => ({ pair: p.pair, status: p.status, precision: p.precision, recall: p.recall === null ? null : Number(p.recall.toFixed(3)), judged: p.judged })),
     };
   } catch {
     return null;

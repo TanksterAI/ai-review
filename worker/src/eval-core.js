@@ -90,6 +90,12 @@ export function validateCase(c, { batchChars = 60_000 } = {}) {
   if (!errors.length) {
     const plan = planReview(files, { batchChars });
     if (plan.batches.length !== 1) bad(`the diff must fit one batch (it is ${plan.batches.length})`);
+    else {
+      // A label on code the models are never shown (a file the plan leaves out)
+      // would be scored as missed: the case would blame them for it.
+      const shown = batchPrepared(plan, 0).commentable;
+      for (const l of all) if (!shown.get(l.path)?.has(l.line)) bad(`${l.k}: ${l.path}:${l.line} is code the review does not show the models`);
+    }
   }
   return errors.length ? { ok: false, errors } : { ok: true, kase: c };
 }
@@ -217,8 +223,14 @@ export function demote(chain, demoted) {
  * the nightly run leaves to the weekly one.
  */
 export function buildPairs(env, cfg) {
-  const drafters = draftChain(env, cfg);
-  const verifiers = verifierChain(env);
+  // EVAL_CANDIDATES: models not in a chain yet, measured as drafters and as
+  // verifiers so they can earn the record the promotion gate asks for.
+  const withCandidates = (chain) => {
+    const have = new Set(chain.map(idOf));
+    return [...chain, ...parseChain(env.EVAL_CANDIDATES).filter((x) => !have.has(idOf(x)) && have.add(idOf(x)))];
+  };
+  const drafters = withCandidates(draftChain(env, cfg));
+  const verifiers = withCandidates(verifierChain(env));
   const out = [];
   for (const d of drafters) {
     for (const v of verifiers) {
@@ -239,8 +251,8 @@ export const isPaidDay = (nowMs) => new Date(nowMs).getUTCDay() === 0;
 
 /**
  * Tonight's cells: the pairs whose results are oldest (never run first), up
- * to maxPairs, each over the cases it has no fresh result for, up to maxCells
- * in all. A pair is worked through whole before the next, so its number
+ * to maxPairs, each over the cases it has no fresh result for (those with none
+ * first, then the stalest), up to maxCells in all. A pair is worked through whole before the next, so its number
  * firms up rather than every pair holding one case.
  * cells: Map("pair|case" -> {at, rev}); caseRevs: Map(caseId -> rev).
  */
@@ -260,9 +272,17 @@ export function planNight({ pairs, caseRevs, cells, now, maxPairs, maxCells, sta
   const order = eligible.map((p, i) => ({ p, i, ...standingOf(p) })).sort((a, b) => a.have - b.have || a.oldest - b.oldest || a.i - b.i).slice(0, maxPairs);
   const queue = [];
   for (const { p } of order) {
-    for (const id of ids) {
+    // A cell with no result (or a revised case) before one that is only stale,
+    // the stale ones oldest first: a night capped below the number of cases
+    // still reaches every case, instead of redoing the same first ones.
+    const due = ids.filter((id) => !fresh(p, id)).map((id) => {
+      const c = cells.get(`${p.id}|${id}`);
+      const current = c && c.rev === caseRevs.get(id);
+      return { id, current, at: current ? c.at ?? 0 : 0 };
+    }).sort((a, b) => Number(a.current) - Number(b.current) || a.at - b.at);
+    for (const { id } of due) {
       if (queue.length >= maxCells) return queue;
-      if (!fresh(p, id)) queue.push({ pair: p.id, caseId: id });
+      queue.push({ pair: p.id, caseId: id });
     }
   }
   return queue;
