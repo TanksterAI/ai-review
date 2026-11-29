@@ -45,6 +45,19 @@ test("a bad case is named, not run: labels off the diff, labels too close, no la
   assert.match(validateCase(kase({ expect: [], reject: [], exhaustive: true, files: [big, { ...big, filename: "c.js" }] }), { batchChars: 150 }).errors.join(), /one batch/);
 });
 
+test("a label on code the review leaves out of the models' view is refused, not scored as missed", () => {
+  const second = { filename: "b.js", status: "added", additions: 12, deletions: 0, patch: `@@ -0,0 +1,12 @@\n${Array.from({ length: 12 }, (_, i) => `+other ${i + 1}`).join("\n")}`, patch_omitted: true };
+  const v = validateCase(kase({ files: [kase().files[0], second], expect: [{ path: "a.js", line: 2, note: "x" }, { path: "b.js", line: 5, note: "never shown" }], reject: [] }));
+  assert.equal(v.ok, false);
+  assert.match(v.errors.join(), /b\.js:5 is code the review does not show/);
+  // Without the omission the same labels are fine.
+  assert.ok(validateCase(kase({ files: [kase().files[0], { ...second, patch_omitted: false }], expect: [{ path: "a.js", line: 2, note: "x" }, { path: "b.js", line: 5, note: "shown" }], reject: [] })).ok);
+});
+
+test("the bundled cases alone hold enough expected findings for a perfect pair to reach the gate", () => {
+  assert.ok(SEEDED.reduce((n, c) => n + c.expect.length, 0) >= MIN_JUDGED);
+});
+
 test("scoring: a finding at a label is a true positive once; a repeat is a duplicate; a reject label is a false positive", () => {
   const c = kase();
   assert.deepEqual(scoreCell([at("a.js", 2)], c), { posted: 1, tp: 1, dup: 0, fp: 0, unjudged: 0, expected: 1, missed: 0 });
@@ -137,14 +150,25 @@ test("pairs: every drafter with every verifier but itself; the Anthropic ones ar
   assert.equal(idOf({ kind: "gemini", model: "m" }), "gemini:m");
 });
 
+test("planning: cells with no result, or a revised case, go before cells that are only stale, so a capped night reaches every case", () => {
+  const pairs = [{ id: "p1", paid: false }];
+  const caseRevs = new Map([["c1", "r1"], ["c2", "r2"], ["c3", "r3"], ["c4", "r4"]]);
+  const now = 100 * 3600_000;
+  // c1 and c2 are stale (c2 older), c3 was revised, c4 has never run.
+  const cells = new Map([["p1|c1", { at: now - 30 * 3600_000, rev: "r1" }], ["p1|c2", { at: now - 40 * 3600_000, rev: "r2" }], ["p1|c3", { at: now - 1000, rev: "old" }]]);
+  const plan = (maxCells) => planNight({ pairs, caseRevs, cells, now, maxPairs: 1, maxCells, includePaid: false }).map((x) => x.caseId);
+  assert.deepEqual(plan(40), ["c3", "c4", "c2", "c1"]);
+  assert.deepEqual(plan(2), ["c3", "c4"]);
+});
+
 test("planning: the stalest pairs first, each worked through whole, paid pairs only when asked, fresh cells skipped, capped", () => {
   const pairs = ["p1", "p2", "p3", "p4"].map((id, i) => ({ id, paid: i === 3 }));
   const caseRevs = new Map([["c1", "r1"], ["c2", "r2"], ["c3", "r3"]]);
   const now = 100 * 3600_000;
   const cells = new Map([["p1|c1", { at: now - 1000, rev: "r1" }], ["p1|c2", { at: now - 1000, rev: "r2" }], ["p1|c3", { at: now - 1000, rev: "r3" }], ["p2|c1", { at: now - 30 * 3600_000, rev: "r1" }]]);
   const plan = (over = {}) => planNight({ pairs, caseRevs, cells, now, maxPairs: 2, maxCells: 40, includePaid: false, ...over });
-  // p3 has never run (oldest), then p2 (stale, partly done); p1 is fresh and p4 is paid.
-  assert.deepEqual(plan(), [{ pair: "p3", caseId: "c1" }, { pair: "p3", caseId: "c2" }, { pair: "p3", caseId: "c3" }, { pair: "p2", caseId: "c1" }, { pair: "p2", caseId: "c2" }, { pair: "p2", caseId: "c3" }]);
+  // p3 has never run (oldest), then p2 (partly done: c1 is stale, so it goes after the cases p2 has no result for); p1 is fresh and p4 is paid.
+  assert.deepEqual(plan(), [{ pair: "p3", caseId: "c1" }, { pair: "p3", caseId: "c2" }, { pair: "p3", caseId: "c3" }, { pair: "p2", caseId: "c2" }, { pair: "p2", caseId: "c3" }, { pair: "p2", caseId: "c1" }]);
   assert.deepEqual(plan({ maxCells: 4 }).length, 4);
   assert.ok(plan({ includePaid: true, maxPairs: 1 }).every((x) => x.pair === "p3" || x.pair === "p4"));
   assert.ok(plan({ includePaid: true, maxPairs: 3 }).some((x) => x.pair === "p4"));

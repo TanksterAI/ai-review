@@ -238,6 +238,8 @@ test("a night that cannot run a cell does not erase that cell's last good result
   const kase = SEEDED[0];
   const good = { pair: pair.id, caseId: kase.id, rev: caseRev(kase), at: s.now() - 2 * 24 * 3600_000, posted: 2, tp: 2, fp: 0, dup: 0, unjudged: 0, expected: 2, missed: 0, neurons: 0, usd: 0 };
   await s.storage.put(`cell:${pair.id}|${kase.id}`, good);
+  // Every other case has a fresh result, so the stale one is the cell tonight tries.
+  for (const other of SEEDED.slice(1)) await s.storage.put(`cell:${pair.id}|${other.id}`, { ...good, caseId: other.id, rev: caseRev(other), at: s.now() });
   await start(s);
   await runToEnd(s);
   const kept = await s.storage.get(`cell:${pair.id}|${kase.id}`);
@@ -326,4 +328,71 @@ test("the Cron Trigger starts the object by name; with no binding it does nothin
   assert.deepEqual(await startEval(env), { started: true });
   assert.deepEqual(sent, [["eval", { op: "start" }]]);
   assert.deepEqual(await startEval({}), { started: false, reason: "no EVAL_STATE binding" });
+});
+
+test("a result that cannot be stored does not move the cursor: the same cell is tried again", async () => {
+  const s = setup();
+  await start(s);
+  await s.state.alarm(); // plan
+  const put = s.storage.put.bind(s.storage);
+  let fail = true;
+  s.storage.put = async (k, ...a) => { if (fail && String(k).startsWith("cell:")) { fail = false; throw new Error("storage hiccup"); } return put(k, ...a); };
+  await s.state.alarm(); // the first cell: its result write throws once
+  assert.equal((await s.storage.get("run")).index, 0, "still on the first cell");
+  assert.equal((await s.storage.get("run")).tries, 1);
+  assert.equal([...(await s.storage.list({ prefix: "cell:" })).keys()].length, 0);
+  await s.state.alarm();
+  assert.equal((await s.storage.get("run")).index, 1, "it moved on once the result was stored");
+  assert.equal([...(await s.storage.list({ prefix: "cell:" })).keys()].length, 1);
+});
+
+test("an alert that could not be stored is tried again: the failing summary is written only after it", async () => {
+  const s = setup({ env: { ALERT_WEBHOOK_URL: "https://alerts.example/hook" } });
+  const [pair] = buildPairs(s.env, config(s.env));
+  const cases = new Map(SEEDED.map((c) => [c.id, caseRev(c)]));
+  for (const [i, id] of [...cases.keys()].entries()) await s.storage.put(`cell:${pair.id}|${id}`, { pair: pair.id, caseId: id, rev: cases.get(id), at: s.now(), posted: 0, tp: i < 9 ? 2 : 0, fp: i < 3 ? 1 : 0, dup: 0, unjudged: 0, expected: 0, missed: 0, neurons: 0, usd: 0 });
+  const hooks = [];
+  s.state.fetchImpl = async (url, init) => { hooks.push(JSON.parse(init.body)); return reply(200, {}); };
+  const put = s.kv.put.bind(s.kv);
+  let fail = true;
+  s.env.LEDGER = { ...s.kv, get: s.kv.get.bind(s.kv), put: async (k, ...a) => { if (fail && k === ALERT_KEY) { fail = false; throw new Error("KV hiccup"); } return put(k, ...a); } };
+  s.state.env = s.env;
+  await start(s);
+  for (let i = 0; i < 4; i++) await s.state.alarm(); // plan, then finish fails once on the alert
+  await s.state.alarm();
+  while (await s.storage.get("run")) await s.state.alarm();
+  assert.equal(summary(s).pairs[0].status, "fail");
+  assert.equal(JSON.parse(s.kv.map.get(ALERT_KEY)).failures[0].pair, pair.id, "the alert was stored on the retry");
+  assert.equal(hooks.length, 1, "and sent once");
+});
+
+test("/healthz carries the precision exactly, so a record copied from it cannot round up to the gate", async () => {
+  const kv = memoryKv();
+  const pairs = [{ pair: "a>b", status: "fail", precision: 132 / 139, recall: 0.5, judged: 139 }];
+  kv.map.set(SUMMARY_KEY, JSON.stringify({ at: 0, gate: 0.95, minJudged: 20, cases: 3, demoted: [], pairs }));
+  const h = await evalHealth(kv);
+  assert.equal(h.pairs[0].precision, 132 / 139);
+  assert.ok(h.pairs[0].precision < 0.95);
+});
+
+test("a paid cell starts only if the dearest one so far would still fit under the run's dollar limit", async () => {
+  const env = { ANTHROPIC_API_KEY: "sk", VERIFY_CHAIN: "anthropic:claude-haiku-5-5", VERIFY_FALLBACK: "gemini:gemma-4-31b-it" };
+  const open = setup({ env, now: SUN, models: transport({}) });
+  await start(open);
+  await runToEnd(open);
+  const total = summary(open).run.usd;
+  const perCell = Math.max(...[...(await open.storage.list({ prefix: "cell:" })).values()].map((c) => c.usd ?? 0));
+  assert.ok(total > 2 * perCell && perCell > 0, "several paid cells, each with a cost");
+  // A limit of two cells and a bit: with the headroom rule the run stops at two.
+  const capped = setup({ env: { ...env, EVAL_USD_CAP: String(2.5 * perCell) }, now: SUN, models: transport({}) });
+  await start(capped);
+  await runToEnd(capped);
+  assert.ok(summary(capped).run.usd <= 2.5 * perCell, `spent ${summary(capped).run.usd} of ${2.5 * perCell}`);
+});
+
+test("candidates: a model not in a chain yet is measured as a drafter and as a verifier, once", () => {
+  const env = { DRAFT_CHAIN: "gemini:g1", VERIFY_CHAIN: "gemini:g2", VERIFY_FALLBACK: "", EVAL_CANDIDATES: "gemini:new1, gemini:g1, bogus:x" };
+  const ids = buildPairs(env, config(env)).map((p) => p.id);
+  assert.deepEqual(ids, ["gemini:g1>gemini:g2", "gemini:g1>gemini:new1", "gemini:new1>gemini:g2", "gemini:new1>gemini:g1"]);
+  assert.deepEqual(buildPairs({ ...env, EVAL_CANDIDATES: "" }, config(env)).map((p) => p.id), ["gemini:g1>gemini:g2"]);
 });
