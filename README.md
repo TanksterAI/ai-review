@@ -291,8 +291,8 @@ Deploy only what is on `main`.
 
 - **With wrangler:** `npx wrangler deploy -c worker/wrangler.jsonc`.
 - **Through the Cloudflare API** (what Claude sessions use, via the Cloudflare connector):
-  - Upload every `.js` file in `worker/src` as its own module part (the set grows; run `ls worker/src` rather than trusting a list here). Today that is `addressed.js`, `bench.js`, `budget.js`, `config.js`, `context.js`, `conversation.js`, `coverage.js`, `draft.js`, `effects.js`, `github-app.js`, `grounding.js`, `index.js`, `labels.js`, `linediff.js`, `mcp.js`, `memory.js`, `oidc.js`, `pr-state.js`, `providers.js`, `report.js`, `review-run.js`, `review.js`, `setup.js`, `sweep.js`, `verify.js` and `webhook.js`. A bundle of them in one `worker.js` (esbuild) works the same, with `main_module: "worker.js"`.
-  - Set `main_module: "index.js"` and include the bindings and settings from `wrangler.jsonc`.
+  - Upload one bundled module: `esbuild worker/src/index.js --bundle --format=esm --minify --external:'cloudflare:*' --outfile=worker.js`, with `main_module: "worker.js"`. (Uploading each `.js` file in `worker/src` as its own part no longer works on its own: `eval-run.js` imports `../eval/seeded.js` and `../eval/history.js`, outside `worker/src`, which an upload of that directory alone leaves out. The bundle holds them and is what Claude sessions deploy.)
+  - Include the bindings and settings from `wrangler.jsonc`.
   - Add the Durable Object bindings `{type: "durable_object_namespace", name: "PR_STATE", class_name: "PrState"}` and `{type: "durable_object_namespace", name: "APP_SECRETS", class_name: "AppSecrets"}`.
   - Add the D1 binding `{type: "d1", name: "MEMORY", id: <the id in wrangler.jsonc>}` (and keep it on every later deploy); apply `worker/migrations/*.sql` in order first.
   - Keep the dashboard secrets with `keep_bindings: ["secret_text"]`.
@@ -396,7 +396,7 @@ The verifier sees the same guidelines as the drafter and, for the file a finding
 Verification narrows errors; this section measures what is left, as a number, nightly (PR D). Of the findings a model pair would post, how many are real?
 
 **The golden set** (`worker/eval/`). Small pull requests whose findings are known:
-- `seeded.js`: cases written for the purpose, with no private code. Each is a real defect (`expect`: a posted finding within two lines of it is a true positive), a trap (`reject`: a plausible finding that is wrong, with the context that shows why, such as a handler that looks unverified but sits behind middleware that verifies), or a clean change (any finding is wrong).
+- `seeded.js`: cases written for the purpose, with no private code (21 expected findings in all, so a pair that finds nearly all of them reaches the 20 judged findings the gate wants on the bundled cases alone; private cases add more). Each is a real defect (`expect`: a posted finding within two lines of it is a true positive), a trap (`reject`: a plausible finding that is wrong, with the context that shows why, such as a handler that looks unverified but sits behind middleware that verifies), or a clean change (any finding is wrong).
 - `history.js`: findings from this repository's own public pull requests: fixed ones are true positives, ones dismissed as wrong are false positives.
 - **Private cases** (from private repositories) never go in this public repository. They live in the Worker's KV: `eval:cases` holds a JSON list of ids and `eval:case:<id>` the case itself (same shape; at most 30). A case that does not validate is skipped and logged, never run.
 
@@ -413,9 +413,12 @@ Verification narrows errors; this section measures what is left, as a number, ni
 - **Anthropic:** pairs that use it run on Sundays (UTC) only, at most `EVAL_USD_CAP` ($0.15) a run, counted in the same daily ledger as live reviews so `ANTHROPIC_DAILY_USD_CAP` ($5) still bounds everything.
 - `EVAL=off` stops it. It never posts or comments anywhere.
 
-**Adding a model.** Put it in a chain, let a night or two of the evaluation run (or run it on a Sunday if it is an Anthropic model), and copy the `/healthz` numbers into `eval/models.json` as `{"status": "measured", "precision": ..., "judged": ..., "at": "YYYY-MM-DD"}`. A model below the gate stays out.
+**Adding a model.** A model needs a measured record before it may sit in a chain, so it is measured first, outside the chains:
+1. Set `EVAL_CANDIDATES` (a comma list like `DRAFT_CHAIN`, e.g. `gemini:gemini-4-flash`) on the Worker. Each candidate is paired, as a drafter and as a verifier, with the models already in the chains, and the nightly evaluation measures it. An Anthropic candidate runs on a Sunday.
+2. When its pairs show at least 20 judged findings and precision at the gate in `/healthz` (`eval`), add it to a chain **and** to `eval/models.json` in one change, as `{"status": "measured", "precision": ..., "judged": ..., "at": "YYYY-MM-DD"}` (precision exactly as `/healthz` gives it). The promotion gate then accepts the change.
+3. Remove it from `EVAL_CANDIDATES`. A model below the gate stays out.
 
-**What it does not do.** Two models can still agree on a wrong finding that no case covers, and a set of 12 seeded cases is a floor, not a sample of your code: the number is only as good as the cases, so add one whenever a review is wrong or a bug slips past. The live dismissal-rate alert (more than 10% of a week's findings dismissed) needs the resolve and dismiss tracking of TAN-285 and is not part of this.
+**What it does not do.** Two models can still agree on a wrong finding that no case covers, and a set of 17 seeded cases is a floor, not a sample of your code: the number is only as good as the cases, so add one whenever a review is wrong or a bug slips past. The live dismissal-rate alert (more than 10% of a week's findings dismissed) needs the resolve and dismiss tracking of TAN-285 and is not part of this.
 
 ## Limits worth knowing
 
