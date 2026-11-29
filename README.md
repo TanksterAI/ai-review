@@ -228,6 +228,10 @@ Limits, all for Workers Free's 50 external requests per invocation: at most 30 r
 | `get_review_status` | Read-only. The PR's state (open, draft, reviewing, paused, closed), its head, the last reviewed head, `can_request_review` with the `reason` when not, and `next_action`: `wait`, `read_threads`, `mark_ready_for_review`, `resume`, `ask_a_writer_to_request_review` (a fork's pull request, reviewed only when someone with write access asks) or `none`. |
 | `list_review_threads` | Read-only. The reviewer's own threads (open ones unless `include_resolved`), each with severity, category, file, line and finding id. |
 | `request_review` | The request a `review` / `full review` comment makes (needs write access), refused with its reason when it would change nothing: a draft, a closed PR, a head under review, or (for `review`) a head already reviewed. |
+| `review_diff` | A dry run over a pasted unified diff (at most 60,000 characters), using the benchmark's own code: the real draft, grounding and verify steps, nothing posted, no PR or status touched. Needs write access to the App's repository; one at a time and `MCP_DIFF_DAILY` (default 20) a day. Returns only verifier-confirmed findings. |
+| `get_eval_and_calibration` | Read-only. The nightly evaluation: per pair precision, recall, judged count, the gate and the demoted pairs. |
+
+The usage guide is also served over the Skills extension (`skills/list`, `skills/get`, `resources/read` of `skill://tankster-ai-review/SKILL.md`). No tool can approve, merge, set a status, dismiss a finding or change budgets, lessons or providers: see [docs/adr/0001-mcp-review-tools.md](docs/adr/0001-mcp-review-tools.md).
 
 The rules are kept here, not in an agent's memory. The server's `instructions` and the tool annotations tell an agent what to do, but that is advice; the refusals are decided by the PR's Durable Object from the PR as GitHub reports it and the state the reviewer keeps, the same rules a comment is held to. The merge gate is the backstop.
 
