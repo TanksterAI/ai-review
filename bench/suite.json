@@ -130,7 +130,22 @@
     {
      "path": "worker/src/pr-state.js",
      "from": 86,
+     "to": 86
+    },
+    {
+     "path": "worker/src/pr-state.js",
+     "from": 91,
+     "to": 91
+    },
+    {
+     "path": "worker/src/pr-state.js",
+     "from": 93,
      "to": 93
+    },
+    {
+     "path": "worker/src/pr-state.js",
+     "from": 689,
+     "to": 689
     },
     {
      "path": "worker/src/pr-state.js",
@@ -142,7 +157,8 @@
      "from": 790,
      "to": 790
     }
-   ]
+   ],
+   "_size": 20101
   },
   {
    "id": "ai-review-16-a588b4f",
@@ -166,8 +182,24 @@
      "path": "worker/src/pr-state.js",
      "from": 745,
      "to": 745
+    },
+    {
+     "path": "worker/src/pr-state.js",
+     "from": 745,
+     "to": 745
+    },
+    {
+     "path": "worker/src/pr-state.js",
+     "from": 745,
+     "to": 745
+    },
+    {
+     "path": "worker/src/pr-state.js",
+     "from": 745,
+     "to": 745
     }
-   ]
+   ],
+   "_size": 28991
   },
   {
    "id": "ai-review-16-9b61097",
@@ -186,8 +218,14 @@
      "path": "worker/src/pr-state.js",
      "from": 973,
      "to": 973
+    },
+    {
+     "path": "worker/src/pr-state.js",
+     "from": 973,
+     "to": 973
     }
-   ]
+   ],
+   "_size": 34705
   },
   {
    "id": "ai-review-16-b50b9e7",
@@ -206,8 +244,14 @@
      "path": "worker/src/pr-state.js",
      "from": 1025,
      "to": 1025
+    },
+    {
+     "path": "worker/src/pr-state.js",
+     "from": 1025,
+     "to": 1025
     }
-   ]
+   ],
+   "_size": 38736
   },
   {
    "id": "ai-review-17-46d3c41",
@@ -244,6 +288,11 @@
     {
      "path": "worker/src/pr-state.js",
      "from": 872,
+     "to": 872
+    },
+    {
+     "path": "worker/src/pr-state.js",
+     "from": 875,
      "to": 875
     },
     {
@@ -257,6 +306,11 @@
      "to": 931
     },
     {
+     "path": "worker/src/pr-state.js",
+     "from": 888,
+     "to": 888
+    },
+    {
      "path": "worker/src/review-run.js",
      "from": 594,
      "to": 594
@@ -266,7 +320,8 @@
      "from": 976,
      "to": 976
     }
-   ]
+   ],
+   "_size": 29747
   },
   {
    "id": "ai-review-17-b694432",
@@ -285,8 +340,34 @@
      "path": "worker/src/review-run.js",
      "from": 594,
      "to": 594
+    },
+    {
+     "path": "worker/src/review-run.js",
+     "from": 594,
+     "to": 594
+    },
+    {
+     "path": "worker/src/review-run.js",
+     "from": 594,
+     "to": 594
+    },
+    {
+     "path": "worker/src/review-run.js",
+     "from": 594,
+     "to": 594
+    },
+    {
+     "path": "worker/src/review-run.js",
+     "from": 594,
+     "to": 594
+    },
+    {
+     "path": "worker/src/review-run.js",
+     "from": 594,
+     "to": 594
     }
-   ]
+   ],
+   "_size": 5500
   },
   {
    "id": "ai-review-17-f087be0",
@@ -314,6 +395,11 @@
      "to": 22
     },
     {
+     "path": "worker/src/mcp.js",
+     "from": 22,
+     "to": 22
+    },
+    {
      "path": "worker/src/pr-state.js",
      "from": 894,
      "to": 894
@@ -323,7 +409,8 @@
      "from": 905,
      "to": 905
     }
-   ]
+   ],
+   "_size": 28280
   },
   {
    "id": "ai-review-18-8a94f66",
@@ -360,6 +447,11 @@
     {
      "path": "worker/src/pr-state.js",
      "from": 454,
+     "to": 454
+    },
+    {
+     "path": "worker/src/pr-state.js",
+     "from": 455,
      "to": 455
     },
     {
@@ -372,7 +464,8 @@
      "from": 1998,
      "to": 1998
     }
-   ]
+   ],
+   "_size": 9987
   },
   {
    "id": "ai-review-18-34b7644",
@@ -416,7 +509,8 @@
      "from": 77,
      "to": 77
     }
-   ]
+   ],
+   "_size": 8383
   },
   {
    "id": "ai-review-18-1766c47",
@@ -434,9 +528,15 @@
     {
      "path": "worker/src/pr-state.js",
      "from": 460,
+     "to": 460
+    },
+    {
+     "path": "worker/src/pr-state.js",
+     "from": 463,
      "to": 463
     }
-   ]
+   ],
+   "_size": 7889
   }
  ]
 }
