@@ -121,9 +121,9 @@
     {
      "filename": "worker/src/pr-state.js",
      "status": "modified",
-     "additions": 77,
-     "deletions": 14,
-     "patch": "@@ -45,28 +51,47 @@\n \n export function helpText(slug = DEFAULT_SLUG) {\n   return [\n-    `**Tankster AI Review commands**: mention \\`@${slug}\\` followed by:`,\n+    `**Tankster AI Review commands**: start a line with \\`@${slug}\\` and the command, as plain text (not in code). One command per comment.`,\n     \"\",\n     \"| Command | What it does |\",\n     \"|---|---|\",\n     \"| `review` | Review the commits pushed since the last review |\",\n     \"| `full review` | Review the whole pull request again |\",\n-    \"| `pause` | Stop automatic reviews on this pull request |\",\n-    \"| `resume` | Start automatic reviews again |\",\n-    \"| `resolve` | Resolve all of its review threads and approve, without waiting for a review of the latest commit (as CodeRabbit's) |\",\n-    \"| `approve` | The same as `resolve` |\",\n+    \"| `pause` (or `ignore`) | Stop automatic reviews on this pull request |\",\n+    \"| `resume` | Start automatic reviews again, and review the commits pushed while they were paused |\",\n+    \"| `resolve` | Resolve all of its review threads and approve, without waiting for a review of the latest commit (as CodeRabbit's). As a reply in one of its threads, resolve that thread only |\",\n+    \"| `approve` | The same as a top-level `resolve` |\",\n     \"| `help` | Show this list |\",\n     \"\",\n+    \"`review` and `full review` must be alone on their line; the others must be the whole comment.\",\n+    \"\",\n     \"Reviews of pull requests from forks or from authors without write access start only when someone with write access asks for one.\",\n     \"\",\n-    \"It requests changes while it has findings, resolves its threads once a later commit addresses them, and approves once none is open and the latest commit is reviewed in full. Post `resolve` and `approve` as top-level comments.\",\n+    \"It requests changes while it has actionable findings, resolves its threads once a later commit addresses them, and approves once none is open and the latest commit is reviewed in full. Nitpicks never block. Post `approve` as a top-level comment.\",\n   ].join(\"\\n\");\n }\n \n+// CodeRabbit's command rules: the handle starts a line, outside any code; one\n+// command per comment (the first such line); case does not matter. Other\n+// text on the command's line stops it being a command, and the whole-comment\n+// commands must be all there is. Anything else is chat, which gets no reply\n+// here (yet).\n export function parseCommand(text, slug = DEFAULT_SLUG) {\n-  const after = String(text).split(mentionOf(slug)).pop() ?? \"\";\n-  const line = after.trim().split(\"\\n\")[0].toLowerCase().replace(/\\s+/g, \" \").trim();\n-  return COMMANDS.find((c) => line === c || line.startsWith(`${c} `) || line.startsWith(`${c}.`)) ?? null;\n+  mentionOf(slug); // throws on a malformed slug before it reaches a pattern\n+  const plain = String(text ?? \"\")\n+    .replace(/\\r\\n?/g, \"\\n\")\n+    // Fenced code blocks (``` or ~~~, closed or running to the end). A\n+    // command in inline code never starts its line, so it is never one.\n+    .replace(/^[ \\t]*(`{3,}|~{3,})[^\\n]*\\n[\\s\\S]*?(?:^[ \\t]*\\1[ \\t]*$|(?![\\s\\S]))/gm, \"\");\n+  const handle = new RegExp(`^\\\\s*@${slug}(?![\\\\w-])(.*)$`, \"i\");\n+  const lines = plain.split(\"\\n\");\n+  const at = lines.findIndex((l) => handle.test(l));\n+  if (at < 0) return null;\n+  const said = handle.exec(lines[at])[1].trim().toLowerCase().replace(/\\s+/g, \" \");\n+  const cmd = ALIASES[said] ?? (COMMANDS.includes(said) ? said : null);\n+  if (!cmd) return null;\n+  if (WHOLE_COMMENT.has(cmd) && lines.some((l, i) => i !== at && l.trim())) return null;\n+  return cmd;\n }\n \n // A job id is the PR object's own id (64 hex characters, which Cloudflare\n@@ -653,17 +684,57 @@\n       if (item.cmd === \"resume\") {\n         st.paused = false;\n         await this.ctx.storage.put(\"state\", st);\n-        return fx.comment(item.repo.full, item.pr, `Automatic reviews are back on. I'll review the next push, or comment \\`@${slug} review\\` now.`);\n+        // As CodeRabbit's: the commits pushed while paused are reviewed now.\n+        const head = typeof fx.pullRequest === \"function\" ? (await fx.pullRequest(item.repo.full, item.pr))?.head?.sha : null;\n+        if (!head || head === st.lastReviewed || head === st.lastCompleteReviewed) {\n+          if (!item.acked) await fx.comment(item.repo.full, item.pr, \"Automatic reviews are back on.\");\n+          return undefined;\n+        }\n+        return this.reviewNow(fx, item, st, { full: false, text: \"Automatic reviews are back on. Reviewing the commits pushed while they were paused.\" });\n       }\n+      if (item.cmd === \"resolve\" && Number.isSafeInteger(item.inThreadOf)) return this.resolveOne(fx, item, slug);\n       if (item.cmd === \"resolve\" || item.cmd === \"approve\") return this.resolveAll(fx, item, slug);\n       // review / full review: now, and it covers any push still waiting.\n-      await this.ctx.storage.delete(\"debounce\");\n-      await this.keepJobOnItem(item, st, { full: item.cmd === \"full review\", requestedBy: item.login });\n-      return this.dispatchJob(fx, item.jobId);\n+      // As CodeRabbit's: a commit already reviewed in full is not reviewed\n+      // again by `review` (`full review` does that).\n+      if (item.cmd === \"review\" && !item.jobId && typeof fx.pullRequest === \"function\") {\n+        const head = (await fx.pullRequest(item.repo.full, item.pr))?.head?.sha;\n+        if (head && head === st.lastCompleteReviewed && !(await activeRun(this.ctx.storage))) {\n+          await fx.comment(item.repo.full, item.pr, actionNotCompleted(`Already reviewed the last commit. Use \\`@${slug} full review\\` to review every file again.`));\n+          return undefined;\n+        }\n+      }\n+      return this.reviewNow(fx, item, st, { full: item.cmd === \"full review\", text: \"Review triggered.\" });\n+    }\n+    if (item.type === \"ack\") {\n+      if (!key || !Number.isSafeInteger(item.commentId) || typeof fx.editComment !== \"function\") return undefined;\n+      await fx.editComment(key.repo, item.commentId, item.text);\n+      return undefined;\n     }\n     return undefined;\n   }\n \n+  // A review a writer asked for (review, full review, resume): one job, and\n+  // one acknowledgement, edited to \"Review finished.\" when it is done. Both\n+  // are kept on the item, so a retried alarm makes neither twice.\n+  async reviewNow(fx, item, st, { full, text }) {\n+    await this.ctx.storage.delete(\"debounce\");\n+    await this.keepJobOnItem(item, st, { full, requestedBy: item.login });\n+    if (!item.acked) {\n+      const commentId = await fx.comment(item.repo.full, item.pr, actionPerformed(text));\n+      item.acked = true;\n+      await this.keepItem(item);\n+      const job = await this.ctx.storage.get(`job:${item.jobId}`);\n+      if (job && Number.isSafeInteger(commentId)) await this.ctx.storage.put(`job:${item.jobId}`, { ...job, ackId: commentId });\n+    }\n+    return this.dispatchJob(fx, item.jobId);\n+  }\n+\n+  async keepItem(item) {\n+    const box = (await this.ctx.storage.get(\"outbox\")) ?? [];\n+    await this.ctx.storage.put(\"outbox\", box.map((x) => (x.id === item.id ? item : x)));\n+  }\n+\n   // \"worker\" (the default): the review runs here, in this object's alarm, in\n   // steps, and covers every file (review-run.js). \"runner\": the earlier path,\n   // a runner on the light lane that sends the diff to /v1/runner/review.\n@@ -716,7 +787,11 @@\n       await this.complete({ jobId: run.id, runId: \"worker\", reviewedSha, fullCoverage: true });\n       // The latest commit has a complete review: approve, if nothing is open.\n       await this.queueDecide({});\n-    } else await this.ctx.storage.delete(`job:${run.id}`);\n+    } else {\n+      const job = await this.ctx.storage.get(`job:${run.id}`);\n+      await this.ctx.storage.delete(`job:${run.id}`);\n+      if (Number.isSafeInteger(job?.ackId)) await this.outbox({ type: \"ack\", commentId: job.ackId, text: actionNotCompleted(\"The review could not finish.\") });\n+    }\n     await dropRun(this.ctx.storage, run.id);\n     if (gaveUp) {\n       const why = String(description ?? \"the review kept failing\").replace(/[`\\n]/g, \" \").slice(0, 200);"
+     "additions": 86,
+     "deletions": 17,
+     "patch": "@@ -32,9 +32,15 @@ function seconds(v, fallback) {\n   return /^\\d+(\\.\\d+)?$/.test(String(v ?? \"\").trim()) ? Number(String(v).trim()) : fallback;\n }\n const COMMANDS = [\"full review\", \"review\", \"pause\", \"resume\", \"resolve\", \"approve\", \"help\"];\n-// As CodeRabbit's: these two work only as top-level comments, not in a\n-// review thread's replies.\n-const TOP_LEVEL_ONLY = new Set([\"resolve\", \"approve\"]);\n+// As CodeRabbit's (reference/review-commands): these run only when they are\n+// the whole comment, with no other text before or after. `review` and\n+// `full review` need only be alone on their line.\n+const WHOLE_COMMENT = new Set([\"pause\", \"resume\", \"resolve\", \"approve\", \"help\"]);\n+// `ignore` is CodeRabbit's other name for `pause`.\n+const ALIASES = { ignore: \"pause\" };\n+// As CodeRabbit's: `approve` works only as a top-level comment. `resolve` in\n+// a reply in one of the App's threads resolves only that thread.\n+const TOP_LEVEL_ONLY = new Set([\"approve\"]);\n // Threads one alarm resolves at most (each is a subrequest; Workers Free\n // allows 50 an invocation, and the same alarm may also run a review step).\n // The rest are resolved by the next alarms.\n@@ -45,28 +51,47 @@\n \n export function helpText(slug = DEFAULT_SLUG) {\n   return [\n-    `**Tankster AI Review commands**: mention \\`@${slug}\\` followed by:`,\n+    `**Tankster AI Review commands**: start a line with \\`@${slug}\\` and the command, as plain text (not in code). One command per comment.`,\n     \"\",\n     \"| Command | What it does |\",\n     \"|---|---|\",\n     \"| `review` | Review the commits pushed since the last review |\",\n     \"| `full review` | Review the whole pull request again |\",\n-    \"| `pause` | Stop automatic reviews on this pull request |\",\n-    \"| `resume` | Start automatic reviews again |\",\n-    \"| `resolve` | Resolve all of its review threads and approve, without waiting for a review of the latest commit (as CodeRabbit's) |\",\n-    \"| `approve` | The same as `resolve` |\",\n+    \"| `pause` (or `ignore`) | Stop automatic reviews on this pull request |\",\n+    \"| `resume` | Start automatic reviews again, and review the commits pushed while they were paused |\",\n+    \"| `resolve` | Resolve all of its review threads and approve, without waiting for a review of the latest commit (as CodeRabbit's). As a reply in one of its threads, resolve that thread only |\",\n+    \"| `approve` | The same as a top-level `resolve` |\",\n     \"| `help` | Show this list |\",\n     \"\",\n+    \"`review` and `full review` must be alone on their line; the others must be the whole comment.\",\n+    \"\",\n     \"Reviews of pull requests from forks or from authors without write access start only when someone with write access asks for one.\",\n     \"\",\n-    \"It requests changes while it has findings, resolves its threads once a later commit addresses them, and approves once none is open and the latest commit is reviewed in full. Post `resolve` and `approve` as top-level comments.\",\n+    \"It requests changes while it has actionable findings, resolves its threads once a later commit addresses them, and approves once none is open and the latest commit is reviewed in full. Nitpicks never block. Post `approve` as a top-level comment.\",\n   ].join(\"\\n\");\n }\n \n+// CodeRabbit's command rules: the handle starts a line, outside any code; one\n+// command per comment (the first such line); case does not matter. Other\n+// text on the command's line stops it being a command, and the whole-comment\n+// commands must be all there is. Anything else is chat, which gets no reply\n+// here (yet).\n export function parseCommand(text, slug = DEFAULT_SLUG) {\n-  const after = String(text).split(mentionOf(slug)).pop() ?? \"\";\n-  const line = after.trim().split(\"\\n\")[0].toLowerCase().replace(/\\s+/g, \" \").trim();\n-  return COMMANDS.find((c) => line === c || line.startsWith(`${c} `) || line.startsWith(`${c}.`)) ?? null;\n+  mentionOf(slug); // throws on a malformed slug before it reaches a pattern\n+  const plain = String(text ?? \"\")\n+    .replace(/\\r\\n?/g, \"\\n\")\n+    // Fenced code blocks (``` or ~~~, closed or running to the end). A\n+    // command in inline code never starts its line, so it is never one.\n+    .replace(/^[ \\t]*(`{3,}|~{3,})[^\\n]*\\n[\\s\\S]*?(?:^[ \\t]*\\1[ \\t]*$|(?![\\s\\S]))/gm, \"\");\n+  const handle = new RegExp(`^\\\\s*@${slug}(?![\\\\w-])(.*)$`, \"i\");\n+  const lines = plain.split(\"\\n\");\n+  const at = lines.findIndex((l) => handle.test(l));\n+  if (at < 0) return null;\n+  const said = handle.exec(lines[at])[1].trim().toLowerCase().replace(/\\s+/g, \" \");\n+  const cmd = ALIASES[said] ?? (COMMANDS.includes(said) ? said : null);\n+  if (!cmd) return null;\n+  if (WHOLE_COMMENT.has(cmd) && lines.some((l, i) => i !== at && l.trim())) return null;\n+  return cmd;\n }\n \n // A job id is the PR object's own id (64 hex characters, which Cloudflare\n@@ -653,17 +684,57 @@\n       if (item.cmd === \"resume\") {\n         st.paused = false;\n         await this.ctx.storage.put(\"state\", st);\n-        return fx.comment(item.repo.full, item.pr, `Automatic reviews are back on. I'll review the next push, or comment \\`@${slug} review\\` now.`);\n+        // As CodeRabbit's: the commits pushed while paused are reviewed now.\n+        const head = typeof fx.pullRequest === \"function\" ? (await fx.pullRequest(item.repo.full, item.pr))?.head?.sha : null;\n+        if (!head || head === st.lastReviewed || head === st.lastCompleteReviewed) {\n+          if (!item.acked) await fx.comment(item.repo.full, item.pr, \"Automatic reviews are back on.\");\n+          return undefined;\n+        }\n+        return this.reviewNow(fx, item, st, { full: false, text: \"Automatic reviews are back on. Reviewing the commits pushed while they were paused.\" });\n       }\n+      if (item.cmd === \"resolve\" && Number.isSafeInteger(item.inThreadOf)) return this.resolveOne(fx, item, slug);\n       if (item.cmd === \"resolve\" || item.cmd === \"approve\") return this.resolveAll(fx, item, slug);\n       // review / full review: now, and it covers any push still waiting.\n-      await this.ctx.storage.delete(\"debounce\");\n-      await this.keepJobOnItem(item, st, { full: item.cmd === \"full review\", requestedBy: item.login });\n-      return this.dispatchJob(fx, item.jobId);\n+      // As CodeRabbit's: a commit already reviewed in full is not reviewed\n+      // again by `review` (`full review` does that).\n+      if (item.cmd === \"review\" && !item.jobId && typeof fx.pullRequest === \"function\") {\n+        const head = (await fx.pullRequest(item.repo.full, item.pr))?.head?.sha;\n+        if (head && head === st.lastCompleteReviewed && !(await activeRun(this.ctx.storage))) {\n+          await fx.comment(item.repo.full, item.pr, actionNotCompleted(`Already reviewed the last commit. Use \\`@${slug} full review\\` to review every file again.`));\n+          return undefined;\n+        }\n+      }\n+      return this.reviewNow(fx, item, st, { full: item.cmd === \"full review\", text: \"Review triggered.\" });\n+    }\n+    if (item.type === \"ack\") {\n+      if (!key || !Number.isSafeInteger(item.commentId) || typeof fx.editComment !== \"function\") return undefined;\n+      await fx.editComment(key.repo, item.commentId, item.text);\n+      return undefined;\n     }\n     return undefined;\n   }\n \n+  // A review a writer asked for (review, full review, resume): one job, and\n+  // one acknowledgement, edited to \"Review finished.\" when it is done. Both\n+  // are kept on the item, so a retried alarm makes neither twice.\n+  async reviewNow(fx, item, st, { full, text }) {\n+    await this.ctx.storage.delete(\"debounce\");\n+    await this.keepJobOnItem(item, st, { full, requestedBy: item.login });\n+    if (!item.acked) {\n+      const commentId = await fx.comment(item.repo.full, item.pr, actionPerformed(text));\n+      item.acked = true;\n+      await this.keepItem(item);\n+      const job = await this.ctx.storage.get(`job:${item.jobId}`);\n+      if (job && Number.isSafeInteger(commentId)) await this.ctx.storage.put(`job:${item.jobId}`, { ...job, ackId: commentId });\n+    }\n+    return this.dispatchJob(fx, item.jobId);\n+  }\n+\n+  async keepItem(item) {\n+    const box = (await this.ctx.storage.get(\"outbox\")) ?? [];\n+    await this.ctx.storage.put(\"outbox\", box.map((x) => (x.id === item.id ? item : x)));\n+  }\n+\n   // \"worker\" (the default): the review runs here, in this object's alarm, in\n   // steps, and covers every file (review-run.js). \"runner\": the earlier path,\n   // a runner on the light lane that sends the diff to /v1/runner/review.\n@@ -716,7 +787,11 @@\n       await this.complete({ jobId: run.id, runId: \"worker\", reviewedSha, fullCoverage: true });\n       // The latest commit has a complete review: approve, if nothing is open.\n       await this.queueDecide({});\n-    } else await this.ctx.storage.delete(`job:${run.id}`);\n+    } else {\n+      const job = await this.ctx.storage.get(`job:${run.id}`);\n+      await this.ctx.storage.delete(`job:${run.id}`);\n+      if (Number.isSafeInteger(job?.ackId)) await this.outbox({ type: \"ack\", commentId: job.ackId, text: actionNotCompleted(\"The review could not finish.\") });\n+    }\n     await dropRun(this.ctx.storage, run.id);\n     if (gaveUp) {\n       const why = String(description ?? \"the review kept failing\").replace(/[`\\n]/g, \" \").slice(0, 200);"
     }
    ],
    "defects": [
@@ -141,11 +141,6 @@
      "path": "worker/src/pr-state.js",
      "from": 93,
      "to": 93
-    },
-    {
-     "path": "worker/src/pr-state.js",
-     "from": 689,
-     "to": 689
     },
     {
      "path": "worker/src/pr-state.js",
@@ -182,21 +177,6 @@
      "path": "worker/src/pr-state.js",
      "from": 745,
      "to": 745
-    },
-    {
-     "path": "worker/src/pr-state.js",
-     "from": 745,
-     "to": 745
-    },
-    {
-     "path": "worker/src/pr-state.js",
-     "from": 745,
-     "to": 745
-    },
-    {
-     "path": "worker/src/pr-state.js",
-     "from": 745,
-     "to": 745
     }
    ],
    "_size": 28991
@@ -218,11 +198,6 @@
      "path": "worker/src/pr-state.js",
      "from": 973,
      "to": 973
-    },
-    {
-     "path": "worker/src/pr-state.js",
-     "from": 973,
-     "to": 973
     }
    ],
    "_size": 34705
@@ -240,11 +215,6 @@
     }
    ],
    "defects": [
-    {
-     "path": "worker/src/pr-state.js",
-     "from": 1025,
-     "to": 1025
-    },
     {
      "path": "worker/src/pr-state.js",
      "from": 1025,
@@ -306,11 +276,6 @@
      "to": 931
     },
     {
-     "path": "worker/src/pr-state.js",
-     "from": 888,
-     "to": 888
-    },
-    {
      "path": "worker/src/review-run.js",
      "from": 594,
      "to": 594
@@ -340,31 +305,6 @@
      "path": "worker/src/review-run.js",
      "from": 594,
      "to": 594
-    },
-    {
-     "path": "worker/src/review-run.js",
-     "from": 594,
-     "to": 594
-    },
-    {
-     "path": "worker/src/review-run.js",
-     "from": 594,
-     "to": 594
-    },
-    {
-     "path": "worker/src/review-run.js",
-     "from": 594,
-     "to": 594
-    },
-    {
-     "path": "worker/src/review-run.js",
-     "from": 594,
-     "to": 594
-    },
-    {
-     "path": "worker/src/review-run.js",
-     "from": 594,
-     "to": 594
     }
    ],
    "_size": 5500
@@ -389,11 +329,6 @@
     }
    ],
    "defects": [
-    {
-     "path": "worker/src/mcp.js",
-     "from": 22,
-     "to": 22
-    },
     {
      "path": "worker/src/mcp.js",
      "from": 22,
