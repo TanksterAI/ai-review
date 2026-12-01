@@ -1,0 +1,7 @@
+{
+  "id": "r1",
+  "chain": "gemini:gemini-3.5-flash-lite,gemini:gemini-3.1-flash-lite,gemini:gemma-4-31b-it",
+  "verify_chain": "gemini:gemini-3.5-flash-lite,gemini:gemini-3.1-flash-lite",
+  "verify": true,
+  "max_usd": 0.01
+}
