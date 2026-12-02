@@ -330,3 +330,102 @@ test("parseUnifiedDiff: git and plain diffs, new, deleted and renamed files, bin
   const named = parseUnifiedDiff(["diff --git a/dev/null.js b/dev/null.js", "--- a/dev/null.js", "+++ b/dev/null.js", "@@ -1 +1 @@", "-a", "+b"].join("\n"));
   assert.equal(named[0].status, "modified");
 });
+
+// ---- review round 2 ----
+
+test("review_diff: MCP_DIFF_DAILY=0 switches the tool off before any GitHub or model call (positive control: 1 runs it)", async () => {
+  for (const off of ["0", "-1"]) {
+    const a = ai(answer);
+    const env = base(a, { MCP_DIFF_DAILY: off });
+    const gh = github();
+    let benched = 0;
+    const out = await text(await handleMcp(post(call("review_diff", { diff: DIFF })), env, { fetch: gh.fetchImpl, ...asker(), bench: async (i) => { benched++; return real(env).bench(i); } }));
+    assert.equal(out.status, "refused", off);
+    assert.match(out.reason, /off/);
+    assert.equal(benched, 0);
+    assert.equal(a.calls.length, 0);
+    assert.equal(gh.calls.length, 0);
+    assert.equal([...env.LEDGER.map.keys()].some((k) => k.startsWith("mcp:diff")), false, "no slot or lock taken");
+  }
+  const a = ai(answer);
+  const env = base(a, { MCP_DIFF_DAILY: "1" });
+  const on = await text(await handleMcp(post(call("review_diff", { diff: DIFF })), env, { fetch: github().fetchImpl, ...asker(), ...real(env) }));
+  assert.equal(on.status, "reviewed");
+  assert.equal(a.calls.length, 1);
+});
+
+test("review_diff: the one-at-a-time lock lives at least as long as a run may (the review deadline)", async () => {
+  for (const over of [{}, { REVIEW_DEADLINE_MS: "600000" }]) {
+    const env = base(ai(answer), over);
+    const ttls = [];
+    const put = env.LEDGER.put;
+    env.LEDGER.put = async (k, v, o) => { if (k === "mcp:diff:lock") ttls.push(o?.expirationTtl); return put(k, v, o); };
+    let during;
+    await handleMcp(post(call("review_diff", { diff: DIFF })), env, { fetch: github().fetchImpl, ...asker(), bench: async () => { during = await env.LEDGER.get("mcp:diff:lock"); return { code: 200, body: { status: "benched", shown: [], hidden: [], verified: { calls: 1 } } }; } });
+    assert.ok(during, "the lock is held while the run works");
+    assert.equal(ttls.length, 1);
+    const deadline = Number(over.REVIEW_DEADLINE_MS ?? 270_000);
+    assert.ok(ttls[0] * 1000 >= deadline, `TTL ${ttls[0]} s covers the ${deadline} ms deadline`);
+  }
+});
+
+test("review_diff: a stopped verification is not a clean review (positive control: a finished one is)", async () => {
+  const hidden = [{ path: "a.js", line: 1, status: "unverified" }, { path: "a.js", line: 2, status: "unverified" }];
+  const run = async (verified, shown = []) => text(await handleMcp(post(call("review_diff", { diff: DIFF })), base(ai(answer)), { fetch: github().fetchImpl, ...asker(), bench: async () => ({ code: 200, body: { status: "benched", shown, hidden, verified, usage: {} } }) }));
+  const stopped = await run({ stopped: "deadline", reason: "out of time", calls: 1, partial: true });
+  assert.equal(stopped.status, "not_verified");
+  assert.deepEqual(stopped.findings, []);
+  assert.equal(stopped.candidates_unconfirmed, 2);
+  const done = await run({ calls: 1, hidden: 0, off: false }, [{ path: "a.js", line: 1, title: "T" }]);
+  assert.equal(done.status, "reviewed");
+  assert.equal(done.findings.length, 1);
+});
+
+test("review_diff: a failed run that spent anything keeps its slot used (positive control: one that spent nothing gets it back)", async () => {
+  const env = base(ai(answer), { MCP_DIFF_DAILY: "1" });
+  const gh = github();
+  const failing = (usage) => ({ fetch: gh.fetchImpl, ...asker(), bench: async () => ({ code: 502, body: { status: "failed", reason: "no model", usage } }) });
+  await handleMcp(post(call("review_diff", { diff: DIFF })), env, failing({ drafting: { usd: 0, neurons: 0 } }));
+  const again = await text(await handleMcp(post(call("review_diff", { diff: DIFF })), env, failing({ drafting: { usd: 0.004, neurons: 0, partial: true } })));
+  assert.equal(again.status, "failed", "the free failure gave its slot back");
+  const third = await text(await handleMcp(post(call("review_diff", { diff: DIFF })), env, failing({ drafting: { usd: 0, neurons: 0 } })));
+  assert.equal(third.status, "refused");
+  assert.match(third.reason, /limit/, "the run that spent kept the slot");
+  const env2 = base(ai(answer), { MCP_DIFF_DAILY: "1" });
+  await handleMcp(post(call("review_diff", { diff: DIFF })), env2, failing({ drafting: { usd: 0, neurons: 12 } }));
+  assert.match((await text(await handleMcp(post(call("review_diff", { diff: DIFF })), env2, failing({})))).reason, /limit/, "neurons count as spend");
+});
+
+test("parseUnifiedDiff: a hunk whose counts are too large ends at the next file header (positive control: correct counts)", () => {
+  const files = parseUnifiedDiff([
+    "diff --git a/a.js b/a.js", "--- a/a.js", "+++ b/a.js", "@@ -1,5 +1,5 @@", "-x", "+y",
+    "diff --git a/b.js b/b.js", "--- a/b.js", "+++ b/b.js", "@@ -1 +1 @@", "-p", "+q",
+  ].join("\n"));
+  assert.deepEqual(files.map((f) => [f.filename, f.additions, f.deletions]), [["a.js", 1, 1], ["b.js", 1, 1]]);
+  assert.ok(!files[0].patch.includes("b.js"));
+  const ok = parseUnifiedDiff(["diff --git a/a.js b/a.js", "--- a/a.js", "+++ b/a.js", "@@ -1,2 +1,2 @@", " k", "-x", "+y", "diff --git a/b.js b/b.js", "@@ -1 +1 @@", "-p", "+q"].join("\n"));
+  assert.deepEqual(ok.map((f) => [f.filename, f.additions, f.deletions]), [["a.js", 1, 1], ["b.js", 1, 1]]);
+});
+
+test("parseUnifiedDiff: lines after a hunk's counts run out (a format-patch trailer) are dropped; a no-newline marker is kept", () => {
+  const files = parseUnifiedDiff(["From abc Mon Sep 17 00:00:00 2001", "Subject: [PATCH] x", "---", " a.js | 2 +-", "", "diff --git a/a.js b/a.js", "--- a/a.js", "+++ b/a.js", "@@ -1 +1 @@", "-x", "+y", "\\ No newline at end of file", "-- ", "2.47.0", ""].join("\n"));
+  assert.equal(files.length, 1);
+  assert.equal(files[0].deletions, 1);
+  assert.equal(files[0].additions, 1);
+  assert.ok(files[0].patch.endsWith("\\ No newline at end of file"), files[0].patch);
+});
+
+test("parseUnifiedDiff: prefixes are stripped only as git writes them (mnemonic, none), never a real top-level a/ directory", () => {
+  const name = (lines) => parseUnifiedDiff([...lines, "@@ -1 +1 @@", "-x", "+y"].join("\n"))[0].filename;
+  assert.equal(name(["diff --git i/src/x.js w/src/x.js", "--- i/src/x.js", "+++ w/src/x.js"]), "src/x.js");
+  assert.equal(name(["diff --git c/src/x.js w/src/x.js"]), "src/x.js");
+  assert.equal(name(["diff --git a/src/x.js b/src/x.js"]), "src/x.js");
+  assert.equal(name(["diff --git a/b/x.js b/a/x.js"]), "a/x.js", "a prefixed path inside a or b keeps its directory");
+  assert.equal(name(["diff --git a/x.js a/x.js", "--- a/x.js", "+++ a/x.js"]), "a/x.js", "--no-prefix with a top-level a/");
+  assert.equal(name(["diff --git src/x.js src/x.js", "--- src/x.js", "+++ src/x.js"]), "src/x.js");
+  assert.equal(name(["diff --git \"a/sp ace.js\" \"b/sp ace.js\""]), "sp ace.js");
+  const renamed = parseUnifiedDiff(["diff --git a/r.js b/a/s.js", "rename from r.js", "rename to a/s.js", "@@ -1 +1 @@", "-a", "+b"].join("\n"));
+  assert.equal(renamed[0].filename, "a/s.js", "rename to is written without a prefix");
+  assert.equal(parseUnifiedDiff(["--- a/p.txt", "+++ b/p.txt", "@@ -1 +1 @@", "-a", "+b"].join("\n"))[0].filename, "p.txt");
+  assert.equal(parseUnifiedDiff(["--- a/p.txt", "+++ a/p.txt", "@@ -1 +1 @@", "-a", "+b"].join("\n"))[0].filename, "a/p.txt");
+});
