@@ -1,4 +1,4 @@
-// The verifier (TAN-299, layer 3): an independent model tries to refute each
+// The verifier (TAN-299, layer 3): an independent model judges each
 // finding that passed the grounding gate, before anyone sees it.
 //
 //   - At most VERIFY_MAX_CALLS calls, run at once: findings are grouped by
@@ -81,7 +81,7 @@ export function verifierPrompt({ title, body, diff, findings, tag, context = nul
   const system = [
     "You are an independent senior reviewer. Another model reviewed a pull request and reported the findings below.",
     "Your job is to judge them fairly, the way a maintainer who wants the bug found would. Check each finding's claim and evidence against the code shown.",
-    "confirmed: the code shown makes the problem real as described, where the finding says it is, and nothing shown prevents it. You do not need a proof or a failing test.",
+    "confirmed: the code shown makes the problem real as described, where the finding says it is, and nothing shown prevents it. You do not need a proof or a failing test. A missing check counts only when the changed code itself is where the check belongs; if a caller or guard you cannot see could supply it, the verdict is uncertain.",
     "refuted: the code shown proves the claim wrong (the lines do not say that, the problem cannot happen, or it is already handled).",
     "uncertain: the claim depends on code that is not shown, or the code shown supports it and contradicts it equally. Do not mark a claim uncertain only because you would want to see more.",
     "severity: your own judgement of how severe the problem is: critical, major, minor, trivial or info.",
