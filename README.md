@@ -376,7 +376,7 @@ These are Worker settings for now; a per-repository key (`reviews.profile` in `.
 - **Drafting:** nothing, on the free drafters at the front of `DRAFT_CHAIN`. The cheaper Workers AI models are in it now that every finding is verified.
 - **Verifying:** a file's findings take about 6,000–8,000 input tokens and a few hundred output on Haiku, about $0.001. The one escalation call to Sonnet costs about $0.02.
 - **A typical review:** 6–8 findings, 2 of them escalated, comes to about $0.03–0.05, paid from the plan's monthly API credit, in at most 5 verifier calls.
-- **Limits:** `ANTHROPIC_DAILY_USD_CAP` ($5) bounds any one day. Past it, the free fallback verifiers take over. Workers AI verification counts against `DAILY_NEURON_CAP` like drafting.
+- **Limits:** `ANTHROPIC_DAILY_USD_CAP` ($6) bounds any one day. Past it, the free fallback verifiers take over. Workers AI verification counts against `DAILY_NEURON_CAP` like drafting.
 
 ## Review context
 
@@ -410,7 +410,7 @@ Verification narrows errors; this section measures what is left, as a number, ni
 
 **What it costs.** Nothing by default.
 - **Neurons:** its own, `EVAL_NEURON_CAP` (1,500), apart from `DAILY_NEURON_CAP`; the two together stay inside the 10,000 free a day. Its out-of-quota flags are its own too, so it cannot mark a model exhausted for live reviews.
-- **Anthropic:** pairs that use it run on Sundays (UTC) only, about `EVAL_USD_CAP` ($0.15) a run (a paid cell starts only if the dearest one so far would still fit, so one cell can overshoot a little), counted in the same daily ledger as live reviews so `ANTHROPIC_DAILY_USD_CAP` ($5) still bounds everything.
+- **Anthropic:** pairs that use it run on Sundays (UTC) only, about `EVAL_USD_CAP` ($0.15) a run (a paid cell starts only if the dearest one so far would still fit, so one cell can overshoot a little), counted in the same daily ledger as live reviews so `ANTHROPIC_DAILY_USD_CAP` ($6) still bounds everything.
 - `EVAL=off` stops it. It never posts or comments anywhere.
 
 **Adding a model.** A model needs a measured record before it may sit in a chain, so it is measured first, outside the chains:
