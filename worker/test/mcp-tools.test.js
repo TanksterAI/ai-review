@@ -429,3 +429,50 @@ test("parseUnifiedDiff: prefixes are stripped only as git writes them (mnemonic,
   assert.equal(parseUnifiedDiff(["--- a/p.txt", "+++ b/p.txt", "@@ -1 +1 @@", "-a", "+b"].join("\n"))[0].filename, "p.txt");
   assert.equal(parseUnifiedDiff(["--- a/p.txt", "+++ a/p.txt", "@@ -1 +1 @@", "-a", "+b"].join("\n"))[0].filename, "a/p.txt");
 });
+
+// ---- review round 3 ----
+
+test("parseUnifiedDiff: header-less added and removed files lose their prefix on the side that has one (positive control: --no-prefix keeps a path)", () => {
+  const one = (from, to) => parseUnifiedDiff([`--- ${from}`, `+++ ${to}`, "@@ -0,0 +1 @@", "+z"].join("\n"))[0];
+  assert.equal(one("/dev/null", "b/n.js").filename, "n.js");
+  assert.equal(one("/dev/null", "w/n.js").filename, "n.js");
+  assert.equal(one("a/x.js", "/dev/null").filename, "x.js");
+  assert.equal(one("c/x.js", "/dev/null").filename, "x.js");
+  assert.equal(one("/dev/null", "src/n.js").filename, "src/n.js");
+  assert.equal(one("src/x.js", "/dev/null").filename, "src/x.js");
+});
+
+test("review_diff: an MCP_DIFF_DAILY that is not a positive integer switches the tool off (positive controls: unset is 20, 3 is 3, 500 is 100)", async () => {
+  const { diffDailyCap } = await import("../src/mcp.js");
+  for (const v of ["off", "false", "no", "0", "-1", "abc", "2.5", "1e3", " "]) assert.equal(diffDailyCap({ MCP_DIFF_DAILY: v }), 0, JSON.stringify(v));
+  assert.equal(diffDailyCap({}), 20);
+  assert.equal(diffDailyCap({ MCP_DIFF_DAILY: "" }), 20);
+  assert.equal(diffDailyCap({ MCP_DIFF_DAILY: "3" }), 3);
+  assert.equal(diffDailyCap({ MCP_DIFF_DAILY: "500" }), 100);
+  const a = ai(answer);
+  const env = base(a, { MCP_DIFF_DAILY: "off" });
+  const out = await text(await handleMcp(post(call("review_diff", { diff: DIFF })), env, { fetch: github().fetchImpl, ...asker(), ...real(env) }));
+  assert.equal(out.status, "refused");
+  assert.equal(a.calls.length, 0);
+});
+
+test("parseUnifiedDiff: a plain diff -u hunk with too-large counts ends at the next ---/+++/@@ file header (positive control: content ---/+++ without @@ stays content)", () => {
+  const files = parseUnifiedDiff(["--- a/a.js", "+++ b/a.js", "@@ -1,5 +1,5 @@", "-x", "+y", "--- a/b.js", "+++ b/b.js", "@@ -1 +1 @@", "-p", "+q"].join("\n"));
+  assert.deepEqual(files.map((f) => [f.filename, f.additions, f.deletions]), [["a.js", 1, 1], ["b.js", 1, 1]]);
+  const content = parseUnifiedDiff(["--- a/q.sql", "+++ b/q.sql", "@@ -1,3 +1,3 @@", " keep", "--- x", "+++ y", " tail"].join("\n"));
+  assert.equal(content.length, 1);
+  assert.equal(content[0].deletions, 1);
+});
+
+test("parseUnifiedDiff and review_diff: +/- lines beyond a hunk's counts are counted and reported, not dropped silently (positive control: a format-patch trailer is not)", async () => {
+  const files = parseUnifiedDiff(["diff --git a/a.js b/a.js", "@@ -1 +1 @@", "-x", "+y", "+extra", "-more", "-- ", "2.47.0"].join("\n"));
+  assert.equal(files[0].additions, 1);
+  assert.equal(files.linesOmitted, 2);
+  assert.equal(parseUnifiedDiff(["diff --git a/a.js b/a.js", "@@ -1 +1 @@", "-x", "+y", "-- ", "2.47.0"].join("\n")).linesOmitted, 0);
+  const diff = ["diff --git a/a.js b/a.js", "@@ -1 +1 @@", "-x", "+y", "+extra"].join("\n");
+  const out = await text(await handleMcp(post(call("review_diff", { diff })), base(ai(answer)), { fetch: github().fetchImpl, ...asker(), bench: async () => ({ code: 200, body: { status: "benched", shown: [], hidden: [], verified: { calls: 1 } } }) }));
+  assert.equal(out.lines_omitted, 1);
+  assert.match(out.note, /beyond its hunk's line counts/);
+  const clean = await text(await handleMcp(post(call("review_diff", { diff: DIFF })), base(ai(answer)), { fetch: github().fetchImpl, ...asker(), bench: async () => ({ code: 200, body: { status: "benched", shown: [], hidden: [], verified: { calls: 1 } } }) }));
+  assert.equal(clean.lines_omitted, undefined);
+});

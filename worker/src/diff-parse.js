@@ -19,6 +19,9 @@ function pairName(from, to) {
   if (f[1] === "/" && t[1] === "/" && FROM.has(f[0]) && TO.has(t[0]) && f[0] !== t[0]) return { name: t.slice(2), prefixed: true };
   return { name: t, prefixed: false };
 }
+// One side of a header-less pair whose other side is /dev/null: its own
+// prefix is stripped when it is one git writes on that side.
+const oneSide = (p, set) => { const q = unquote(p); return q[1] === "/" && set.has(q[0]) ? q.slice(2) : q; };
 // "diff --git X Y": the prefixed form, or (with --no-prefix) the same path twice.
 function gitHeader(rest) {
   const m = /^("?[a-z0-9]\/.+?"?) ("?[a-z0-9]\/.+?"?)$/.exec(rest);
@@ -38,6 +41,7 @@ export function parseUnifiedDiff(text) {
   const lines = String(text).replace(/\r\n/g, "\n").split("\n");
   const files = [];
   let cur = null;
+  let linesOmitted = 0;
   const close = () => {
     if (!cur) return;
     const hunk = cur.lines.findIndex((l) => l.startsWith("@@"));
@@ -58,7 +62,9 @@ export function parseUnifiedDiff(text) {
     if (cur?.rem) {
       const c = l[0];
       if (c === "\\") { cur.lines.push(l); continue; }
-      if ((cur.rem.o > 0 || cur.rem.n > 0) && (l === "" || c === " " || c === "+" || c === "-")) {
+      // A plain diff's next file (---, +++, then @@) ends a hunk whose counts were too large.
+      const plainHeader = l.startsWith("--- ") && lines[i + 1]?.startsWith("+++ ") && lines[i + 2]?.startsWith("@@");
+      if ((cur.rem.o > 0 || cur.rem.n > 0) && !plainHeader && (l === "" || c === " " || c === "+" || c === "-")) {
         if (c === "-") cur.rem.o--; else if (c === "+") cur.rem.n--; else { cur.rem.o--; cur.rem.n--; }
         cur.lines.push(l);
         continue;
@@ -66,20 +72,23 @@ export function parseUnifiedDiff(text) {
       cur.rem = null;
     }
     const g = /^diff --git (.+)$/.exec(l);
-    if (g) { close(); cur = { name: clean(gitHeader(g[1]).name), status: "modified", lines: [] }; continue; }
+    if (g) { close(); cur = { name: clean(gitHeader(g[1]).name), status: "modified", lines: [], hasHunk: false }; continue; }
     // A plain `diff -u` has no "diff --git" line: a ---/+++ pair opens a file.
-    if (l.startsWith("--- ") && lines[i + 1]?.startsWith("+++ ") && (!cur || cur.lines.some((x) => x.startsWith("@@")))) {
+    if (l.startsWith("--- ") && lines[i + 1]?.startsWith("+++ ") && (!cur || cur.hasHunk)) {
       close();
       const to = lines[i + 1].slice(4).split("\t")[0];
       const from = l.slice(4).split("\t")[0];
-      cur = { name: clean(to === "/dev/null" ? unquote(from).replace(/^a\//, "") : pairName(from, to).name), status: "modified", lines: [] };
+      const name = to === "/dev/null" ? oneSide(from, FROM) : from === "/dev/null" ? oneSide(to, TO) : pairName(from, to).name;
+      cur = { name: clean(name), status: "modified", lines: [], hasHunk: false };
     }
     if (!cur) continue;
     const h = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(l);
-    if (h) { cur.rem = { o: h[1] === undefined ? 1 : Number(h[1]), n: h[2] === undefined ? 1 : Number(h[2]) }; cur.lines.push(l); continue; }
+    if (h) { cur.rem = { o: h[1] === undefined ? 1 : Number(h[1]), n: h[2] === undefined ? 1 : Number(h[2]) }; cur.hasHunk = true; cur.lines.push(l); continue; }
     // After a hunk, only a header or another hunk belongs to the diff: a
     // format-patch trailer ("-- ", the git version) and the like are dropped.
-    if (cur.lines.some((x) => x.startsWith("@@"))) continue;
+    // A +/- line there is a change the counts left out: it is not reviewed,
+    // but it is counted, so the caller is told.
+    if (cur.hasHunk) { if ((l[0] === "+" || l[0] === "-") && l !== "-- ") linesOmitted++; continue; }
     // Only a header whose whole path is /dev/null says added or removed (a file named dev/null.js does not).
     if (/^new file mode/.test(l) || (l.startsWith("--- ") && nullPath(l))) cur.status = "added";
     else if (/^deleted file mode/.test(l) || (l.startsWith("+++ ") && nullPath(l))) cur.status = "removed";
@@ -89,5 +98,6 @@ export function parseUnifiedDiff(text) {
   close();
   const kept = files.slice(0, MAX_FILES);
   kept.omitted = files.length - kept.length;
+  kept.linesOmitted = linesOmitted;
   return kept;
 }
