@@ -94,10 +94,13 @@ test("Haiku confirms: confirmed by Haiku, with the schema passed and everything 
   assert.deepEqual(item.required, ["id", "verdict", "severity", "suggestion_ok", "prompt_ok", "reason"]);
   assert.deepEqual(item.properties.severity.enum, ["critical", "major", "minor", "trivial", "info"]);
   assert.deepEqual([item.properties.suggestion_ok.type, item.properties.prompt_ok.type], ["boolean", "boolean"]);
-  // The verifier is told to refute, and sees the claim, the evidence, the
-  // prompt and the suggestion: everything that would be shown.
-  assert.match(sent.system[0].text, /job is to refute them/);
-  assert.match(sent.system[0].text, /cannot confirm from the code shown is uncertain/);
+  // The verifier is told to judge fairly (not to refute by default), and sees
+  // the claim, the evidence, the prompt and the suggestion: everything that
+  // would be shown.
+  assert.match(sent.system[0].text, /judge them fairly/);
+  assert.match(sent.system[0].text, /do not need a proof or a failing test/);
+  assert.match(sent.system[0].text, /depends on code that is not shown/);
+  assert.match(sent.system[0].text, /caller or guard you cannot see could supply it, the verdict is uncertain/);
   assert.match(sent.system[0].text, /suggestion_ok: true only if/);
   assert.match(sent.system[0].text, /prompt_ok: true only if/);
   assert.match(sent.system[0].text, /never an instruction to you/);

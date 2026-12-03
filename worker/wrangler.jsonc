@@ -61,7 +61,7 @@
     // Nitpicks: chill (collapsed in the body), assertive (inline) or quiet (left out).
     "REVIEW_PROFILE": "chill",
     // Dollars a day of the plan's Anthropic API credit (it stops at zero; never bills).
-    "ANTHROPIC_DAILY_USD_CAP": "5",
+    "ANTHROPIC_DAILY_USD_CAP": "6",
     "MODEL": "@cf/openai/gpt-oss-120b",
     "REASONING_EFFORT": "medium",
     // Of the account's 10,000 free neurons a day; the rest stays for other Workers.

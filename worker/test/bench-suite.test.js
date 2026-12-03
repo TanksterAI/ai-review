@@ -125,3 +125,9 @@ test("a changed suite under the same id starts the run again", async () => {
   assert.equal(again.done, CASES_PER_TICK); // from the start, not 2 more
   assert.equal(JSON.parse(await e.LEDGER.get("bench:run")).results.length, CASES_PER_TICK);
 });
+
+test("scoreCase lets one finding answer only one defect", () => {
+  const defects = [{ path: "a.js", from: 91, to: 91 }, { path: "a.js", from: 93, to: 93 }];
+  assert.equal(scoreCase(defects, [{ path: "a.js", line: 92 }]).found, 1);
+  assert.equal(scoreCase(defects, [{ path: "a.js", line: 91 }, { path: "a.js", line: 93 }]).found, 2);
+});

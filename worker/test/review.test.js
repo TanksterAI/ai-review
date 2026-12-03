@@ -1055,3 +1055,13 @@ test("skip list: hand-written look-alikes are still reviewed", () => {
   for (const p of ["a/data.20240101.js", "cmd/gen/main.go", "src/foo.12345678.mjs", "src/report.2024dec01.js"]) assert.equal(skipped(p), false, p);
   for (const p of ["app.3f9a1c7e.js", "gen/client.go", "src/generated/api.ts", "main.deadbe12.css"]) assert.equal(skipped(p), true, p);
 });
+
+test("buildPrompt asks for active defect hunting and does not reward empty answers", () => {
+  const prepared = prepareFiles([{ filename: "a.js", patch: PATCH }]);
+  const { instructions } = buildPrompt({ repository: "TanksterAI/x", title: "t", body: "b", prepared, tag: "t" });
+  assert.match(instructions, /Look for defects actively, function by function/);
+  assert.match(instructions, /unsure finding keeps a low severity \(minor or trivial, never critical or major\)/);
+  assert.match(instructions, /empty findings list is right only after/);
+  assert.doesNotMatch(instructions, /empty findings list is a good answer/);
+  assert.match(instructions, /drops any the code shown does not support/);
+});

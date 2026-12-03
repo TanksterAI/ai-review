@@ -97,7 +97,19 @@ export function parseSuite(text) {
 // What one case found: which defects were hit, which shown findings were hits.
 export function scoreCase(defects, shown) {
   const hit = (f, d) => f.path === d.path && Number.isInteger(f.line) && f.line >= d.from - LINE_SLACK && f.line <= d.to + LINE_SLACK;
-  const found = defects.filter((d) => shown.some((f) => hit(f, d))).length;
+  // One finding can answer only one defect, so two defects that sit a few
+  // lines apart need two findings (maximum bipartite matching).
+  const owner = new Array(shown.length).fill(-1);
+  const place = (di, seen) => {
+    for (let fi = 0; fi < shown.length; fi++) {
+      if (seen[fi] || !hit(shown[fi], defects[di])) continue;
+      seen[fi] = true;
+      if (owner[fi] < 0 || place(owner[fi], seen)) { owner[fi] = di; return true; }
+    }
+    return false;
+  };
+  let found = 0;
+  for (let di = 0; di < defects.length; di++) if (place(di, new Array(shown.length).fill(false))) found += 1;
   const tp = shown.filter((f) => defects.some((d) => hit(f, d))).length;
   return { defects: defects.length, found, shown: shown.length, tp, fp: shown.length - tp };
 }
