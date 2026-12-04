@@ -6,7 +6,7 @@
 // what to do, and the default branch is protected, so only a merged change
 // can start a run.
 //
-//   bench/request.json  {id, chain?, verify_chain?, escalate_chain?, verify?, max_usd?}
+//   bench/request.json  {id, chain?, verify_chain?, escalate_chain?, verify?, repeats?, max_usd?}
 //   bench/suite.json    {cases: [{id, title?, body?, files: [...], defects: [{path, from, to}]}]}
 //
 // A run starts when `id` differs from the one last finished. Each tick (the
@@ -21,6 +21,15 @@
 // and within LINE_SLACK lines of its range. A finding that matches no defect
 // is a false positive; a case with no defects (a clean one) expects nothing.
 //
+// repeats (1 to MAX_REPEATS, default 1) runs the whole suite that many times,
+// whole suites first, so an early stop still leaves complete repeats. A model's
+// output varies from run to run even at temperature 0, so one run is an
+// anecdote: the summary gives the pooled totals and, over the complete repeats,
+// the mean and the range of recall and precision. Every case also belongs to a
+// fixed split, "tune" or "holdout" (a stable hash of its id, about a third are
+// held out): prompts and chains are tuned against "tune" only, and "holdout"
+// is read once at the end. The summary reports both.
+//
 // Only totals reach /healthz (lastBench): no path, title or finding text.
 
 import { runBench, cleanChain } from "./bench.js";
@@ -32,6 +41,9 @@ export const MAX_CASES = 40;
 export const DEFAULT_MAX_USD = 1;
 export const CEILING_USD = 2;
 export const LINE_SLACK = 2;
+export const MAX_REPEATS = 5;
+export const MAX_UNITS = 200;
+const HOLDOUT_EVERY = 3;
 const REQUEST_PATH = "bench/request.json";
 const SUITE_PATH = "bench/suite.json";
 const RUN = "bench:run";
@@ -61,7 +73,7 @@ function readJson(text) {
 export function parseRequest(text) {
   const r = readJson(text);
   if (!r || typeof r !== "object" || typeof r.id !== "string" || !ID.test(r.id)) return null;
-  const out = { id: r.id, verify: r.verify !== false };
+  const out = { id: r.id, verify: r.verify !== false, repeats: 1 };
   if (r.chain !== undefined) {
     out.chain = cleanChain(r.chain);
     if (!out.chain) return null;
@@ -73,6 +85,10 @@ export function parseRequest(text) {
   if (r.escalate_chain !== undefined) {
     out.escalateChain = cleanChain(r.escalate_chain);
     if (!out.escalateChain) return null;
+  }
+  if (r.repeats !== undefined) {
+    if (!Number.isInteger(r.repeats) || r.repeats < 1 || r.repeats > MAX_REPEATS) return null;
+    out.repeats = r.repeats;
   }
   const cap = r.max_usd === undefined ? DEFAULT_MAX_USD : Number(r.max_usd);
   out.maxUsd = Number.isFinite(cap) && cap > 0 ? Math.min(cap, CEILING_USD) : DEFAULT_MAX_USD;
@@ -130,6 +146,37 @@ export function totals(results) {
   return { ...t, recall: ratio(t.found, t.defects), precision: ratio(t.tp, t.shown) };
 }
 
+// A stable split by id, not chosen by anyone who has seen the results: FNV-1a of the id.
+export function splitOf(id) {
+  let h = 0x811c9dc5;
+  for (const ch of String(id)) { h ^= ch.charCodeAt(0); h = Math.imul(h, 0x01000193) >>> 0; }
+  return h % HOLDOUT_EVERY === 0 ? "holdout" : "tune";
+}
+
+const spreadOf = (xs) => {
+  const v = xs.filter((x) => x !== null);
+  if (!v.length) return null;
+  const mean = v.reduce((a, b) => a + b, 0) / v.length;
+  return { mean: Math.round(mean * 1000) / 1000, min: Math.min(...v), max: Math.max(...v), n: v.length };
+};
+
+// Pooled totals plus the repeats and the splits. A repeat counts for the
+// spread only when every one of its cases was scored.
+export function summarise(results, nCases, repeats) {
+  const complete = [];
+  for (let rep = 0; rep < repeats; rep += 1) {
+    const rs = results.filter((r) => r.rep === rep);
+    if (rs.length === nCases && rs.every((r) => r.ok)) complete.push(totals(rs));
+  }
+  const pick = (t) => ({ defects: t.defects, found: t.found, shown: t.shown, tp: t.tp, recall: t.recall, precision: t.precision });
+  return {
+    repeats,
+    completeRepeats: complete.length,
+    ...(complete.length ? { spread: { recall: spreadOf(complete.map((t) => t.recall)), precision: spreadOf(complete.map((t) => t.precision)) } } : {}),
+    splits: { tune: pick(totals(results.filter((r) => r.split === "tune"))), holdout: pick(totals(results.filter((r) => r.split === "holdout"))) },
+  };
+}
+
 const usageOf = (usage = {}) => ({ usd: num(usage.drafting?.usd) + num(usage.verification?.usd), neurons: num(usage.drafting?.neurons) + num(usage.verification?.neurons) });
 
 /**
@@ -152,29 +199,32 @@ export async function benchTick(env, { effects, now = () => Date.now(), sleep, f
   let state = readJson(await env.LEDGER.get(RUN));
   // A run belongs to one request and one suite: if either file changed under the same id, start again.
   const fp = await fingerprint(requestText, suiteText);
-  if (!state || state.id !== request.id || state.fp !== fp) state = { id: request.id, fp, of: cases.length, next: 0, attempts: 0, results: [], startedAt: now() };
+  const units = cases.length * request.repeats;
+  if (units > MAX_UNITS) return { status: "invalid", reason: `${cases.length} cases times ${request.repeats} repeats is over ${MAX_UNITS}` };
+  if (!state || state.id !== request.id || state.fp !== fp) state = { id: request.id, fp, of: units, next: 0, attempts: 0, results: [], startedAt: now() };
   const ceiling = Math.min(request.maxUsd, num(env.BENCH_MAX_USD) > 0 ? num(env.BENCH_MAX_USD) : CEILING_USD);
 
   let stopped = null;
-  for (let n = 0; n < CASES_PER_TICK && state.next < cases.length; n += 1) {
+  for (let n = 0; n < CASES_PER_TICK && state.next < units; n += 1) {
     if (totals(state.results).usd + num(state.spare) >= ceiling) { stopped = "spend cap"; break; }
-    const c = cases[state.next];
+    const c = cases[state.next % cases.length];
+    const rep = Math.floor(state.next / cases.length);
     let result;
     let retry = false;
     try {
       const out = await runBench(env, { title: c.title, body: c.body, files: c.files, verify: request.verify, ...(request.chain ? { chain: request.chain } : {}), ...(request.verifyChain ? { verify_chain: request.verifyChain } : {}), ...(request.escalateChain ? { escalate_chain: request.escalateChain } : {}) }, { now, sleep, fetch: fetchImpl });
       if (out.code === 200 && out.body.status === "benched" && !out.body.verified?.stopped) {
         const shown = out.body.shown ?? [];
-        result = { id: c.id, ok: true, drafter: out.body.drafter, ...scoreCase(c.defects ?? [], shown), ...usageOf(out.body.usage) };
+        result = { id: c.id, rep, split: splitOf(c.id), ok: true, drafter: out.body.drafter, ...scoreCase(c.defects ?? [], shown), ...usageOf(out.body.usage) };
       } else {
         // A stage that stopped (every model out of quota, the verifier cut off) is not a score of
         // zero: the case is tried again at the next tick, and only counted as failed after MAX_ATTEMPTS.
         retry = out.code === 502 || out.code === 503 || Boolean(out.body?.verified?.stopped);
-        result = { id: c.id, ok: false, code: out.body?.verified?.stopped ? "verify-stopped" : out.code, ...usageOf(out.body?.usage) };
+        result = { id: c.id, rep, split: splitOf(c.id), ok: false, code: out.body?.verified?.stopped ? "verify-stopped" : out.code, ...usageOf(out.body?.usage) };
       }
     } catch (e) {
       log("bench case failed", { case: c.id, error: String(e?.message ?? e).slice(0, 120) });
-      result = { id: c.id, ok: false, code: 0 };
+      result = { id: c.id, rep, split: splitOf(c.id), ok: false, code: 0 };
       retry = true;
     }
     if (retry && state.attempts + 1 < MAX_ATTEMPTS) {
@@ -191,10 +241,10 @@ export async function benchTick(env, { effects, now = () => Date.now(), sleep, f
     await env.LEDGER.put(RUN, JSON.stringify(state), { expirationTtl: KEEP_S });
   }
 
-  const finished = state.next >= cases.length;
+  const finished = state.next >= units;
   if (finished || stopped === "spend cap") {
     const t = totals(state.results);
-    const summary = { id: state.id, at: new Date(now()).toISOString(), stopped: stopped ?? null, of: state.of, ...t, usd: Math.round((t.usd + num(state.spare)) * 10_000) / 10_000, incomplete: t.failed > 0 || state.next < state.of };
+    const summary = { id: state.id, at: new Date(now()).toISOString(), stopped: stopped ?? null, of: state.of, ...t, ...summarise(state.results, cases.length, request.repeats), usd: Math.round((t.usd + num(state.spare)) * 10_000) / 10_000, incomplete: t.failed > 0 || state.next < state.of };
     await env.LEDGER.put(LAST, JSON.stringify(summary), { expirationTtl: 30 * 24 * 3600 });
     await env.LEDGER.put(DONE, state.id, { expirationTtl: 30 * 24 * 3600 });
     await env.LEDGER.delete(RUN);
@@ -209,7 +259,7 @@ export async function lastBench(env) {
     const last = readJson(await env.LEDGER.get(LAST));
     const run = readJson(await env.LEDGER.get(RUN));
     if (!last && !run) return null;
-    const keep = (o) => Object.fromEntries(["id", "at", "stopped", "of", "cases", "failed", "defects", "found", "shown", "tp", "fp", "usd", "neurons", "recall", "precision", "incomplete"].filter((k) => o?.[k] !== undefined).map((k) => [k, o[k]]));
+    const keep = (o) => Object.fromEntries(["id", "at", "stopped", "of", "cases", "failed", "defects", "found", "shown", "tp", "fp", "usd", "neurons", "recall", "precision", "incomplete", "repeats", "completeRepeats", "spread", "splits"].filter((k) => o?.[k] !== undefined).map((k) => [k, o[k]]));
     return { ...keep(last), ...(run ? { running: { id: run.id, done: run.next, of: run.of } } : {}) };
   } catch {
     return null;

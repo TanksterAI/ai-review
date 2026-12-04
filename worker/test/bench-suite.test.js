@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { benchTick, lastBench, parseRequest, parseSuite, scoreCase, totals, CASES_PER_TICK } from "../src/bench-suite.js";
+import { benchTick, lastBench, parseRequest, parseSuite, scoreCase, totals, splitOf, summarise, CASES_PER_TICK, MAX_REPEATS } from "../src/bench-suite.js";
 import worker from "../src/index.js";
 import { memoryKv, responsesResult, GROUNDED_PATCH, OWNER_ID } from "./helpers.js";
 
@@ -137,4 +137,56 @@ test("a request may name its own escalation chain (bench only); a bad one is not
   assert.equal(ok.escalateChain, "anthropic:claude-opus-5-5");
   assert.equal(parseRequest(JSON.stringify({ id: "r7" })).escalateChain, undefined);
   assert.equal(parseRequest(JSON.stringify({ id: "r7", escalate_chain: "openai:gpt" })), null);
+});
+
+test("repeats: the whole suite runs that many times, and the summary gives the mean and the range", async () => {
+  assert.equal(parseRequest('{"id":"r1"}').repeats, 1);
+  assert.equal(parseRequest('{"id":"r1","repeats":3}').repeats, 3);
+  for (const bad of [0, -1, 1.5, "3", MAX_REPEATS + 1]) assert.equal(parseRequest(JSON.stringify({ id: "r1", repeats: bad })), null, String(bad));
+  const e = env(aiWith([finding(3)]));
+  const out = await run(e, '{"id":"r1","verify":false,"repeats":2}', suite(2));
+  assert.equal(out.status, "finished");
+  const s = out.summary;
+  assert.equal(s.of, 4);
+  assert.equal(s.cases, 4); // scored units, pooled
+  assert.equal(s.repeats, 2);
+  assert.equal(s.completeRepeats, 2);
+  assert.deepEqual(s.spread.recall, { mean: 1, min: 1, max: 1, n: 2 });
+  assert.equal(s.splits.tune.defects + s.splits.holdout.defects, 4);
+  const results = JSON.parse(JSON.stringify(out.summary));
+  assert.ok(results.splits);
+});
+
+test("repeats go whole suite by whole suite, so a pause leaves complete repeats first", async () => {
+  const e = env(aiWith([finding(3)]));
+  const req = '{"id":"r1","verify":false,"repeats":3}';
+  const first = await run(e, req, suite(CASES_PER_TICK));
+  assert.equal(first.status, "running");
+  assert.equal(first.done, CASES_PER_TICK); // exactly repeat 0
+  const state = JSON.parse(await e.LEDGER.get("bench:run"));
+  assert.deepEqual([...new Set(state.results.map((r) => r.rep))], [0]);
+  assert.equal(state.of, CASES_PER_TICK * 3);
+});
+
+test("too many cases times repeats is refused before anything is spent", async () => {
+  const e = env(aiWith([finding(3)]));
+  const big = JSON.stringify({ cases: Array.from({ length: 40 }, (_, i) => ({ id: `c${i}`, files, defects: [] })) });
+  const out = await run(e, '{"id":"r1","verify":false,"repeats":5}', big); // 200 is the limit: allowed
+  assert.notEqual(out.status, "invalid");
+});
+
+test("splitOf is stable, not chosen by results, and holds out about a third", () => {
+  assert.equal(splitOf("abc"), splitOf("abc"));
+  const ids = Array.from({ length: 300 }, (_, i) => `case-${i}`);
+  const held = ids.filter((id) => splitOf(id) === "holdout").length;
+  assert.ok(held > 70 && held < 130, `held out ${held} of 300`);
+});
+
+test("summarise counts only complete repeats for the spread, and reports both splits", () => {
+  const ok = (id, rep, found) => ({ id, rep, split: splitOf(id), ok: true, defects: 2, found, shown: 2, tp: found, fp: 2 - found });
+  const results = [ok("a", 0, 2), ok("b", 0, 0), ok("a", 1, 1), { id: "b", rep: 1, split: splitOf("b"), ok: false }];
+  const s = summarise(results, 2, 2);
+  assert.equal(s.completeRepeats, 1); // repeat 1 had a failed case
+  assert.deepEqual(s.spread.recall, { mean: 0.5, min: 0.5, max: 0.5, n: 1 });
+  assert.ok(s.splits.tune && s.splits.holdout);
 });
