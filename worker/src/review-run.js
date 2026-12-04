@@ -852,6 +852,7 @@ async function stageDraft(ctx, run, save) {
     if (d.answer) {
       b.status = "drafted";
       b.stalls = 0;
+      b.stallWait = false;
       b.findings = Array.isArray(d.answer.findings) ? d.answer.findings.slice(0, 40) : [];
       b.drafter = { id: d.used.id, kind: d.used.kind, model: d.used.model, label: d.used.label };
       run.drafters[d.used.id] = (run.drafters[d.used.id] ?? 0) + 1;
@@ -862,14 +863,14 @@ async function stageDraft(ctx, run, save) {
       // then each waits longer, and a batch that keeps stalling counts a failed try.
       b.stalls = (b.stalls ?? 0) + 1;
       const backoff = stallBackoffMs(b.stalls);
-      if (backoff) b.waitUntil = ctx.deps.now() + backoff;
+      if (backoff) { b.waitUntil = ctx.deps.now() + backoff; b.stallWait = true; }
       if (b.stalls >= STALLS_PER_TRY) {
         b.stalls = 0;
         if ((b.draftTries = (b.draftTries ?? 0) + 1) >= MAX_TRIES) { b.status = "failed"; b.reason = d.outcomes.at(-1)?.reason ?? "no model could review it in time"; }
       }
     } else {
       const wait = earliestWait(d.outcomes, ctx.deps.now());
-      if (wait) b.waitUntil = wait;
+      if (wait) { b.waitUntil = wait; b.stallWait = false; }
       else if ((b.draftTries = (b.draftTries ?? 0) + 1) >= MAX_TRIES) { b.status = "failed"; b.reason = d.outcomes.at(-1)?.reason ?? "no model could review it"; }
     }
     await ctx.storage.put(batchKey(run.id, i), b);
@@ -898,11 +899,18 @@ async function next(ctx, run, save, batches, at, nextStage) {
   // reviewed yet: the gate passes and the finished review replaces this status.
   // Once some files are reviewed it stays pending, so a PR is never merged
   // with files unreviewed because the providers ran out.
-  const delayed = `Review delayed: waiting for a model provider to reset at ${new Date(run.waitUntil).toISOString().slice(11, 16)} UTC; ${cov.covered} of ${cov.reviewable} files reviewed so far.`;
+  // A wait after a model stall (failures that are not a quota reset) is never neutral: the
+  // run is not out of quota, so the gate stays pending until something is reviewed.
+  const stalled = left.some((b) => b.stallWait && b.waitUntil > now);
+  const at_ = new Date(run.waitUntil).toISOString().slice(11, 16);
+  const delayed = stalled
+    ? `Review delayed: a model did not answer in time; trying again at ${at_} UTC; ${cov.covered} of ${cov.reviewable} files reviewed so far.`
+    : `Review delayed: waiting for a model provider to reset at ${at_} UTC; ${cov.covered} of ${cov.reviewable} files reviewed so far.`;
+  const neutral = done.size === 0 && !stalled;
   // Held until a non-success write lands, so a failed write cannot clear it.
-  if (done.size === 0) run.heldSuccess = true;
-  await status(ctx, run, done.size > 0 ? "pending" : "success", delayed);
-  if (done.size > 0 && run.lastStatusOk) run.heldSuccess = false;
+  if (neutral) run.heldSuccess = true;
+  await status(ctx, run, neutral ? "success" : "pending", delayed);
+  if (!neutral && run.lastStatusOk) run.heldSuccess = false;
   await save(run);
   return run.waitUntil;
 }

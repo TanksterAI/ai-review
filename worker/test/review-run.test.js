@@ -1418,6 +1418,27 @@ test("a step that cannot make progress never re-fires at once: the loop of 4 Dec
   assert.notEqual(github.statuses.at(-1).state, "success");
 });
 
+test("a wait after a model stall keeps the status pending, never a neutral success", async () => {
+  const names = Array.from({ length: 10 }, (_, i) => `gemini-y${i}`);
+  const many = Array.from({ length: 120 }, (_, i) => file(`src/g${i}.js`, added(80, `t${i}_`)));
+  const github = fakeGithub({ files: many });
+  const models = fakeModels({ gemini: Object.fromEntries(names.map((n) => [n, () => reply(503, { error: { message: "overloaded" } })])) });
+  const s = setup({ github, models, env: { DRAFT_CHAIN: names.map((n) => `gemini:${n}`).join(","), VERIFY_FALLBACK: "" } });
+  await startRun(s.storage, s.job, s.getNow());
+  let waited = false;
+  for (let i = 0; i < 300; i++) {
+    const at = await stepRun(s.ctx, s.job.id);
+    if (at === null) break;
+    if (at > s.getNow() + 1) {
+      waited = true;
+      const last = github.statuses.at(-1);
+      if (last?.description?.startsWith("Review delayed")) assert.notEqual(last.state, "success", `a stall wait wrote a neutral success: ${last.description}`);
+      s.setNow(at);
+    }
+  }
+  assert.ok(waited, "the run never backed off");
+});
+
 test("stall back-off: none for the first steps, then 5 s doubling to 5 min; a try is counted every STALLS_PER_TRY", () => {
   for (let n = 1; n <= STALLS_AT_ONCE; n++) assert.equal(stallBackoffMs(n), 0);
   assert.equal(stallBackoffMs(STALLS_AT_ONCE + 1), 5_000);
