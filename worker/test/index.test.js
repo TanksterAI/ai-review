@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import worker, { handleReview, placeComments } from "../src/index.js";
+import worker, { handleReview, isKvDailyLimit, placeComments } from "../src/index.js";
 import { parseFindingsBlock } from "../src/review.js";
 import { askedFindings, testSleep, makeSigner, claimsAt, staticJwks, memoryKv, responsesResult, PATCH, GROUNDED_PATCH, AUDIENCE, OWNER_ID, WORKFLOW_REFS } from "./helpers.js";
 
@@ -669,4 +669,50 @@ test("/mcp is routed to the MCP handler: no token is a 401, and nothing else on 
   const worker = (await import("../src/index.js")).default;
   const res = await worker.fetch(new Request("https://w/mcp", { method: "POST", body: "{}" }), { SETUP: { get: async () => null } });
   assert.equal(res.status, 401);
+});
+
+test("healthz says so when the daily KV limit is used up, instead of failing with a bare error", async () => {
+  const e = env(aiReturning(answer));
+  const limit = async () => { throw new Error("KV get() limit exceeded for the day."); };
+  e.LEDGER = { get: limit, put: limit, list: limit, delete: limit };
+  const res = await worker.fetch(new Request("https://x/healthz"), e);
+  const body = await res.json();
+  assert.equal(res.status, 503);
+  assert.equal(body.ok, false);
+  assert.equal(body.degraded, "kv_daily_limit");
+  assert.match(body.resets_at, /T00:00:00\.000Z$/);
+  assert.equal(body.budget.cap, 6000);
+});
+
+test("healthz answers 503 however late in its reads the daily KV limit is hit, never 200 with a hole", async () => {
+  let sawLimit = false;
+  let sawOk = false;
+  for (let allowed = 0; allowed < 12; allowed++) {
+    const e = env(aiReturning(answer));
+    const real = e.LEDGER;
+    let n = 0, hit = false;
+    const limited = (op) => async (...a) => {
+      if (n++ >= allowed) { hit = true; throw new Error(`KV ${op}() limit exceeded for the day.`); }
+      return real[op](...a);
+    };
+    e.LEDGER = { get: limited("get"), put: limited("put"), list: limited("list"), delete: limited("delete") };
+    const res = await worker.fetch(new Request("https://x/healthz"), e);
+    if (hit) { sawLimit = true; assert.equal(res.status, 503, `limit hit after ${allowed} reads must be a 503`); }
+    else { sawOk = true; assert.equal(res.status, 200); }
+  }
+  assert.ok(sawLimit && sawOk, "the loop covered both outcomes");
+});
+
+test("healthz still throws any other error, so it is reported", async () => {
+  const e = env(aiReturning(answer));
+  const boom = async () => { throw new Error("something else broke"); };
+  e.LEDGER = { get: boom, put: boom, list: boom, delete: boom };
+  await assert.rejects(worker.fetch(new Request("https://x/healthz"), e, { waitUntil() {} }), /something else broke/);
+});
+
+test("isKvDailyLimit matches Cloudflare's daily-limit errors only", () => {
+  for (const op of ["get", "put", "delete", "list"]) assert.equal(isKvDailyLimit(new Error(`KV ${op}() limit exceeded for the day.`)), true);
+  assert.equal(isKvDailyLimit(new Error("KV get() limit exceeded for the minute.")), false);
+  assert.equal(isKvDailyLimit(new Error("Network connection lost")), false);
+  assert.equal(isKvDailyLimit(null), false);
 });
