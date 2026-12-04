@@ -512,7 +512,8 @@ test("with the collaborators list, 1,000 writers' resolves need no per-person ch
 test("every decision reads the list afresh: someone no longer listed (access revoked) is an outsider at once", async () => {
   const m = await make({ threads: [{ ...thread("t1", true), resolvedBy: "Writer-1" }] });
   let people = ["writer-1"];
-  const lim = limited(m, { writers: () => true, people });
+  // GitHub's own answer follows the same access: revoked, it says no too.
+  const lim = limited(m, { writers: (l) => people.includes(String(l).toLowerCase()), people });
   await m.obj.outbox({ type: "decide" });
   await run(m, lim, 3);
   assert.equal(approvals(m.calls).length, 1, "a writer (logins compared without case)");
@@ -524,7 +525,8 @@ test("every decision reads the list afresh: someone no longer listed (access rev
   await run(m, lim, 3);
   assert.equal(lim.listed.calls, 2);
   assert.equal(approvals(m.calls).length, 1, "not approved again");
-  assert.equal(lim.checked.filter((l) => l !== "rishitank").length, 0, "no per-person check needed");
+  // Not on the list any more: their own permission check confirms it.
+  assert.deepEqual(lim.checked.filter((l) => l !== "rishitank"), ["Writer-1"], "checked on their own, once");
 });
 
 test("a kept list belongs to its own decision, lasts two hours at most, outlives a throw, and goes when the decision is given up", async () => {
@@ -632,11 +634,11 @@ test("a withdrawal waits one alarm for the list rather than guess: no needless c
 
   // CodeRabbit's sequence: 999 writers' resolves then the reopened thread
   // resolved again by an outsider, twenty pages, alarms 40 seconds apart:
-  // withdrawn by the second alarm, no per-person checks.
+  // withdrawn by the second alarm, after one per-person check (the outsider's).
   const all = [...writersOf(999), "outsider"];
   const w = await make({ threads: resolvedBy(all), decision: { state: "APPROVED", commitId: HEAD, id: 7, approvedIds: [7] } });
   // The outsider is no collaborator: 999 listed, a whole list.
-  const lw = limited(w, { writers: () => true, threadPages: 20, people: writersOf(999) });
+  const lw = limited(w, { writers: (l) => l !== "outsider", threadPages: 20, people: writersOf(999) });
   let gone = false;
   w.fx.dismissReview = async () => { gone = true; return true; };
   const wpost = w.fx.postReview;
@@ -644,7 +646,7 @@ test("a withdrawal waits one alarm for the list rather than guess: no needless c
   await w.obj.outbox({ type: "decide", reopened: true });
   await run(w, lw, 2, 40_000);
   assert.ok(gone, "withdrawn by the second alarm");
-  assert.equal(lw.checked.length, 0);
+  assert.deepEqual(lw.checked, ["outsider"]);
 });
 
 test("a withdrawal reads the list once: alarms two hours apart never hold it again, it withdraws", async () => {
@@ -2149,11 +2151,11 @@ test("a withheld approval logs, thread by thread, why it is open and how the res
       open: [{ thread: 102, why: "unresolved", resolvedBy: null }],
     });
 
-    // A complete collaborators list that does not name the resolver: by the list.
+    // Not on the list, and their own permission check says no.
     const n = await make({ threads: [{ ...thread("t1", true), resolvedBy: "someone-else", commentId: 101 }] });
-    await go(n, limited(n, { writers: () => true, people: ["rishitank"] }));
-    assert.equal(approvals(n.calls).length, 0, "a complete list that does not name them is final");
-    assert.deepEqual(withheld().at(-1).open, [{ thread: 101, why: "resolver_not_writer", resolvedBy: "someone-else", judgedBy: "list" }]);
+    await go(n, limited(n, { writers: (l) => l === "rishitank", people: ["rishitank"] }));
+    assert.equal(approvals(n.calls).length, 0);
+    assert.deepEqual(withheld().at(-1).open, [{ thread: 101, why: "resolver_not_writer", resolvedBy: "someone-else", judgedBy: "check" }]);
 
     // The list refused: their own permission check says no.
     const c = await make({ threads: [{ ...thread("t1", true), resolvedBy: "someone-else", commentId: 101 }] });
@@ -2206,4 +2208,56 @@ test("a withdrawal with no room to check a resolver logs them as unchecked", asy
   } finally {
     console.log = real;
   }
+});
+
+test("a writer the collaborators list leaves out is still a writer: their own permission check decides", async () => {
+  // Seen live on TanksterAI/.github #38: the review's per-person check found
+  // the resolver (the repository's owner) a writer, while the decision's
+  // complete list did not name them, so approval stayed withheld after every
+  // fix. GitHub's own permission check is the answer; the list only saves
+  // checks for those it names.
+  const m = await make({ threads: [{ ...thread("t1", true), resolvedBy: "rishitank", commentId: 101 }] });
+  const lim = limited(m, { writers: (login) => login === "rishitank", people: ["someone-else"] });
+  await m.obj.outbox({ type: "decide" });
+  await run(m, lim, 3);
+  assert.deepEqual(lim.checked, ["rishitank"], "checked on their own, once");
+  assert.equal(approvals(m.calls).length, 1, "approved");
+});
+
+test("a complete list that leaves out resolvers: each is checked on their own, within 45 requests an alarm, and the decision ends approved", async () => {
+  // 999 named on a complete list and 15 it leaves out, all writers by
+  // GitHub's per-person answer, twenty pages of threads.
+  const named = writersOf(999);
+  const left = writersOf(15, "unlisted");
+  const m = await make({ threads: resolvedBy([...named, ...left]) });
+  const lim = limited(m, { writers: () => true, threadPages: 20, people: named });
+  await m.obj.outbox({ type: "decide" });
+  await run(m, lim, 40, 40_000);
+  assert.equal(approvals(m.calls).length, 1, "approved");
+  assert.deepEqual([...lim.checked].sort(), [...left].sort(), "only those it leaves out are checked, once each");
+  assert.ok(lim.peak.v <= 45, `a decision spends at most 45 of an alarm's 50: ${lim.peak.v}`);
+});
+
+test("a withdrawal is not lost to a failing permission check: the resolver counts as an outsider and an ordinary decision follows", async () => {
+  const m = await make({ threads: [{ ...thread("t1", true), resolvedBy: "unlisted-1", commentId: 101 }], decision: { state: "APPROVED", commitId: HEAD, id: 7, approvedIds: [7] } });
+  const lim = limited(m, { writers: () => true, people: ["rishitank"] });
+  m.fx.canWrite = async () => { const e = new Error("rate limited"); e.status = 403; throw e; };
+  let withdrawn = false;
+  m.fx.dismissReview = async () => { withdrawn = true; m.w.decision = { state: "DISMISSED", commitId: HEAD, id: 7, approvedIds: [] }; return true; };
+  const post = m.fx.postReview;
+  m.fx.postReview = async (...a) => { if (a[2]?.event === "REQUEST_CHANGES") withdrawn = true; return post(...a); };
+  await m.obj.outbox({ type: "decide", reopened: true });
+  await step(m, lim, NOW + 1000);
+  assert.equal(lim.checked.length, 0, "the failing check answered nothing");
+  assert.ok(((await m.storage.get("outbox")) ?? []).some((x) => x.type === "decide" && !x.reopened), "an ordinary decision queued to check again");
+  await step(m, lim, NOW + 2000);
+  assert.ok(withdrawn, "withdrawn, not retried until dropped");
+
+  // An approval rethrows instead: never approved on an unchecked answer.
+  const a = await make({ threads: [{ ...thread("t1", true), resolvedBy: "unlisted-1", commentId: 101 }] });
+  const la = limited(a, { writers: () => true, people: ["rishitank"] });
+  a.fx.canWrite = async () => { const e = new Error("server error"); e.status = 502; throw e; };
+  await a.obj.outbox({ type: "decide" });
+  await run(a, la, 3).catch(() => {}); // the check's error is retried by the outbox
+  assert.equal(approvals(a.calls).length, 0, "not approved");
 });

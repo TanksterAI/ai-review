@@ -1393,8 +1393,9 @@ export class PrState {
       const seq0 = (await this.ctx.storage.get("reopenSeq")) ?? 0;
       open = [];
       // Everyone with write access, read afresh by each decision (one page
-      // for up to 100 collaborators): a resolver it names is a writer, and
-      // one a whole list does not name is not. When the reviews no longer fit
+      // for up to 100 collaborators): a resolver it names is a writer; one it
+      // does not name is checked on their own (the list can leave out people
+      // GitHub counts as writers). When the reviews no longer fit
       // after reading it, the decision keeps it (for itself alone, two hours
       // at most) and is held: the next alarm goes on with it.
       let listed = null;
@@ -1446,8 +1447,12 @@ export class PrState {
           // must still fit after it: held otherwise.
           if (room() < REVIEW_READ) { short = true; return false; }
         }
+        // Named on the list: a writer, with no check. Not named, even on a
+        // complete list: their own permission check decides. The list the
+        // App's token can read can leave out people GitHub counts as writers
+        // (seen live: the repository owner), and the review stage asks the
+        // per-person check, so the decision must not answer differently.
         if (listed && listed.logins.has(String(login).toLowerCase())) return true;
-        if (listed?.complete) return false;
         // Own answers only: a login such as "constructor" must never read an
         // object's inherited member as an answer.
         if (Object.hasOwn(rec.checked, login)) return rec.checked[login] === true;
@@ -1461,18 +1466,27 @@ export class PrState {
           else short = true;
           return false;
         }
-        rec.checked[login] = Boolean(await fx.canWrite(key.repo, login));
+        let can;
+        try {
+          can = Boolean(await fx.canWrite(key.repo, login));
+        } catch (e) {
+          // A withdrawal must not be lost to a failing check (a rate limit, a
+          // 5xx): retried and dropped after five attempts, it would leave the
+          // approval standing. It counts the resolver as an outsider, its safe
+          // side, without keeping that answer, and queues an ordinary decision
+          // to check again. An approval rethrows: held and retried is its own
+          // safe side.
+          if (!item.reopened) throw e;
+          guessed = true;
+          return false;
+        }
+        rec.checked[login] = can;
         await save();
-        return rec.checked[login];
+        return can;
       };
-      // How isWriter came to say no, for the log: a complete collaborators
-      // list that does not name them, their own permission check, or no room
-      // to check (counted as an outsider).
-      const whyNot = (login) => {
-        if (listed?.complete && !listed.logins.has(String(login).toLowerCase())) return "list";
-        if (rec && Object.hasOwn(rec.checked, login)) return "check";
-        return "unchecked";
-      };
+      // How isWriter came to say no, for the log: their own permission
+      // check, or no room to check (counted as an outsider).
+      const whyNot = (login) => (rec && Object.hasOwn(rec.checked, login) ? "check" : "unchecked");
       // A thread resolved by someone without write access counts as open,
       // unless a review since found it fixed, or a writer's resolve/approve
       // vouched for it (both recorded in ACCEPTED).

@@ -126,9 +126,10 @@ export function createEffects(env, deps = {}) {
       }
     },
 
-    // Everyone with write access to the repository (organization owners and
-    // members through teams included), from the collaborators list: 100 a
-    // page, ten pages at most. complete is false when ten full pages were
+    // People with write access to the repository, from the collaborators
+    // list the App's token can read: 100 a page, ten pages at most. It can
+    // leave out people GitHub counts as writers (seen: an organization owner),
+    // so it only saves per-person checks for those it names. complete is false when ten full pages were
     // read (there may be more). Logins in lower case (GitHub's ignore case).
     async writers(repoFull) {
       const name = nameOf(repoFull);
