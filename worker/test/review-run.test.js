@@ -1391,3 +1391,25 @@ test("a drafter the nightly evaluation demoted drafts after the other free model
   await runAll(s);
   assert.equal(s.github.posted.length, 1);
 });
+
+test("a step that cannot make progress never re-fires at once: the loop of 4 Dec 2026 (every model failing transiently, a long chain, many batches)", async () => {
+  const names = Array.from({ length: 10 }, (_, i) => `gemini-x${i}`);
+  const many = Array.from({ length: 120 }, (_, i) => file(`src/f${i}.js`, added(80, `s${i}_`)));
+  const github = fakeGithub({ files: many });
+  // Every model answers 503: not out of quota, so nothing is marked exhausted and nothing waits.
+  const models = fakeModels({ gemini: Object.fromEntries(names.map((n) => [n, () => reply(503, { error: { message: "overloaded" } })])) });
+  const s = setup({ github, models, env: { DRAFT_CHAIN: names.map((n) => `gemini:${n}`).join(","), VERIFY_FALLBACK: "" } });
+  await startRun(s.storage, s.job, s.getNow());
+  let immediate = 0;
+  let steps = 0;
+  const kvBefore = s.env.LEDGER.ops;
+  for (; steps < 300; steps++) {
+    const at = await stepRun(s.ctx, s.job.id);
+    if (at === null) break;
+    // A step that wants to run again at once, 40 times in a row with no batch settled, is a loop.
+    if (at <= s.getNow() + 1) immediate++;
+    else { immediate = 0; s.setNow(at); }
+    assert.ok(immediate < 40, `the run asked to be stepped again at once ${immediate} times in a row (${s.env.LEDGER.ops - kvBefore} KV operations so far)`);
+  }
+  assert.ok(steps < 300, "the run never ended");
+});

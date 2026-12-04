@@ -789,6 +789,12 @@ export function rotatedChain(chain, i, demoted = []) {
   return [...free.slice(k), ...free.slice(0, k), ...slow, ...paid];
 }
 
+// Steps that may end with no answer and no wait before one counts as a failed try, and how long a
+// stalled batch waits before its next step: none for the first STALLS_AT_ONCE, then 5 s doubling to 5 min.
+export const STALLS_PER_TRY = 12;
+const STALLS_AT_ONCE = 2;
+export const stallBackoffMs = (stalls) => (stalls <= STALLS_AT_ONCE ? 0 : Math.min(300_000, 5_000 * 2 ** (stalls - STALLS_AT_ONCE - 1)));
+
 const earliestWait = (outcomes, now) => {
   const waiting = outcomes.filter((o) => o.kind === "deferred" || (o.kind === "unavailable" && o.resetAt));
   if (!waiting.length) return null;
@@ -845,11 +851,22 @@ async function stageDraft(ctx, run, save) {
     run.spend.usd += d.usd;
     if (d.answer) {
       b.status = "drafted";
+      b.stalls = 0;
       b.findings = Array.isArray(d.answer.findings) ? d.answer.findings.slice(0, 40) : [];
       b.drafter = { id: d.used.id, kind: d.used.kind, model: d.used.model, label: d.used.label };
       run.drafters[d.used.id] = (run.drafters[d.used.id] ?? 0) + 1;
     } else if (d.outOfStep || d.late || d.timedOut) {
-      // Carried on in the next step.
+      // Carried on in the next step, but never for ever: a step that ends with no answer and no
+      // wait (every model failing without being out of quota, and too few subrequests left to try
+      // the next one) would otherwise be run again at once, for ever. The first few go on at once,
+      // then each waits longer, and a batch that keeps stalling counts a failed try.
+      b.stalls = (b.stalls ?? 0) + 1;
+      const backoff = stallBackoffMs(b.stalls);
+      if (backoff) b.waitUntil = ctx.deps.now() + backoff;
+      if (b.stalls >= STALLS_PER_TRY) {
+        b.stalls = 0;
+        if ((b.draftTries = (b.draftTries ?? 0) + 1) >= MAX_TRIES) { b.status = "failed"; b.reason = d.outcomes.at(-1)?.reason ?? "no model could review it in time"; }
+      }
     } else {
       const wait = earliestWait(d.outcomes, ctx.deps.now());
       if (wait) b.waitUntil = wait;
