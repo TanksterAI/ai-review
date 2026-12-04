@@ -29,6 +29,7 @@ import { countSubrequests, STEP_SUBREQUESTS } from "./review-run.js";
 import { buildPrompt, classifyFindings } from "./review.js";
 import { applyVerdicts, verifyFindings } from "./verify.js";
 import { config } from "./config.js";
+import { isKvDailyLimit } from "./kv-limit.js";
 import { buildPairs, caseRev, demotedDrafters, freeEscalation, idOf, isPaidDay, newFailures, planNight, preparedFor, scoreCell, summarise, validateCase } from "./eval-core.js";
 
 // The UTC hour at which the benchmark's cron (53 * * * *) also starts a run: 01:53, just after the
@@ -364,7 +365,9 @@ export async function evalHealth(kv) {
       at: new Date(s.at).toISOString(), gate: s.gate, min_judged: s.minJudged, cases: s.cases, demoted: s.demoted ?? [],
       pairs: s.pairs.map((p) => ({ pair: p.pair, status: p.status, precision: p.precision, recall: p.recall === null ? null : Number(p.recall.toFixed(3)), judged: p.judged })),
     };
-  } catch {
+  } catch (e) {
+    // The daily KV limit is the route's to report (503), not a missing value.
+    if (isKvDailyLimit(e)) throw e;
     return null;
   }
 }

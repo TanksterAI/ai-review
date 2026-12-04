@@ -41,6 +41,7 @@ import { handleMcp } from "./mcp.js";
 import { handleBench } from "./bench.js";
 import { appConfig, handleSetupCallback, handleSetupStart } from "./setup.js";
 import { report } from "./report.js";
+import { isKvDailyLimit } from "./kv-limit.js";
 import { lastSweep, sweep } from "./sweep.js";
 import { BENCH_CRON, benchTick, lastBench } from "./bench-suite.js";
 import { EVAL_HOUR_UTC, evalHealth, startEval } from "./eval-run.js";
@@ -510,10 +511,7 @@ export default {
   },
 };
 
-// Whether an error is Cloudflare's "daily KV limit reached" (free plan; "KV get() limit exceeded for the day.").
-export function isKvDailyLimit(e) {
-  return /^KV (get|put|delete|list)\(\) limit exceeded for the day/i.test(String(e?.message ?? ""));
-}
+export { isKvDailyLimit };
 
 async function health(env) {
   const cfg = config(env);

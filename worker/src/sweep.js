@@ -17,6 +17,7 @@
 // /healthz.
 
 import { prKey } from "./webhook.js";
+import { isKvDailyLimit } from "./kv-limit.js";
 
 export const REPOS_PER_TICK = 30;
 export const MAX_REPLAYS = 10;
@@ -192,7 +193,9 @@ export async function lastSweep(env) {
     if (!raw) return null;
     const s = JSON.parse(raw);
     return { at: s.at, repos: s.repos, prs: s.prs, replayed: s.replayed?.length ?? 0, skipped: s.skipped, errors: s.errors?.length ?? 0, complete: Boolean(s.complete) };
-  } catch {
+  } catch (e) {
+    // The daily KV limit is the route's to report (503), not a missing value.
+    if (isKvDailyLimit(e)) throw e;
     return null;
   }
 }

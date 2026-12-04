@@ -684,6 +684,25 @@ test("healthz says so when the daily KV limit is used up, instead of failing wit
   assert.equal(body.budget.cap, 6000);
 });
 
+test("healthz answers 503 however late in its reads the daily KV limit is hit, never 200 with a hole", async () => {
+  let sawLimit = false;
+  let sawOk = false;
+  for (let allowed = 0; allowed < 12; allowed++) {
+    const e = env(aiReturning(answer));
+    const real = e.LEDGER;
+    let n = 0, hit = false;
+    const limited = (op) => async (...a) => {
+      if (n++ >= allowed) { hit = true; throw new Error(`KV ${op}() limit exceeded for the day.`); }
+      return real[op](...a);
+    };
+    e.LEDGER = { get: limited("get"), put: limited("put"), list: limited("list"), delete: limited("delete") };
+    const res = await worker.fetch(new Request("https://x/healthz"), e);
+    if (hit) { sawLimit = true; assert.equal(res.status, 503, `limit hit after ${allowed} reads must be a 503`); }
+    else { sawOk = true; assert.equal(res.status, 200); }
+  }
+  assert.ok(sawLimit && sawOk, "the loop covered both outcomes");
+});
+
 test("healthz still throws any other error, so it is reported", async () => {
   const e = env(aiReturning(answer));
   const boom = async () => { throw new Error("something else broke"); };

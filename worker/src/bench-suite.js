@@ -24,6 +24,7 @@
 // Only totals reach /healthz (lastBench): no path, title or finding text.
 
 import { runBench, cleanChain } from "./bench.js";
+import { isKvDailyLimit } from "./kv-limit.js";
 
 // The cron that runs it (wrangler.jsonc), apart from the sweep's own.
 export const BENCH_CRON = "53 * * * *";
@@ -211,7 +212,9 @@ export async function lastBench(env) {
     if (!last && !run) return null;
     const keep = (o) => Object.fromEntries(["id", "at", "stopped", "of", "cases", "failed", "defects", "found", "shown", "tp", "fp", "usd", "neurons", "recall", "precision", "incomplete"].filter((k) => o?.[k] !== undefined).map((k) => [k, o[k]]));
     return { ...keep(last), ...(run ? { running: { id: run.id, done: run.next, of: run.of } } : {}) };
-  } catch {
+  } catch (e) {
+    // The daily KV limit is the route's to report (503), not a missing value.
+    if (isKvDailyLimit(e)) throw e;
     return null;
   }
 }
