@@ -28,7 +28,8 @@ const req = (b, token = "tok", method = "POST") => new Request("https://x/v1/ben
 test("cleanChain accepts known providers and plain model ids only", () => {
   assert.equal(cleanChain("anthropic:claude-haiku-5-5, gemini:gemini-3.5-flash-lite"), "anthropic:claude-haiku-5-5,gemini:gemini-3.5-flash-lite");
   assert.equal(cleanChain("workers-ai:@cf/openai/gpt-oss-120b"), "workers-ai:@cf/openai/gpt-oss-120b");
-  assert.equal(cleanChain("anthropic:claude-opus-5-5"), null); // no listed price, would be costed as Sonnet
+  assert.equal(cleanChain("anthropic:claude-opus-5-5"), "anthropic:claude-opus-5-5");
+  assert.equal(cleanChain("anthropic:claude-fable-5-2"), null); // no listed price, would be costed below its real rate
   assert.equal(cleanChain("workers-ai:@cf/qwen/qwen2.5-coder-32b-instruct"), null); // no neuron rate, would be costed at the fallback
   for (const bad of ["", "openai:gpt", "anthropic:", "anthropic:a b", "anthropic:x;y", "anthropic:a,,", 5, null, Array(9).fill("gemini:g").join(",")]) assert.equal(cleanChain(bad), null, String(bad));
 });
@@ -67,6 +68,7 @@ test("only POST, and bad bodies and chains are refused", async () => {
   assert.equal((await handleBench(req({ files: [] }), env(a), deps())).status, 400);
   assert.equal((await handleBench(req({ ...body, chain: "evil:model" }), env(a), deps())).status, 400);
   assert.equal((await handleBench(req({ ...body, verify_chain: "x" }), env(a), deps())).status, 400);
+  assert.equal((await handleBench(req({ ...body, escalate_chain: "x" }), env(a), deps())).status, 400);
   const notJson = new Request("https://x/v1/bench", { method: "POST", headers: { authorization: "Bearer tok" }, body: "nope" });
   assert.equal((await handleBench(notJson, env(a), deps())).status, 400);
   assert.equal(a.calls.length, 0);

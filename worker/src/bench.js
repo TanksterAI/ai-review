@@ -18,7 +18,7 @@
 // Run them one at a time.
 //
 //   body: {files: [{filename, status, patch, additions, deletions}], title?, body?,
-//          chain?: "kind:model,kind:model", verify_chain?: "kind:model", verify?: false}
+//          chain?: "kind:model,kind:model", verify_chain?: "kind:model", escalate_chain?: "kind:model", verify?: false}
 //   200 {status: "benched", drafted, grounded, verified?, shown, usage}
 
 import { buildPrompt, classifyFindings, prepareFiles } from "./review.js";
@@ -134,7 +134,9 @@ export async function runBench(env, input, deps = {}) {
   if (input.chain !== undefined && !chainText) return res(400, { status: "rejected", reason: "chain must be kind:model entries (anthropic, gemini or workers-ai), at most 8" });
   const verifyText = input.verify_chain === undefined ? null : cleanChain(input.verify_chain);
   if (input.verify_chain !== undefined && !verifyText) return res(400, { status: "rejected", reason: "verify_chain must be kind:model entries" });
-  const benchEnv = { ...env, ...(chainText ? { DRAFT_CHAIN: chainText } : {}), ...(verifyText ? { VERIFY_CHAIN: verifyText } : {}) };
+  const escalateText = input.escalate_chain === undefined ? null : cleanChain(input.escalate_chain);
+  if (input.escalate_chain !== undefined && !escalateText) return res(400, { status: "rejected", reason: "escalate_chain must be kind:model entries" });
+  const benchEnv = { ...env, ...(chainText ? { DRAFT_CHAIN: chainText } : {}), ...(verifyText ? { VERIFY_CHAIN: verifyText } : {}), ...(escalateText ? { ESCALATE_CHAIN: escalateText } : {}) };
 
   const prepared = prepareFiles(input.files, { maxChars: cfg.maxChars });
   if (prepared.included.length === 0) return res(200, { status: "skipped", reason: "no reviewable text changes", omitted: prepared.omitted });
