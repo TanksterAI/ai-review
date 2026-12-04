@@ -521,3 +521,41 @@ test("runBench: the benched answer carries what preparation left out or cut", as
   assert.ok(r.body.prepared.truncated.includes("big.js"), JSON.stringify(r.body.prepared));
   assert.ok(r.body.prepared.omitted.some((o) => o.path === "package-lock.json"));
 });
+
+// ---- independent review of a4f3014 ----
+
+test("parseUnifiedDiff: a crafted 60,000-character header parses in linear time (positive control: its name is still found)", () => {
+  const evil = "diff --git a/x" + " b/x".repeat(15_000) + "\n@@ -1 +1 @@\n-a\n+b";
+  const t0 = performance.now();
+  const files = parseUnifiedDiff(evil);
+  const ms = performance.now() - t0;
+  assert.ok(ms < 40, `${ms.toFixed(1)} ms`);
+  assert.equal(files.length, 1);
+});
+
+test("parseUnifiedDiff: context needs room on both sides; a trailer is never counted as an omitted change", () => {
+  // Old side used up by "-x": the context line " c" cannot fit, so the hunk ends there.
+  const files = parseUnifiedDiff(["diff --git a/a.js b/a.js", "--- a/a.js", "+++ b/a.js", "@@ -1 +1,2 @@", "-x", " c", "+y"].join("\n"));
+  assert.ok(!files[0].patch.includes(" c"), files[0].patch);
+  // A format-patch trailer right after a change, with the new side still open, is not a change.
+  const fp = parseUnifiedDiff(["diff --git a/a.js b/a.js", "--- a/a.js", "+++ b/a.js", "@@ -1 +1,2 @@", "-x", "+y", "-- ", "2.47.0"].join("\n"));
+  assert.equal(fp.linesOmitted, 0);
+  // Positive control: an excess deletion is counted.
+  assert.equal(parseUnifiedDiff(["diff --git a/a.js b/a.js", "--- a/a.js", "+++ b/a.js", "@@ -1 +1,2 @@", "-x", "-z", "+y"].join("\n")).linesOmitted, 1);
+});
+
+test("parseUnifiedDiff: a no-newline marker after an omitted change is dropped with it (positive control: after a kept one it stays)", () => {
+  const dropped = parseUnifiedDiff(["diff --git a/a.js b/a.js", "--- a/a.js", "+++ b/a.js", "@@ -1 +1 @@", "-x", "-extra", "\\ No newline at end of file", "+y"].join("\n"));
+  assert.ok(!dropped[0].patch.includes("No newline"), dropped[0].patch);
+  const kept = parseUnifiedDiff(["diff --git a/a.js b/a.js", "--- a/a.js", "+++ b/a.js", "@@ -1 +1 @@", "-x", "\\ No newline at end of file", "+y"].join("\n"));
+  assert.ok(kept[0].patch.includes("No newline"));
+});
+
+test("parseUnifiedDiff: with --no-prefix, a path that looks prefixed is read as the same path twice", () => {
+  assert.equal(parseUnifiedDiff(["diff --git a/x b/y a/x b/y", "@@ -1 +1 @@", "-a", "+b"].join("\n"))[0].filename, "a/x b/y");
+});
+
+test("parseUnifiedDiff: bidi and invisible format characters are stripped from paths", () => {
+  const name = parseUnifiedDiff(`diff --git a/ev${String.fromCodePoint(0x202e)}il.js b/ev${String.fromCodePoint(0x202e)}il.js\n@@ -1 +1 @@\n-a\n+b`)[0].filename;
+  assert.equal(name, "evil.js");
+});

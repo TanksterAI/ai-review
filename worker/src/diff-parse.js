@@ -4,7 +4,8 @@
 // from its first "@@" line, as GitHub's API does.
 
 const MAX_FILES = 50;
-const clean = (s) => String(s).replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 200);
+// Control, bidi and invisible format characters are stripped: a path is shown to people and models.
+const clean = (s) => String(s).replace(/[\u0000-\u001f\u007f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g, "").slice(0, 200);
 const unquote = (p) => String(p).replace(/^"|"$/g, "");
 
 // The prefixes git writes on the two sides of a diff: a/ b/ by default, and
@@ -23,23 +24,37 @@ function pairName(from, to) {
 // prefix is stripped when it is one git writes on that side.
 const oneSide = (p, set) => { const q = unquote(p); return q[1] === "/" && set.has(q[0]) ? q.slice(2) : q; };
 // "diff --git X Y": the prefixed form, or (with --no-prefix) the same path twice.
-// A path may itself contain " b/" (a file named "x b/y.js"), so every space is
-// tried: a split whose two sides name the same file wins; otherwise the first
-// prefixed split (a rename, which its "rename to" line then names exactly).
+// A path may itself contain " b/" (a file named "x b/y.js"), so the separator
+// is found in linear time (a header is up to the diff's whole size, and a
+// Worker has 10 ms of CPU):
+// 1. a split whose two sides name the same file: both halves are equally long,
+//    so it can only sit at the middle (one off when one side alone is quoted);
+// 2. with --no-prefix, the same path written twice;
+// 3. the first prefixed split (a rename, which its "rename to" line then names).
+const prefixAt = (s, i, set) => {
+  const q = s[i] === '"' ? i + 1 : i;
+  return set.has(s[q]) && s[q + 1] === "/" ? s[q] : null;
+};
 function gitHeader(rest) {
-  let first = null;
-  for (let i = rest.indexOf(" "); i > 0; i = rest.indexOf(" ", i + 1)) {
-    const from = rest.slice(0, i);
-    const to = rest.slice(i + 1);
-    if (!/^"?[a-z0-9]\//.test(from) || !/^"?[a-z0-9]\//.test(to)) continue;
-    const p = pairName(from, to);
-    if (!p.prefixed) continue;
-    if (unquote(from).slice(2) === p.name) return p;
-    first ??= p;
+  const from0 = prefixAt(rest, 0, FROM);
+  if (from0) {
+    const mid = Math.floor((rest.length - 1) / 2);
+    for (const i of [mid, mid - 1, mid + 1]) {
+      if (rest[i] !== " ") continue;
+      const to0 = prefixAt(rest, i + 1, TO);
+      if (!to0 || to0 === from0) continue;
+      const p = pairName(rest.slice(0, i), rest.slice(i + 1));
+      if (p.prefixed && unquote(rest.slice(0, i)).slice(2) === p.name) return p;
+    }
   }
-  if (first) return first;
   const half = (rest.length - 1) / 2;
   if (Number.isInteger(half) && rest[half] === " " && rest.slice(0, half) === rest.slice(half + 1)) return { name: unquote(rest.slice(0, half)), prefixed: false };
+  if (from0) {
+    for (let i = rest.indexOf(" "); i > 0; i = rest.indexOf(" ", i + 1)) {
+      const to0 = prefixAt(rest, i + 1, TO);
+      if (to0 && to0 !== from0) return pairName(rest.slice(0, i), rest.slice(i + 1));
+    }
+  }
   const sp = rest.lastIndexOf(" ");
   return { name: unquote(sp >= 0 ? rest.slice(sp + 1) : rest), prefixed: false };
 }
@@ -70,7 +85,9 @@ export function parseUnifiedDiff(text) {
     // the next file.
     if (cur?.rem) {
       const c = l[0];
-      if (c === "\\") { cur.lines.push(l); continue; }
+      // A no-newline marker belongs to the line before it: dropped with an omitted one.
+      if (c === "\\") { if (!cur.lastOmitted) cur.lines.push(l); continue; }
+      cur.lastOmitted = false;
       // A plain diff's next file (---, +++, then @@) ends a hunk whose counts were too large.
       const plainHeader = l.startsWith("--- ") && lines[i + 1]?.startsWith("+++ ") && lines[i + 2]?.startsWith("@@");
       if ((cur.rem.o > 0 || cur.rem.n > 0) && !plainHeader && (l === "" || c === " " || c === "+" || c === "-")) {
@@ -84,7 +101,7 @@ export function parseUnifiedDiff(text) {
         }
         // A change beyond its side's count is left out and counted; the hunk
         // goes on, so a later change the other side still has room for is kept.
-        if ((c === "+" || c === "-") && l !== "-- ") { linesOmitted++; continue; }
+        if ((c === "+" || c === "-") && l !== "-- ") { linesOmitted++; cur.lastOmitted = true; continue; }
       }
       cur.rem = null;
     }
