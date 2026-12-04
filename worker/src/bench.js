@@ -163,6 +163,8 @@ export async function runBench(env, input, deps = {}) {
     drafted: { raw: raw.length, kept_after_grounding: grounded.classified.inline.length + grounded.classified.general.length, dropped_by_grounding: grounded.dropped.length },
     dropped: grounded.dropped.map((d) => gone("grounding", d.finding, d.reason)),
     usage: { drafting: { usd: drafted.usd, neurons: drafted.neurons } },
+    // What preparation left out or cut, so a caller never reads a partial review as complete.
+    prepared: { omitted: prepared.omitted.map((o) => ({ path: o.path, reason: o.reason })), truncated: [...(prepared.truncated ?? [])] },
   };
   if (input.verify === false || verifyOff(benchEnv)) {
     out.shown = [...grounded.classified.inline, ...grounded.classified.general].map(brief);
