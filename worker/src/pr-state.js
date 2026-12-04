@@ -1393,8 +1393,9 @@ export class PrState {
       const seq0 = (await this.ctx.storage.get("reopenSeq")) ?? 0;
       open = [];
       // Everyone with write access, read afresh by each decision (one page
-      // for up to 100 collaborators): a resolver it names is a writer, and
-      // one a whole list does not name is not. When the reviews no longer fit
+      // for up to 100 collaborators): a resolver it names is a writer; one it
+      // does not name is checked on their own (the list can leave out people
+      // GitHub counts as writers). When the reviews no longer fit
       // after reading it, the decision keeps it (for itself alone, two hours
       // at most) and is held: the next alarm goes on with it.
       let listed = null;
@@ -1465,9 +1466,23 @@ export class PrState {
           else short = true;
           return false;
         }
-        rec.checked[login] = Boolean(await fx.canWrite(key.repo, login));
+        let can;
+        try {
+          can = Boolean(await fx.canWrite(key.repo, login));
+        } catch (e) {
+          // A withdrawal must not be lost to a failing check (a rate limit, a
+          // 5xx): retried and dropped after five attempts, it would leave the
+          // approval standing. It counts the resolver as an outsider, its safe
+          // side, without keeping that answer, and queues an ordinary decision
+          // to check again. An approval rethrows: held and retried is its own
+          // safe side.
+          if (!item.reopened) throw e;
+          guessed = true;
+          return false;
+        }
+        rec.checked[login] = can;
         await save();
-        return rec.checked[login];
+        return can;
       };
       // How isWriter came to say no, for the log: their own permission
       // check, or no room to check (counted as an outsider).

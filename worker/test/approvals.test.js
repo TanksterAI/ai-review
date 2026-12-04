@@ -2223,3 +2223,41 @@ test("a writer the collaborators list leaves out is still a writer: their own pe
   assert.deepEqual(lim.checked, ["rishitank"], "checked on their own, once");
   assert.equal(approvals(m.calls).length, 1, "approved");
 });
+
+test("a complete list that leaves out resolvers: each is checked on their own, within 45 requests an alarm, and the decision ends approved", async () => {
+  // 999 named on a complete list and 15 it leaves out, all writers by
+  // GitHub's per-person answer, twenty pages of threads.
+  const named = writersOf(999);
+  const left = writersOf(15, "unlisted");
+  const m = await make({ threads: resolvedBy([...named, ...left]) });
+  const lim = limited(m, { writers: () => true, threadPages: 20, people: named });
+  await m.obj.outbox({ type: "decide" });
+  await run(m, lim, 40, 40_000);
+  assert.equal(approvals(m.calls).length, 1, "approved");
+  assert.deepEqual([...lim.checked].sort(), [...left].sort(), "only those it leaves out are checked, once each");
+  assert.ok(lim.peak.v <= 45, `a decision spends at most 45 of an alarm's 50: ${lim.peak.v}`);
+});
+
+test("a withdrawal is not lost to a failing permission check: the resolver counts as an outsider and an ordinary decision follows", async () => {
+  const m = await make({ threads: [{ ...thread("t1", true), resolvedBy: "unlisted-1", commentId: 101 }], decision: { state: "APPROVED", commitId: HEAD, id: 7, approvedIds: [7] } });
+  const lim = limited(m, { writers: () => true, people: ["rishitank"] });
+  m.fx.canWrite = async () => { const e = new Error("rate limited"); e.status = 403; throw e; };
+  let withdrawn = false;
+  m.fx.dismissReview = async () => { withdrawn = true; m.w.decision = { state: "DISMISSED", commitId: HEAD, id: 7, approvedIds: [] }; return true; };
+  const post = m.fx.postReview;
+  m.fx.postReview = async (...a) => { if (a[2]?.event === "REQUEST_CHANGES") withdrawn = true; return post(...a); };
+  await m.obj.outbox({ type: "decide", reopened: true });
+  await step(m, lim, NOW + 1000);
+  assert.equal(lim.checked.length, 0, "the failing check answered nothing");
+  assert.ok(((await m.storage.get("outbox")) ?? []).some((x) => x.type === "decide" && !x.reopened), "an ordinary decision queued to check again");
+  await step(m, lim, NOW + 2000);
+  assert.ok(withdrawn, "withdrawn, not retried until dropped");
+
+  // An approval rethrows instead: never approved on an unchecked answer.
+  const a = await make({ threads: [{ ...thread("t1", true), resolvedBy: "unlisted-1", commentId: 101 }] });
+  const la = limited(a, { writers: () => true, people: ["rishitank"] });
+  a.fx.canWrite = async () => { const e = new Error("server error"); e.status = 502; throw e; };
+  await a.obj.outbox({ type: "decide" });
+  await run(a, la, 3).catch(() => {}); // the check's error is retried by the outbox
+  assert.equal(approvals(a.calls).length, 0, "not approved");
+});
