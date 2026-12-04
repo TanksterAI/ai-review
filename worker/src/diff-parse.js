@@ -23,12 +23,21 @@ function pairName(from, to) {
 // prefix is stripped when it is one git writes on that side.
 const oneSide = (p, set) => { const q = unquote(p); return q[1] === "/" && set.has(q[0]) ? q.slice(2) : q; };
 // "diff --git X Y": the prefixed form, or (with --no-prefix) the same path twice.
+// A path may itself contain " b/" (a file named "x b/y.js"), so every space is
+// tried: a split whose two sides name the same file wins; otherwise the first
+// prefixed split (a rename, which its "rename to" line then names exactly).
 function gitHeader(rest) {
-  const m = /^("?[a-z0-9]\/.+?"?) ("?[a-z0-9]\/.+?"?)$/.exec(rest);
-  if (m) {
-    const p = pairName(m[1], m[2]);
-    if (p.prefixed) return p;
+  let first = null;
+  for (let i = rest.indexOf(" "); i > 0; i = rest.indexOf(" ", i + 1)) {
+    const from = rest.slice(0, i);
+    const to = rest.slice(i + 1);
+    if (!/^"?[a-z0-9]\//.test(from) || !/^"?[a-z0-9]\//.test(to)) continue;
+    const p = pairName(from, to);
+    if (!p.prefixed) continue;
+    if (unquote(from).slice(2) === p.name) return p;
+    first ??= p;
   }
+  if (first) return first;
   const half = (rest.length - 1) / 2;
   if (Number.isInteger(half) && rest[half] === " " && rest.slice(0, half) === rest.slice(half + 1)) return { name: unquote(rest.slice(0, half)), prefixed: false };
   const sp = rest.lastIndexOf(" ");
@@ -65,9 +74,17 @@ export function parseUnifiedDiff(text) {
       // A plain diff's next file (---, +++, then @@) ends a hunk whose counts were too large.
       const plainHeader = l.startsWith("--- ") && lines[i + 1]?.startsWith("+++ ") && lines[i + 2]?.startsWith("@@");
       if ((cur.rem.o > 0 || cur.rem.n > 0) && !plainHeader && (l === "" || c === " " || c === "+" || c === "-")) {
-        if (c === "-") cur.rem.o--; else if (c === "+") cur.rem.n--; else { cur.rem.o--; cur.rem.n--; }
-        cur.lines.push(l);
-        continue;
+        // Each line needs room on its own side(s): a deletion the old side,
+        // an addition the new side, context both.
+        const fits = c === "-" ? cur.rem.o > 0 : c === "+" ? cur.rem.n > 0 : cur.rem.o > 0 && cur.rem.n > 0;
+        if (fits) {
+          if (c === "-") cur.rem.o--; else if (c === "+") cur.rem.n--; else { cur.rem.o--; cur.rem.n--; }
+          cur.lines.push(l);
+          continue;
+        }
+        // A change beyond its side's count is left out and counted; the hunk
+        // goes on, so a later change the other side still has room for is kept.
+        if ((c === "+" || c === "-") && l !== "-- ") { linesOmitted++; continue; }
       }
       cur.rem = null;
     }

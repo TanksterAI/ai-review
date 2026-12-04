@@ -476,3 +476,48 @@ test("parseUnifiedDiff and review_diff: +/- lines beyond a hunk's counts are cou
   const clean = await text(await handleMcp(post(call("review_diff", { diff: DIFF })), base(ai(answer)), { fetch: github().fetchImpl, ...asker(), bench: async () => ({ code: 200, body: { status: "benched", shown: [], hidden: [], verified: { calls: 1 } } }) }));
   assert.equal(clean.lines_omitted, undefined);
 });
+
+// ---- review of afe9722 (CodeRabbit): path separators, per-side hunk counts, preparation omissions ----
+
+test("parseUnifiedDiff: a path that contains ' b/' is split at the real separator (positive control: an ordinary path)", () => {
+  const odd = parseUnifiedDiff(["diff --git a/x b/y.js b/x b/y.js", "--- a/x b/y.js", "+++ b/x b/y.js", "@@ -1 +1 @@", "-a", "+b"].join("\n"));
+  assert.equal(odd[0].filename, "x b/y.js");
+  const renamed = parseUnifiedDiff(["diff --git a/x b/old.js b/x b/new.js", "similarity index 90%", "rename from x b/old.js", "rename to x b/new.js", "@@ -1 +1 @@", "-a", "+b"].join("\n"));
+  assert.equal(renamed[0].filename, "x b/new.js");
+  assert.equal(parseUnifiedDiff(["diff --git a/src/a.js b/src/a.js", "--- a/src/a.js", "+++ b/src/a.js", "@@ -1 +1 @@", "-a", "+b"].join("\n"))[0].filename, "src/a.js");
+});
+
+test("parseUnifiedDiff: a change beyond its own side's count is omitted, and a later valid change on the other side is kept", () => {
+  const files = parseUnifiedDiff(["diff --git a/a.js b/a.js", "--- a/a.js", "+++ b/a.js", "@@ -1 +1 @@", "-x", "-extra", "+y"].join("\n"));
+  assert.equal(files[0].deletions, 1, "only the one deletion the header counts");
+  assert.equal(files[0].additions, 1, "the addition after the excess is kept");
+  assert.equal(files.linesOmitted, 1);
+  assert.ok(!files[0].patch.includes("-extra"));
+  // Positive control: counts that match keep every line and omit nothing.
+  const ok = parseUnifiedDiff(["diff --git a/a.js b/a.js", "--- a/a.js", "+++ b/a.js", "@@ -1,2 +1 @@", "-x", "-extra", "+y"].join("\n"));
+  assert.equal(ok[0].deletions, 2);
+  assert.equal(ok.linesOmitted, 0);
+});
+
+test("review_diff: files the preparation left out or cut are reported, not read as a complete review (positive control: none)", async () => {
+  const run = async (prepared) => text(await handleMcp(post(call("review_diff", { diff: DIFF })), base(ai(answer)), { fetch: github().fetchImpl, ...asker(), bench: async () => ({ code: 200, body: { status: "benched", shown: [], hidden: [], verified: { calls: 1, hidden: 0, off: false }, usage: {}, ...(prepared ? { prepared } : {}) } }) }));
+  const cut = await run({ omitted: [{ path: "big.js", reason: "over the size budget" }], truncated: ["src/a.js"] });
+  assert.equal(cut.status, "reviewed");
+  assert.deepEqual(cut.files_not_reviewed, [{ path: "big.js", reason: "over the size budget" }]);
+  assert.deepEqual(cut.files_truncated, ["src/a.js"]);
+  assert.match(cut.note, /1 file\(s\) were not reviewed/);
+  assert.match(cut.note, /1 file\(s\) were cut short/);
+  const whole = await run(null);
+  assert.equal(whole.files_not_reviewed, undefined);
+  assert.equal(whole.files_truncated, undefined);
+  assert.doesNotMatch(whole.note, /cut short|were not reviewed/);
+});
+
+test("runBench: the benched answer carries what preparation left out or cut", async () => {
+  const env = base(ai(answer));
+  const big = "@@ -1,1 +1,4000 @@\n x\n" + Array.from({ length: 4000 }, (_, i) => `+const v${i} = ${i};`).join("\n");
+  const r = await benchOff(env, { files: [{ filename: "src/a.js", status: "modified", patch: GROUNDED_PATCH, additions: 1, deletions: 0 }, { filename: "big.js", status: "modified", patch: big, additions: 4000, deletions: 0 }, { filename: "package-lock.json", status: "modified", patch: "@@ -1 +1 @@\n-a\n+b" }] });
+  assert.equal(r.body.status, "benched");
+  assert.ok(r.body.prepared.truncated.includes("big.js"), JSON.stringify(r.body.prepared));
+  assert.ok(r.body.prepared.omitted.some((o) => o.path === "package-lock.json"));
+});
