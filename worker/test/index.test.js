@@ -670,3 +670,23 @@ test("/mcp is routed to the MCP handler: no token is a 401, and nothing else on 
   const res = await worker.fetch(new Request("https://w/mcp", { method: "POST", body: "{}" }), { SETUP: { get: async () => null } });
   assert.equal(res.status, 401);
 });
+
+test("healthz says so when the daily KV limit is used up, instead of failing with a bare error", async () => {
+  const e = env(aiReturning(answer));
+  const limit = async () => { throw new Error("KV get() limit exceeded for the day."); };
+  e.LEDGER = { get: limit, put: limit, list: limit, delete: limit };
+  const res = await worker.fetch(new Request("https://x/healthz"), e);
+  const body = await res.json();
+  assert.equal(res.status, 503);
+  assert.equal(body.ok, false);
+  assert.equal(body.degraded, "kv_daily_limit");
+  assert.match(body.resets_at, /T00:00:00\.000Z$/);
+  assert.equal(body.budget.cap, 6000);
+});
+
+test("healthz still throws any other error, so it is reported", async () => {
+  const e = env(aiReturning(answer));
+  const boom = async () => { throw new Error("something else broke"); };
+  e.LEDGER = { get: boom, put: boom, list: boom, delete: boom };
+  await assert.rejects(worker.fetch(new Request("https://x/healthz"), e, { waitUntil() {} }), /something else broke/);
+});

@@ -509,21 +509,40 @@ export default {
   },
 };
 
+// Whether an error is Cloudflare's "daily KV limit reached" (free plan; "KV get() limit exceeded for the day.").
+export function isKvDailyLimit(e) {
+  return /^KV (get|put|delete|list)\(\) limit exceeded/i.test(String(e?.message ?? ""));
+}
+
+async function health(env) {
+  const cfg = config(env);
+  const now = () => Date.now();
+  const spent = await createLedger(env.LEDGER).spent();
+  // Which providers are set up and which are out of quota; never a key.
+  const providers = [];
+  for (const p of createProviders(env, cfg, draftChain(env, cfg), { now, sleep: async () => {}, fetch: () => Promise.reject(new Error("no calls")), log })) {
+    const until = p.configured ? await p.exhausted() : null;
+    providers.push({ id: p.id, configured: p.configured, exhausted_until: until ? new Date(until).toISOString() : null });
+  }
+  const lead = draftChain(env, cfg).find((x) => providers.find((p) => p.id === `${x.kind}:${x.model}`)?.configured);
+  const evaluation = env.LEDGER ? await evalHealth(env.LEDGER) : null;
+  return json(200, { ok: true, sweep: await lastSweep(env), bench: await lastBench(env), model: lead?.model ?? cfg.model, budget: { day: utcDay(), cap: cfg.cap, spent: Math.round(spent) }, providers, ...(evaluation ? { eval: evaluation } : {}) });
+}
+
 async function route(request, env, ctx) {
   const url = new URL(request.url);
   if (url.pathname === "/healthz" && request.method === "GET") {
-    const cfg = config(env);
-    const now = () => Date.now();
-    const spent = await createLedger(env.LEDGER).spent();
-    // Which providers are set up and which are out of quota; never a key.
-    const providers = [];
-    for (const p of createProviders(env, cfg, draftChain(env, cfg), { now, sleep: async () => {}, fetch: () => Promise.reject(new Error("no calls")), log })) {
-      const until = p.configured ? await p.exhausted() : null;
-      providers.push({ id: p.id, configured: p.configured, exhausted_until: until ? new Date(until).toISOString() : null });
+    try {
+      return await health(env);
+    } catch (e) {
+      // Cloudflare's free plan stops KV reads and writes for the rest of the UTC day once the
+      // daily limit is used. That is a quota, not a broken deploy, and it ends at midnight UTC,
+      // so say so (503, ok false) instead of failing with a bare 500 that looks like one.
+      // Any other error is still thrown and reported.
+      if (!isKvDailyLimit(e)) throw e;
+      const cfg = config(env);
+      return json(503, { ok: false, degraded: "kv_daily_limit", resets_at: new Date(nextUtcMidnight(Date.now())).toISOString(), model: cfg.model, budget: { day: utcDay(), cap: cfg.cap } });
     }
-    const lead = draftChain(env, cfg).find((x) => providers.find((p) => p.id === `${x.kind}:${x.model}`)?.configured);
-    const evaluation = env.LEDGER ? await evalHealth(env.LEDGER) : null;
-    return json(200, { ok: true, sweep: await lastSweep(env), bench: await lastBench(env), model: lead?.model ?? cfg.model, budget: { day: utcDay(), cap: cfg.cap, spent: Math.round(spent) }, providers, ...(evaluation ? { eval: evaluation } : {}) });
   }
   if (url.pathname === "/v1/github/webhook" && request.method === "POST") return handleWebhook(request, env);
   if (url.pathname === "/v1/setup/github-app" && request.method === "GET") return handleSetupStart(request, env);
