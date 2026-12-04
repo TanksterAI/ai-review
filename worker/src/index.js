@@ -11,6 +11,7 @@
 //   503 {status: "unavailable", reason}           a provider is busy, with no time given
 //   401 / 400 / 413 / 502                         see `reason`
 // GET /healthz  -> {ok, model, budget, providers}
+//   503 {ok: false, degraded: "kv_daily_limit", resets_at, model, budget}  the free plan's daily KV limit is used up (ends at 00:00 UTC; not a failed deploy)
 //
 // v1: the reviewing workflow (TanksterAI/ai-review .github/workflows/review.yml)
 // fetches the diff with its own GITHUB_TOKEN and posts the review.
@@ -511,7 +512,7 @@ export default {
 
 // Whether an error is Cloudflare's "daily KV limit reached" (free plan; "KV get() limit exceeded for the day.").
 export function isKvDailyLimit(e) {
-  return /^KV (get|put|delete|list)\(\) limit exceeded/i.test(String(e?.message ?? ""));
+  return /^KV (get|put|delete|list)\(\) limit exceeded for the day/i.test(String(e?.message ?? ""));
 }
 
 async function health(env) {

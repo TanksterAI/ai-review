@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import worker, { handleReview, placeComments } from "../src/index.js";
+import worker, { handleReview, isKvDailyLimit, placeComments } from "../src/index.js";
 import { parseFindingsBlock } from "../src/review.js";
 import { askedFindings, testSleep, makeSigner, claimsAt, staticJwks, memoryKv, responsesResult, PATCH, GROUNDED_PATCH, AUDIENCE, OWNER_ID, WORKFLOW_REFS } from "./helpers.js";
 
@@ -689,4 +689,11 @@ test("healthz still throws any other error, so it is reported", async () => {
   const boom = async () => { throw new Error("something else broke"); };
   e.LEDGER = { get: boom, put: boom, list: boom, delete: boom };
   await assert.rejects(worker.fetch(new Request("https://x/healthz"), e, { waitUntil() {} }), /something else broke/);
+});
+
+test("isKvDailyLimit matches Cloudflare's daily-limit errors only", () => {
+  for (const op of ["get", "put", "delete", "list"]) assert.equal(isKvDailyLimit(new Error(`KV ${op}() limit exceeded for the day.`)), true);
+  assert.equal(isKvDailyLimit(new Error("KV get() limit exceeded for the minute.")), false);
+  assert.equal(isKvDailyLimit(new Error("Network connection lost")), false);
+  assert.equal(isKvDailyLimit(null), false);
 });
