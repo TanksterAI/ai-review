@@ -68,6 +68,7 @@ test("only POST, and bad bodies and chains are refused", async () => {
   assert.equal((await handleBench(req({ files: [] }), env(a), deps())).status, 400);
   assert.equal((await handleBench(req({ ...body, chain: "evil:model" }), env(a), deps())).status, 400);
   assert.equal((await handleBench(req({ ...body, verify_chain: "x" }), env(a), deps())).status, 400);
+  assert.equal((await handleBench(req({ ...body, escalate_chain: "x" }), env(a), deps())).status, 400);
   const notJson = new Request("https://x/v1/bench", { method: "POST", headers: { authorization: "Bearer tok" }, body: "nope" });
   assert.equal((await handleBench(notJson, env(a), deps())).status, 400);
   assert.equal(a.calls.length, 0);

@@ -47,7 +47,7 @@ export const ANTHROPIC_PRICES = {
   "claude-opus-5-5": { in: 4.0, out: 20.0, cacheRead: 0.40, cacheWrite: 5.0 },
 };
 // An unlisted model is estimated at the dearest rate listed here.
-const ANTHROPIC_FALLBACK = ANTHROPIC_PRICES["claude-opus-5-5"];
+const ANTHROPIC_FALLBACK = Object.values(ANTHROPIC_PRICES).reduce((a, b) => (b.in + b.out > a.in + a.out ? b : a));
 const ANTHROPIC_MAX_PROMPT_TOKENS = 90_000;
 
 export function anthropicUsd(model, usage = {}) {
