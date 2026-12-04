@@ -1163,10 +1163,15 @@ async function stageThreads(ctx, run, save) {
     };
     const items = [];
     let earlier = 0;
+    // The resolved threads this review looked at, and how it judged each
+    // resolver: the other half of the approval decision's approval_withheld
+    // line, so a disagreement between the two can be seen in the logs.
+    const judged = [];
     for (const t of threads) {
       // This review's own threads were written at this head: nothing since.
       if (!t.originalCommit || t.originalCommit === run.headSha) continue;
       const stranger = await unendorsed(t);
+      if (t.resolved && judged.length < 10) judged.push({ thread: t.commentId ?? null, resolvedBy: t.resolvedBy ?? null, accepted: accepted.has(t.id), writer: writers.has(t.resolvedBy) ? writers.get(t.resolvedBy) : null, stranger });
       if (t.resolved && !stranger) continue;
       earlier++;
       if (!t.path || reopened.has(t.id)) continue;
@@ -1201,6 +1206,7 @@ async function stageThreads(ctx, run, save) {
         }
       }
     }
+    if (judged.length) ctx.deps.log?.({ ev: "threads_judged", repository: run.repo.full, pr: run.pr, threads: judged });
     th = { items, open: earlier + inBody.length, resolved: 0, unchecked: null, peers };
     if (!items.length) return done(th);
     return again(th);

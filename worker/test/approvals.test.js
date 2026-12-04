@@ -2131,3 +2131,79 @@ test("an approval on an unchanged base still proceeds", async () => {
   await decide(m);
   assert.equal(approvals(m.calls).length, 1);
 });
+
+test("a withheld approval logs, thread by thread, why it is open and how the resolver was judged", async () => {
+  const logs = [];
+  const real = console.log;
+  console.log = (line) => { try { logs.push(JSON.parse(line)); } catch { /* not ours */ } };
+  const withheld = () => logs.filter((l) => l.ev === "approval_withheld");
+  const go = async (m, lim, n = 3) => { logs.length = 0; await m.obj.outbox({ type: "decide" }); await run(m, lim, n); };
+  try {
+    // Something already open: nobody's permission is looked up.
+    const m = await make({ threads: [{ ...thread("t1", true), resolvedBy: "someone-else", commentId: 101 }, { ...thread("t2", false), commentId: 102 }] });
+    await go(m, limited(m, { writers: () => true, people: ["rishitank"] }));
+    assert.equal(approvals(m.calls).length, 0);
+    assert.equal(withheld().length, 1);
+    assert.deepEqual(withheld()[0], {
+      svc: "ai-review", ev: "approval_withheld", repo: repo.full, pr: 39, reopened: false, atLeast: true, inBody: 0,
+      open: [{ thread: 102, why: "unresolved", resolvedBy: null }],
+    });
+
+    // A complete collaborators list that does not name the resolver: by the list.
+    const n = await make({ threads: [{ ...thread("t1", true), resolvedBy: "someone-else", commentId: 101 }] });
+    await go(n, limited(n, { writers: () => true, people: ["rishitank"] }));
+    assert.equal(approvals(n.calls).length, 0, "a complete list that does not name them is final");
+    assert.deepEqual(withheld().at(-1).open, [{ thread: 101, why: "resolver_not_writer", resolvedBy: "someone-else", judgedBy: "list" }]);
+
+    // The list refused: their own permission check says no.
+    const c = await make({ threads: [{ ...thread("t1", true), resolvedBy: "someone-else", commentId: 101 }] });
+    const lc = limited(c, { writers: () => false });
+    c.fx.writers = async () => { const e = new Error("refused"); e.status = 403; throw e; };
+    await go(c, lc);
+    assert.deepEqual(lc.checked, ["someone-else"]);
+    assert.deepEqual(withheld().at(-1).open, [{ thread: 101, why: "resolver_not_writer", resolvedBy: "someone-else", judgedBy: "check" }]);
+
+    // Resolved by the App while a person's reopen still stands.
+    const r = await make({ threads: [{ ...thread("t1", true), resolvedBy: "tankster-ai-review", commentId: 101 }] });
+    await r.storage.put("reopened:t1", 3);
+    await go(r, limited(r, { writers: () => true, people: ["rishitank"] }));
+    assert.deepEqual(withheld().at(-1).open, [{ thread: 101, why: "reopened", resolvedBy: "tankster-ai-review" }]);
+
+    // Only a finding kept in a review body: still logged, with no threads.
+    const b = await make({ threads: [] });
+    await keepOpenFindings(b.storage, [{ id: "f1", path: "a.js", line: 1, text: "x", sha: HEAD, severe: true }]);
+    await go(b, limited(b, { writers: () => true, people: ["rishitank"] }));
+    assert.equal(approvals(b.calls).length, 0);
+    assert.deepEqual(withheld().at(-1).open, []);
+    assert.equal(withheld().at(-1).inBody, 1);
+
+    // Approved: no line.
+    const a = await make({ threads: [{ ...thread("t1", true), resolvedBy: "rishitank", commentId: 101 }] });
+    await go(a, limited(a, { writers: () => true, people: ["rishitank"] }));
+    assert.equal(approvals(a.calls).length, 1);
+    assert.equal(withheld().length, 0);
+  } finally {
+    console.log = real;
+  }
+});
+
+test("a withdrawal with no room to check a resolver logs them as unchecked", async () => {
+  const logs = [];
+  const real = console.log;
+  console.log = (line) => { try { logs.push(JSON.parse(line)); } catch { /* not ours */ } };
+  try {
+    // Past a list too long to read whole, the first alarm has no room to
+    // check everyone: the withdrawal counts the rest as outsiders.
+    const m = await make({ threads: resolvedBy(writersOf(6, "late")), decision: { state: "APPROVED", commitId: HEAD, id: 7, approvedIds: [7] } });
+    const lim = limited(m, { writers: () => true, people: writersOf(1001) });
+    m.fx.dismissReview = async () => { m.w.decision = { state: "DISMISSED", commitId: HEAD, id: 7, approvedIds: [] }; return true; };
+    await m.obj.outbox({ type: "decide", reopened: true });
+    await step(m, lim, NOW + 2000);
+    const ev = logs.filter((l) => l.ev === "approval_withheld");
+    assert.ok(ev.length >= 1, "logged");
+    assert.equal(ev[0].reopened, true);
+    assert.ok(ev[0].open.some((t) => t.judgedBy === "unchecked"), JSON.stringify(ev[0].open));
+  } finally {
+    console.log = real;
+  }
+});
