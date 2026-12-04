@@ -891,6 +891,23 @@ test("a thread an outsider resolved is still checked: once a later commit fixes 
   assert.equal(await s.storage.get("accepted:PRRT_a"), true);
 });
 
+test("the review logs each resolved thread it looked at and how it judged the resolver", async () => {
+  const since = () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }] });
+  const models = judging({ "t:PRRT_a": "fixed" });
+  const github = threadsGithub({ files: SMALL, threads: [ownThread({ resolved: true, resolvedBy: "stranger" }), ownThread({ id: "PRRT_w", resolved: true, resolvedBy: "rishitank" }), ownThread({ id: "PRRT_o" })], since });
+  github.canWrite = async (_r, login) => login === "rishitank";
+  const s = setup({ github, models, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+  const logs = [];
+  s.ctx.deps.log = (e) => logs.push(e);
+  await runAll(s);
+  const ev = logs.filter((e) => e.ev === "threads_judged");
+  assert.equal(ev.length, 1);
+  assert.deepEqual(ev[0].threads.map(({ resolvedBy, writer, stranger, accepted }) => ({ resolvedBy, writer, stranger, accepted })), [
+    { resolvedBy: "stranger", writer: false, stranger: true, accepted: false },
+    { resolvedBy: "rishitank", writer: true, stranger: false, accepted: false },
+  ], "only resolved threads, each with its resolver's answer");
+});
+
 test("one finding reported at two places is kept twice; fixing one keeps the other", async () => {
   const storage = memoryStorage();
   await keepOpenFindings(storage, [{ id: "f1", path: "a.js", line: 3, text: "x", sha: HEAD }, { id: "f1", path: "a.js", line: 90, text: "x", sha: HEAD }]);

@@ -1505,7 +1505,7 @@ export class PrState {
       // Not looked up because something is already open: they may be open too.
       atLeast = !toCheck.length && byOthers.length > 0;
       for (const [i, t] of toCheck.entries()) {
-        if (!(await isWriter(t.resolvedBy))) open.push({ ...t, why: "resolver_not_writer", by: whyNot(t.resolvedBy) });
+        if (!(await isWriter(t.resolvedBy))) open.push({ ...t, why: "resolver_not_writer", judgedBy: whyNot(t.resolvedBy) });
         if (short || open.length) { atLeast = open.length > 0 && i < toCheck.length - 1; break; }
       }
       if (short) break;
@@ -1515,10 +1515,6 @@ export class PrState {
       settled = ((await this.ctx.storage.get("reopenSeq")) ?? 0) === seq0;
     }
     if (short) return { holdUntil: this.now() + 1000 };
-    // Why approval is withheld, thread by thread: who resolved each one and
-    // how their access was judged, so a disagreement between the review's
-    // permission check and this decision's list can be traced from the logs.
-    if (open.length) console.log(JSON.stringify({ svc: "ai-review", ev: "approval_withheld", pr: key.pr, open: open.slice(0, 10).map((t) => ({ thread: t.commentId ?? null, why: t.why, resolvedBy: t.resolvedBy ?? null, ...(t.by ? { judgedBy: t.by } : {}) })) }));
     // An answer that outlived its two hours during the reads decides nothing,
     // a withdrawal included: held, the next alarm checks again.
     if (usedRec && this.now() - usedRec.at >= WRITER_MAX_MS) return { holdUntil: this.now() + 1000 };
@@ -1526,6 +1522,17 @@ export class PrState {
       // Reopens kept arriving: decide again from scratch, never from this snapshot.
       await this.outbox({ type: "decide", reopened: Boolean(item.reopened), force: Boolean(item.force), login: item.login ?? null, ...(item.noticeOnly ? { noticeOnly: true } : {}) });
       return undefined;
+    }
+    // Why approval is withheld, thread by thread: who resolved each one and
+    // how their access was judged, so a disagreement between the review's
+    // permission check and this decision's list can be traced from the logs.
+    // Written only for a snapshot the decision goes on with (after the holds
+    // and re-queues above). "unchecked" happens only on a withdrawal.
+    if (open.length || inBody.length) {
+      console.log(JSON.stringify({
+        svc: "ai-review", ev: "approval_withheld", repo: key.repo, pr: key.pr, reopened: Boolean(item.reopened), atLeast, inBody: inBody.length,
+        open: open.slice(0, 10).map((t) => ({ thread: t.commentId ?? null, why: t.why, resolvedBy: t.resolvedBy ?? null, ...(t.judgedBy ? { judgedBy: t.judgedBy } : {}) })),
+      }));
     }
     if (item.reopened) {
       // Decided on an unchecked resolver: the ordinary decision is queued
