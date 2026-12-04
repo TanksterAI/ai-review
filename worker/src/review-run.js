@@ -829,7 +829,7 @@ async function stageDraft(ctx, run, save) {
   if (!chain.length && resets.length) {
     // Every drafter is out of quota: the batches wait for the first reset.
     const at = Math.min(...resets);
-    for (const { b, i } of todo) { b.waitUntil = at; await ctx.storage.put(batchKey(run.id, i), b); }
+    for (const { b, i } of todo) { b.waitUntil = at; b.stallWait = false; await ctx.storage.put(batchKey(run.id, i), b); }
     return next(ctx, run, save, batches, "pending", "verify");
   }
   // What others said and what the checks report (stageConversation), if read.

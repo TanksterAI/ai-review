@@ -1432,7 +1432,11 @@ test("a wait after a model stall keeps the status pending, never a neutral succe
     if (at > s.getNow() + 1) {
       waited = true;
       const last = github.statuses.at(-1);
-      if (last?.description?.startsWith("Review delayed")) assert.notEqual(last.state, "success", `a stall wait wrote a neutral success: ${last.description}`);
+      if (last?.description?.startsWith("Review delayed")) {
+        assert.notEqual(last.state, "success", `a stall wait wrote a neutral success: ${last.description}`);
+        assert.equal(last.state, "pending");
+        assert.match(last.description, /a model did not answer in time/);
+      }
       s.setNow(at);
     }
   }
@@ -1446,4 +1450,30 @@ test("stall back-off: none for the first steps, then 5 s doubling to 5 min; a tr
   assert.equal(stallBackoffMs(STALLS_AT_ONCE + 3), 20_000);
   assert.equal(stallBackoffMs(STALLS_PER_TRY), 300_000);
   assert.equal(stallBackoffMs(1000), 300_000);
+});
+
+test("a quota wait after a stall is neutral again, with the quota wording", async () => {
+  const many = Array.from({ length: 120 }, (_, i) => file(`src/q${i}.js`, added(80, `q${i}_`)));
+  const github = fakeGithub({ files: many });
+  const names = Array.from({ length: 10 }, (_, i) => `gemini-q${i}`);
+  let quota = false;
+  const gem = Object.fromEntries(names.map((n) => [n, () => (quota ? geminiDay : reply(503, { error: { message: "overloaded" } }))]));
+  const models = fakeModels({ gemini: gem });
+  const s = setup({ github, models, env: { DRAFT_CHAIN: names.map((n) => `gemini:${n}`).join(","), VERIFY_FALLBACK: "" } });
+  await startRun(s.storage, s.job, s.getNow());
+  // Stall until a batch is waiting out a stall back-off.
+  for (let i = 0; i < 40; i++) {
+    const at = await stepRun(s.ctx, s.job.id);
+    if (at !== null && at > s.getNow() + 1) break;
+    if (at !== null) s.setNow(Math.max(at, s.getNow()));
+  }
+  quota = true;
+  for (let i = 0; i < 40; i++) {
+    const at = await stepRun(s.ctx, s.job.id);
+    if (at === null) break;
+    s.setNow(Math.max(at, s.getNow()));
+    const last = github.statuses.at(-1);
+    if (last?.description?.startsWith("Review delayed: waiting for a model provider")) { assert.equal(last.state, "success"); return; }
+  }
+  assert.fail("the quota wait never wrote the neutral status: " + JSON.stringify(github.statuses.slice(-4)));
 });
