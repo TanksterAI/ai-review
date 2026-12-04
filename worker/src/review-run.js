@@ -792,7 +792,7 @@ export function rotatedChain(chain, i, demoted = []) {
 // Steps that may end with no answer and no wait before one counts as a failed try, and how long a
 // stalled batch waits before its next step: none for the first STALLS_AT_ONCE, then 5 s doubling to 5 min.
 export const STALLS_PER_TRY = 12;
-const STALLS_AT_ONCE = 2;
+export const STALLS_AT_ONCE = 2;
 export const stallBackoffMs = (stalls) => (stalls <= STALLS_AT_ONCE ? 0 : Math.min(300_000, 5_000 * 2 ** (stalls - STALLS_AT_ONCE - 1)));
 
 const earliestWait = (outcomes, now) => {
@@ -845,7 +845,7 @@ async function stageDraft(ctx, run, save) {
     const tag = randomTag();
     const { instructions, input } = buildPrompt({ repository: run.repo.full, title: run.title, body: run.body, prepared, tag, pass: { index: i + 1, total: batches.length }, context, conversation: renderContext(conversationBuilt, { tag, max: ctx.cfg.conversationChars }).text });
     const chars = instructions.length + input.length;
-    const providers = createProviders(bctx.env, ctx.cfg, rotatedChain(chain, i, demoted), bctx.deps);
+    const providers = createProviders(bctx.env, ctx.cfg, rotatedChain(chain, i + (b.stalls ?? 0), demoted), bctx.deps);
     const d = await draftWithChain({ providers, instructions, modelInput: input, chars, cfg: ctx.cfg, deps: bctx.deps, started, repository: run.repo.full, pr: run.pr, budget: mine });
     run.spend.neurons += d.neurons;
     run.spend.usd += d.usd;

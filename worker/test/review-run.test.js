@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DRAFT_PARALLEL, STEP_SUBREQUESTS, dropRun, summaryText, activeRun, keepOpenFindings, listOpenFindings, mergeResults, rotatedChain, startRun, stepRun } from "../src/review-run.js";
+import { DRAFT_PARALLEL, STALLS_AT_ONCE, STALLS_PER_TRY, STEP_SUBREQUESTS, stallBackoffMs, dropRun, summaryText, activeRun, keepOpenFindings, listOpenFindings, mergeResults, rotatedChain, startRun, stepRun } from "../src/review-run.js";
 import { config } from "../src/config.js";
 import { parseFindingsBlock } from "../src/review.js";
 import { askedFindings, memoryKv, memoryStorage, testSleep } from "./helpers.js";
@@ -1412,4 +1412,17 @@ test("a step that cannot make progress never re-fires at once: the loop of 4 Dec
     assert.ok(immediate < 40, `the run asked to be stepped again at once ${immediate} times in a row (${s.env.LEDGER.ops - kvBefore} KV operations so far)`);
   }
   assert.ok(steps < 300, "the run never ended");
+  // It ends honestly: incomplete, never a false 100%, and the status fails.
+  assert.match(github.summaries.at(-1).body, /Incomplete|not reviewed|0 of 120/i);
+  assert.doesNotMatch(github.summaries.at(-1).body, /Coverage: 120 of 120/);
+  assert.notEqual(github.statuses.at(-1).state, "success");
+});
+
+test("stall back-off: none for the first steps, then 5 s doubling to 5 min; a try is counted every STALLS_PER_TRY", () => {
+  for (let n = 1; n <= STALLS_AT_ONCE; n++) assert.equal(stallBackoffMs(n), 0);
+  assert.equal(stallBackoffMs(STALLS_AT_ONCE + 1), 5_000);
+  assert.equal(stallBackoffMs(STALLS_AT_ONCE + 2), 10_000);
+  assert.equal(stallBackoffMs(STALLS_AT_ONCE + 3), 20_000);
+  assert.equal(stallBackoffMs(STALLS_PER_TRY), 300_000);
+  assert.equal(stallBackoffMs(1000), 300_000);
 });
