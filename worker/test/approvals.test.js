@@ -2131,3 +2131,42 @@ test("an approval on an unchanged base still proceeds", async () => {
   await decide(m);
   assert.equal(approvals(m.calls).length, 1);
 });
+
+test("a withheld approval logs, thread by thread, why it is open and how the resolver was judged", async () => {
+  const logs = [];
+  const real = console.log;
+  console.log = (line) => { try { logs.push(JSON.parse(line)); } catch { /* not ours */ } };
+  try {
+    // A complete list that does not name the resolver: an outsider, by the list.
+    const m = await make({ threads: [{ ...thread("t1", true), resolvedBy: "someone-else", commentId: 101 }, { ...thread("t2", false), commentId: 102 }] });
+    const lim = limited(m, { writers: () => true, people: ["rishitank"] });
+    await m.obj.outbox({ type: "decide" });
+    await run(m, lim, 3);
+    assert.equal(approvals(m.calls).length, 0);
+    let ev = logs.filter((l) => l.ev === "approval_withheld");
+    assert.equal(ev.length, 1);
+    // t2 is known open first, so nobody's permission is looked up.
+    assert.deepEqual(ev[0].open, [{ thread: 102, why: "unresolved", resolvedBy: null }]);
+
+    // Only the stranger's resolve left: judged, and the log names how.
+    logs.length = 0;
+    const n = await make({ threads: [{ ...thread("t1", true), resolvedBy: "someone-else", commentId: 101 }] });
+    const ln = limited(n, { writers: () => true, people: ["rishitank"] });
+    await n.obj.outbox({ type: "decide" });
+    await run(n, ln, 3);
+    assert.equal(approvals(n.calls).length, 0, "a complete list that does not name them is final");
+    ev = logs.filter((l) => l.ev === "approval_withheld");
+    assert.deepEqual(ev.at(-1).open, [{ thread: 101, why: "resolver_not_writer", resolvedBy: "someone-else", judgedBy: "list" }]);
+
+    // Approved: no withheld line.
+    logs.length = 0;
+    const a = await make({ threads: [{ ...thread("t1", true), resolvedBy: "rishitank", commentId: 101 }] });
+    const la = limited(a, { writers: () => true, people: ["rishitank"] });
+    await a.obj.outbox({ type: "decide" });
+    await run(a, la, 3);
+    assert.equal(approvals(a.calls).length, 1);
+    assert.equal(logs.filter((l) => l.ev === "approval_withheld").length, 0);
+  } finally {
+    console.log = real;
+  }
+});

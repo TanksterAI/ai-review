@@ -1465,6 +1465,14 @@ export class PrState {
         await save();
         return rec.checked[login];
       };
+      // How isWriter came to say no, for the log: a complete collaborators
+      // list that does not name them, their own permission check, or no room
+      // to check (counted as an outsider).
+      const whyNot = (login) => {
+        if (listed?.complete && !listed.logins.has(String(login).toLowerCase())) return "list";
+        if (rec && Object.hasOwn(rec.checked, login)) return "check";
+        return "unchecked";
+      };
       // A thread resolved by someone without write access counts as open,
       // unless a review since found it fixed, or a writer's resolve/approve
       // vouched for it (both recorded in ACCEPTED).
@@ -1472,12 +1480,12 @@ export class PrState {
       const own = (await fx.ownThreads(key.repo, key.pr, slug)).filter((t) => !nitpickFinding(t.body)); // a nitpick never holds back approval (CodeRabbit's rule)
       const byOthers = [];
       for (const t of own) {
-        if (!t.resolved) open.push(t);
+        if (!t.resolved) open.push({ ...t, why: "unresolved" });
         // Resolved by the App while a person's reopen still stands (its mark
         // goes only when a writer resolves it): a command's race, not a fix.
         // The reviewer never resolves a reopened thread, and a command that
         // vouched for it accepted it.
-        else if (t.resolvedBy === slug && !accepted.has(t.id) && (await reopenMark(this.ctx.storage, t.id)) !== undefined) open.push(t);
+        else if (t.resolvedBy === slug && !accepted.has(t.id) && (await reopenMark(this.ctx.storage, t.id)) !== undefined) open.push({ ...t, why: "reopened" });
         else if (t.resolvedBy && t.resolvedBy !== slug && !accepted.has(t.id)) byOthers.push(t);
       }
       // A kept finding that is a nitpick never blocks either. Only text that
@@ -1497,7 +1505,7 @@ export class PrState {
       // Not looked up because something is already open: they may be open too.
       atLeast = !toCheck.length && byOthers.length > 0;
       for (const [i, t] of toCheck.entries()) {
-        if (!(await isWriter(t.resolvedBy))) open.push(t);
+        if (!(await isWriter(t.resolvedBy))) open.push({ ...t, why: "resolver_not_writer", by: whyNot(t.resolvedBy) });
         if (short || open.length) { atLeast = open.length > 0 && i < toCheck.length - 1; break; }
       }
       if (short) break;
@@ -1507,6 +1515,10 @@ export class PrState {
       settled = ((await this.ctx.storage.get("reopenSeq")) ?? 0) === seq0;
     }
     if (short) return { holdUntil: this.now() + 1000 };
+    // Why approval is withheld, thread by thread: who resolved each one and
+    // how their access was judged, so a disagreement between the review's
+    // permission check and this decision's list can be traced from the logs.
+    if (open.length) console.log(JSON.stringify({ svc: "ai-review", ev: "approval_withheld", pr: key.pr, open: open.slice(0, 10).map((t) => ({ thread: t.commentId ?? null, why: t.why, resolvedBy: t.resolvedBy ?? null, ...(t.by ? { judgedBy: t.by } : {}) })) }));
     // An answer that outlived its two hours during the reads decides nothing,
     // a withdrawal included: held, the next alarm checks again.
     if (usedRec && this.now() - usedRec.at >= WRITER_MAX_MS) return { holdUntil: this.now() + 1000 };
