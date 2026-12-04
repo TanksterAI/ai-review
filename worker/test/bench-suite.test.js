@@ -168,7 +168,7 @@ test("repeats go whole suite by whole suite, so a pause leaves complete repeats 
   assert.equal(state.of, CASES_PER_TICK * 3);
 });
 
-test("too many cases times repeats is refused before anything is spent", async () => {
+test("the largest allowed suite times repeats (200 units) is accepted", async () => {
   const e = env(aiWith([finding(3)]));
   const big = JSON.stringify({ cases: Array.from({ length: 40 }, (_, i) => ({ id: `c${i}`, files, defects: [] })) });
   const out = await run(e, '{"id":"r1","verify":false,"repeats":5}', big); // 200 is the limit: allowed
@@ -189,4 +189,13 @@ test("summarise counts only complete repeats for the spread, and reports both sp
   assert.equal(s.completeRepeats, 1); // repeat 1 had a failed case
   assert.deepEqual(s.spread.recall, { mean: 0.5, min: 0.5, max: 0.5, n: 1 });
   assert.ok(s.splits.tune && s.splits.holdout);
+});
+
+test("changing repeats under the same id starts the run again", async () => {
+  const e = env(aiWith([finding(3)]));
+  const first = await run(e, '{"id":"r1","verify":false,"repeats":2}', suite(CASES_PER_TICK + 1));
+  assert.equal(first.done, CASES_PER_TICK);
+  const again = await run(e, '{"id":"r1","verify":false,"repeats":3}', suite(CASES_PER_TICK + 1));
+  assert.equal(again.of, (CASES_PER_TICK + 1) * 3);
+  assert.equal(again.done, CASES_PER_TICK); // from the start, not 2 ticks in
 });
