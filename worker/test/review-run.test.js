@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DRAFT_PARALLEL, STEP_SUBREQUESTS, dropRun, summaryText, activeRun, keepOpenFindings, listOpenFindings, mergeResults, rotatedChain, startRun, stepRun } from "../src/review-run.js";
+import { DRAFT_PARALLEL, STALLS_AT_ONCE, STALLS_PER_TRY, STEP_SUBREQUESTS, stallBackoffMs, dropRun, summaryText, activeRun, keepOpenFindings, listOpenFindings, mergeResults, rotatedChain, startRun, stepRun } from "../src/review-run.js";
 import { config } from "../src/config.js";
 import { parseFindingsBlock } from "../src/review.js";
 import { askedFindings, memoryKv, memoryStorage, testSleep } from "./helpers.js";
@@ -1407,4 +1407,90 @@ test("a drafter the nightly evaluation demoted drafts after the other free model
   s.env.LEDGER.map.set("eval:demoted", JSON.stringify(["gemini:gemini-3.5-flash-lite"]));
   await runAll(s);
   assert.equal(s.github.posted.length, 1);
+});
+
+test("a step that cannot make progress never re-fires at once: the loop of 4 Dec 2026 (every model failing transiently, a long chain, many batches)", async () => {
+  const names = Array.from({ length: 10 }, (_, i) => `gemini-x${i}`);
+  const many = Array.from({ length: 120 }, (_, i) => file(`src/f${i}.js`, added(80, `s${i}_`)));
+  const github = fakeGithub({ files: many });
+  // Every model answers 503: not out of quota, so nothing is marked exhausted and nothing waits.
+  const models = fakeModels({ gemini: Object.fromEntries(names.map((n) => [n, () => reply(503, { error: { message: "overloaded" } })])) });
+  const s = setup({ github, models, env: { DRAFT_CHAIN: names.map((n) => `gemini:${n}`).join(","), VERIFY_FALLBACK: "" } });
+  await startRun(s.storage, s.job, s.getNow());
+  let immediate = 0;
+  let steps = 0;
+  const kvBefore = s.env.LEDGER.ops;
+  for (; steps < 300; steps++) {
+    const at = await stepRun(s.ctx, s.job.id);
+    if (at === null) break;
+    // A step that wants to run again at once, 40 times in a row with no batch settled, is a loop.
+    if (at <= s.getNow() + 1) immediate++;
+    else { immediate = 0; s.setNow(at); }
+    assert.ok(immediate < 40, `the run asked to be stepped again at once ${immediate} times in a row (${s.env.LEDGER.ops - kvBefore} KV operations so far)`);
+  }
+  assert.ok(steps < 300, "the run never ended");
+  // It ends honestly: incomplete, never a false 100%, and the status fails.
+  assert.match(github.summaries.at(-1).body, /Incomplete|not reviewed|0 of 120/i);
+  assert.doesNotMatch(github.summaries.at(-1).body, /Coverage: 120 of 120/);
+  assert.notEqual(github.statuses.at(-1).state, "success");
+});
+
+test("a wait after a model stall keeps the status pending, never a neutral success", async () => {
+  const names = Array.from({ length: 10 }, (_, i) => `gemini-y${i}`);
+  const many = Array.from({ length: 120 }, (_, i) => file(`src/g${i}.js`, added(80, `t${i}_`)));
+  const github = fakeGithub({ files: many });
+  const models = fakeModels({ gemini: Object.fromEntries(names.map((n) => [n, () => reply(503, { error: { message: "overloaded" } })])) });
+  const s = setup({ github, models, env: { DRAFT_CHAIN: names.map((n) => `gemini:${n}`).join(","), VERIFY_FALLBACK: "" } });
+  await startRun(s.storage, s.job, s.getNow());
+  let waited = false;
+  for (let i = 0; i < 300; i++) {
+    const at = await stepRun(s.ctx, s.job.id);
+    if (at === null) break;
+    if (at > s.getNow() + 1) {
+      waited = true;
+      const last = github.statuses.at(-1);
+      if (last?.description?.startsWith("Review delayed")) {
+        assert.notEqual(last.state, "success", `a stall wait wrote a neutral success: ${last.description}`);
+        assert.equal(last.state, "pending");
+        assert.match(last.description, /a model did not answer in time/);
+      }
+      s.setNow(at);
+    }
+  }
+  assert.ok(waited, "the run never backed off");
+});
+
+test("stall back-off: none for the first steps, then 5 s doubling to 5 min; a try is counted every STALLS_PER_TRY", () => {
+  for (let n = 1; n <= STALLS_AT_ONCE; n++) assert.equal(stallBackoffMs(n), 0);
+  assert.equal(stallBackoffMs(STALLS_AT_ONCE + 1), 5_000);
+  assert.equal(stallBackoffMs(STALLS_AT_ONCE + 2), 10_000);
+  assert.equal(stallBackoffMs(STALLS_AT_ONCE + 3), 20_000);
+  assert.equal(stallBackoffMs(STALLS_PER_TRY), 300_000);
+  assert.equal(stallBackoffMs(1000), 300_000);
+});
+
+test("a quota wait after a stall is neutral again, with the quota wording", async () => {
+  const many = Array.from({ length: 120 }, (_, i) => file(`src/q${i}.js`, added(80, `q${i}_`)));
+  const github = fakeGithub({ files: many });
+  const names = Array.from({ length: 10 }, (_, i) => `gemini-q${i}`);
+  let quota = false;
+  const gem = Object.fromEntries(names.map((n) => [n, () => (quota ? geminiDay : reply(503, { error: { message: "overloaded" } }))]));
+  const models = fakeModels({ gemini: gem });
+  const s = setup({ github, models, env: { DRAFT_CHAIN: names.map((n) => `gemini:${n}`).join(","), VERIFY_FALLBACK: "" } });
+  await startRun(s.storage, s.job, s.getNow());
+  // Stall until a batch is waiting out a stall back-off.
+  for (let i = 0; i < 40; i++) {
+    const at = await stepRun(s.ctx, s.job.id);
+    if (at !== null && at > s.getNow() + 1) break;
+    if (at !== null) s.setNow(Math.max(at, s.getNow()));
+  }
+  quota = true;
+  for (let i = 0; i < 40; i++) {
+    const at = await stepRun(s.ctx, s.job.id);
+    if (at === null) break;
+    s.setNow(Math.max(at, s.getNow()));
+    const last = github.statuses.at(-1);
+    if (last?.description?.startsWith("Review delayed: waiting for a model provider")) { assert.equal(last.state, "success"); return; }
+  }
+  assert.fail("the quota wait never wrote the neutral status: " + JSON.stringify(github.statuses.slice(-4)));
 });

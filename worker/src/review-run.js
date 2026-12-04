@@ -789,6 +789,12 @@ export function rotatedChain(chain, i, demoted = []) {
   return [...free.slice(k), ...free.slice(0, k), ...slow, ...paid];
 }
 
+// Steps that may end with no answer and no wait before one counts as a failed try, and how long a
+// stalled batch waits before its next step: none for the first STALLS_AT_ONCE, then 5 s doubling to 5 min.
+export const STALLS_PER_TRY = 12;
+export const STALLS_AT_ONCE = 2;
+export const stallBackoffMs = (stalls) => (stalls <= STALLS_AT_ONCE ? 0 : Math.min(300_000, 5_000 * 2 ** (stalls - STALLS_AT_ONCE - 1)));
+
 const earliestWait = (outcomes, now) => {
   const waiting = outcomes.filter((o) => o.kind === "deferred" || (o.kind === "unavailable" && o.resetAt));
   if (!waiting.length) return null;
@@ -823,7 +829,7 @@ async function stageDraft(ctx, run, save) {
   if (!chain.length && resets.length) {
     // Every drafter is out of quota: the batches wait for the first reset.
     const at = Math.min(...resets);
-    for (const { b, i } of todo) { b.waitUntil = at; await ctx.storage.put(batchKey(run.id, i), b); }
+    for (const { b, i } of todo) { b.waitUntil = at; b.stallWait = false; await ctx.storage.put(batchKey(run.id, i), b); }
     return next(ctx, run, save, batches, "pending", "verify");
   }
   // What others said and what the checks report (stageConversation), if read.
@@ -839,20 +845,32 @@ async function stageDraft(ctx, run, save) {
     const tag = randomTag();
     const { instructions, input } = buildPrompt({ repository: run.repo.full, title: run.title, body: run.body, prepared, tag, pass: { index: i + 1, total: batches.length }, context, conversation: renderContext(conversationBuilt, { tag, max: ctx.cfg.conversationChars }).text });
     const chars = instructions.length + input.length;
-    const providers = createProviders(bctx.env, ctx.cfg, rotatedChain(chain, i, demoted), bctx.deps);
+    const providers = createProviders(bctx.env, ctx.cfg, rotatedChain(chain, i + (b.stalls ?? 0), demoted), bctx.deps);
     const d = await draftWithChain({ providers, instructions, modelInput: input, chars, cfg: ctx.cfg, deps: bctx.deps, started, repository: run.repo.full, pr: run.pr, budget: mine });
     run.spend.neurons += d.neurons;
     run.spend.usd += d.usd;
     if (d.answer) {
       b.status = "drafted";
+      b.stalls = 0;
+      b.stallWait = false;
       b.findings = Array.isArray(d.answer.findings) ? d.answer.findings.slice(0, 40) : [];
       b.drafter = { id: d.used.id, kind: d.used.kind, model: d.used.model, label: d.used.label };
       run.drafters[d.used.id] = (run.drafters[d.used.id] ?? 0) + 1;
     } else if (d.outOfStep || d.late || d.timedOut) {
-      // Carried on in the next step.
+      // Carried on in the next step, but never for ever: a step that ends with no answer and no
+      // wait (every model failing without being out of quota, and too few subrequests left to try
+      // the next one) would otherwise be run again at once, for ever. The first few go on at once,
+      // then each waits longer, and a batch that keeps stalling counts a failed try.
+      b.stalls = (b.stalls ?? 0) + 1;
+      const backoff = stallBackoffMs(b.stalls);
+      if (backoff) { b.waitUntil = ctx.deps.now() + backoff; b.stallWait = true; }
+      if (b.stalls >= STALLS_PER_TRY) {
+        b.stalls = 0;
+        if ((b.draftTries = (b.draftTries ?? 0) + 1) >= MAX_TRIES) { b.status = "failed"; b.reason = d.outcomes.at(-1)?.reason ?? "no model could review it in time"; }
+      }
     } else {
       const wait = earliestWait(d.outcomes, ctx.deps.now());
-      if (wait) b.waitUntil = wait;
+      if (wait) { b.waitUntil = wait; b.stallWait = false; }
       else if ((b.draftTries = (b.draftTries ?? 0) + 1) >= MAX_TRIES) { b.status = "failed"; b.reason = d.outcomes.at(-1)?.reason ?? "no model could review it"; }
     }
     await ctx.storage.put(batchKey(run.id, i), b);
@@ -881,11 +899,18 @@ async function next(ctx, run, save, batches, at, nextStage) {
   // reviewed yet: the gate passes and the finished review replaces this status.
   // Once some files are reviewed it stays pending, so a PR is never merged
   // with files unreviewed because the providers ran out.
-  const delayed = `Review delayed: waiting for a model provider to reset at ${new Date(run.waitUntil).toISOString().slice(11, 16)} UTC; ${cov.covered} of ${cov.reviewable} files reviewed so far.`;
+  // A wait after a model stall (failures that are not a quota reset) is never neutral: the
+  // run is not out of quota, so the gate stays pending until something is reviewed.
+  const stalled = left.some((b) => b.stallWait && b.waitUntil > now);
+  const at_ = new Date(run.waitUntil).toISOString().slice(11, 16);
+  const delayed = stalled
+    ? `Review delayed: a model did not answer in time; trying again at ${at_} UTC; ${cov.covered} of ${cov.reviewable} files reviewed so far.`
+    : `Review delayed: waiting for a model provider to reset at ${at_} UTC; ${cov.covered} of ${cov.reviewable} files reviewed so far.`;
+  const neutral = done.size === 0 && !stalled;
   // Held until a non-success write lands, so a failed write cannot clear it.
-  if (done.size === 0) run.heldSuccess = true;
-  await status(ctx, run, done.size > 0 ? "pending" : "success", delayed);
-  if (done.size > 0 && run.lastStatusOk) run.heldSuccess = false;
+  if (neutral) run.heldSuccess = true;
+  await status(ctx, run, neutral ? "success" : "pending", delayed);
+  if (!neutral && run.lastStatusOk) run.heldSuccess = false;
   await save(run);
   return run.waitUntil;
 }
