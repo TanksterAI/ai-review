@@ -1446,8 +1446,12 @@ export class PrState {
           // must still fit after it: held otherwise.
           if (room() < REVIEW_READ) { short = true; return false; }
         }
+        // Named on the list: a writer, with no check. Not named, even on a
+        // complete list: their own permission check decides. The list the
+        // App's token can read can leave out people GitHub counts as writers
+        // (seen live: the repository owner), and the review stage asks the
+        // per-person check, so the decision must not answer differently.
         if (listed && listed.logins.has(String(login).toLowerCase())) return true;
-        if (listed?.complete) return false;
         // Own answers only: a login such as "constructor" must never read an
         // object's inherited member as an answer.
         if (Object.hasOwn(rec.checked, login)) return rec.checked[login] === true;
@@ -1465,14 +1469,9 @@ export class PrState {
         await save();
         return rec.checked[login];
       };
-      // How isWriter came to say no, for the log: a complete collaborators
-      // list that does not name them, their own permission check, or no room
-      // to check (counted as an outsider).
-      const whyNot = (login) => {
-        if (listed?.complete && !listed.logins.has(String(login).toLowerCase())) return "list";
-        if (rec && Object.hasOwn(rec.checked, login)) return "check";
-        return "unchecked";
-      };
+      // How isWriter came to say no, for the log: their own permission
+      // check, or no room to check (counted as an outsider).
+      const whyNot = (login) => (rec && Object.hasOwn(rec.checked, login) ? "check" : "unchecked");
       // A thread resolved by someone without write access counts as open,
       // unless a review since found it fixed, or a writer's resolve/approve
       // vouched for it (both recorded in ACCEPTED).
