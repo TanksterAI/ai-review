@@ -162,6 +162,17 @@ test("major needs Sonnet too: both confirm; they disagree; Sonnet unavailable", 
   assert.equal(cheap.svc.calls.length, 1);
 });
 
+test("a Sonnet drafter never checks itself: its major finding is escalated to Opus, not hidden", async () => {
+  const OPUS = "anthropic:claude-opus-5-5";
+  const sonnetDrafter = { kind: "anthropic", model: "claude-sonnet-5-5" };
+  const t = setup([major], { drafter: sonnetDrafter, ESCALATE_CHAIN: `${SONNET},${OPUS}` }, services({ anthropic: all("confirmed") }));
+  const r = await t.run();
+  assert.deepEqual(r.outcome, { kind: "ok" });
+  assert.equal(statusOf(r, t.classified).status, "confirmed");
+  assert.deepEqual(statusOf(r, t.classified).by, [HAIKU, OPUS]);
+  assert.deepEqual(t.svc.calls.map((c) => c.model), ["claude-haiku-5-5", "claude-opus-5-5"]);
+});
+
 test("the verifier's severity: a minor finding it calls major is escalated, and shown at the higher severity", async () => {
   const svc = services({ anthropic: (m, f) => all("confirmed", { severity: m.includes("haiku") ? "major" : "minor" })(m, f) });
   const s = setup([minor], {}, svc);

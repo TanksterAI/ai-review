@@ -6,7 +6,7 @@
 // what to do, and the default branch is protected, so only a merged change
 // can start a run.
 //
-//   bench/request.json  {id, chain?, verify_chain?, verify?, max_usd?}
+//   bench/request.json  {id, chain?, verify_chain?, escalate_chain?, verify?, max_usd?}
 //   bench/suite.json    {cases: [{id, title?, body?, files: [...], defects: [{path, from, to}]}]}
 //
 // A run starts when `id` differs from the one last finished. Each tick (the
@@ -69,6 +69,10 @@ export function parseRequest(text) {
   if (r.verify_chain !== undefined) {
     out.verifyChain = cleanChain(r.verify_chain);
     if (!out.verifyChain) return null;
+  }
+  if (r.escalate_chain !== undefined) {
+    out.escalateChain = cleanChain(r.escalate_chain);
+    if (!out.escalateChain) return null;
   }
   const cap = r.max_usd === undefined ? DEFAULT_MAX_USD : Number(r.max_usd);
   out.maxUsd = Number.isFinite(cap) && cap > 0 ? Math.min(cap, CEILING_USD) : DEFAULT_MAX_USD;
@@ -158,7 +162,7 @@ export async function benchTick(env, { effects, now = () => Date.now(), sleep, f
     let result;
     let retry = false;
     try {
-      const out = await runBench(env, { title: c.title, body: c.body, files: c.files, verify: request.verify, ...(request.chain ? { chain: request.chain } : {}), ...(request.verifyChain ? { verify_chain: request.verifyChain } : {}) }, { now, sleep, fetch: fetchImpl });
+      const out = await runBench(env, { title: c.title, body: c.body, files: c.files, verify: request.verify, ...(request.chain ? { chain: request.chain } : {}), ...(request.verifyChain ? { verify_chain: request.verifyChain } : {}), ...(request.escalateChain ? { escalate_chain: request.escalateChain } : {}) }, { now, sleep, fetch: fetchImpl });
       if (out.code === 200 && out.body.status === "benched" && !out.body.verified?.stopped) {
         const shown = out.body.shown ?? [];
         result = { id: c.id, ok: true, drafter: out.body.drafter, ...scoreCase(c.defects ?? [], shown), ...usageOf(out.body.usage) };

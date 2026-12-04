@@ -131,3 +131,10 @@ test("scoreCase lets one finding answer only one defect", () => {
   assert.equal(scoreCase(defects, [{ path: "a.js", line: 92 }]).found, 1);
   assert.equal(scoreCase(defects, [{ path: "a.js", line: 91 }, { path: "a.js", line: 93 }]).found, 2);
 });
+
+test("a request may name its own escalation chain (bench only); a bad one is not usable", () => {
+  const ok = parseRequest(JSON.stringify({ id: "r7", escalate_chain: "anthropic:claude-opus-5-5" }));
+  assert.equal(ok.escalateChain, "anthropic:claude-opus-5-5");
+  assert.equal(parseRequest(JSON.stringify({ id: "r7" })).escalateChain, undefined);
+  assert.equal(parseRequest(JSON.stringify({ id: "r7", escalate_chain: "openai:gpt" })), null);
+});
