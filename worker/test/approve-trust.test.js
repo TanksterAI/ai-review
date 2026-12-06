@@ -4,7 +4,7 @@
 // earlier approval of the App's is withdrawn.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { PrState, approveDrafters, approvePolicy, trustAfter } from "../src/pr-state.js";
+import { PrState, approveDrafters, markHolds, trustAfter } from "../src/pr-state.js";
 import { SUMMARY_BASE, draftersOfRun, RUN } from "../src/review-run.js";
 import { doCtx, memoryStorage } from "./helpers.js";
 
@@ -87,19 +87,47 @@ test("a refused dismissal requests changes instead, so no approval of the App's 
 });
 
 test("a review the trusted model drafted approves as before", async () => {
-  const m = await make({ state: { trustedThrough: HEAD, trustedPolicy: approvePolicy(ENV), lastDrafters: [SONNET] } });
+  const m = await make({ state: { trustedThrough: HEAD, trustedBy: [SONNET], lastDrafters: [SONNET] } });
   await decide(m);
   assert.deepEqual(approved(m.calls), [["approve", HEAD]]);
 });
 
-test("a trust mark made under another list, or none, does not approve under this one", async () => {
+test("a trust mark holds only while every model it rests on is on the list", async () => {
+  const list = approveDrafters(ENV);
+  assert.equal(markHolds({ trustedThrough: HEAD, trustedBy: [SONNET] }, list), true);
+  assert.equal(markHolds({ trustedThrough: HEAD, trustedBy: [SONNET, "anthropic:claude-haiku-5-5"] }, list), false);
+  assert.equal(markHolds({ trustedThrough: HEAD }, list), false, "made with drafters unknown, or under no list");
+  assert.equal(markHolds({ trustedThrough: HEAD }, null), true);
   const none = await make({ state: { trustedThrough: HEAD, lastDrafters: [LITE] } });
   await decide(none);
   assert.equal(approved(none.calls).length, 0, "made while the list was unset");
-  assert.match(none.w.summary, /different list of models/);
-  const narrower = await make({ env: { APPROVE_DRAFTERS: "anthropic:claude-opus-5-5" }, state: { trustedThrough: HEAD, trustedPolicy: approvePolicy(ENV), lastDrafters: [SONNET] } });
+  const narrower = await make({ env: { APPROVE_DRAFTERS: "anthropic:claude-opus-5-5" }, state: { trustedThrough: HEAD, trustedBy: [SONNET], lastDrafters: [SONNET] } });
   await decide(narrower);
   assert.equal(approved(narrower.calls).length, 0, "Sonnet taken off the list");
+  assert.match(narrower.w.summary, /different list of models/);
+  const wider = await make({ env: { APPROVE_DRAFTERS: `${ENV.APPROVE_DRAFTERS},gemini:gemini-9` }, state: { trustedThrough: HEAD, trustedBy: [SONNET], lastDrafters: [SONNET] } });
+  await decide(wider);
+  assert.deepEqual(approved(wider.calls), [["approve", HEAD]], "adding a model keeps marks");
+});
+
+test("complete(): an earlier mark that no longer holds cannot carry trust forward, incrementally or through unknown drafters", async () => {
+  const H1 = OLD;
+  // H1 was trusted because Haiku drafted it; Haiku has since left the list.
+  const inc = await make({ state: { lastReviewed: H1, lastCompleteReviewed: H1, trustedThrough: H1, trustedBy: ["anthropic:claude-haiku-5-5"] } });
+  await inc.storage.put("job:j1", { id: "j1", full: false, claimedBy: "worker", claimedAt: NOW, createdAt: NOW });
+  await inc.obj.complete({ jobId: "j1", runId: "worker", reviewedSha: HEAD, fullCoverage: true, drafters: [SONNET], since: H1 });
+  assert.equal((await inc.storage.get("state")).trustedThrough, null, "a Sonnet increment over a mark that no longer holds");
+  const dup = await make({ state: { lastReviewed: HEAD, lastCompleteReviewed: null, trustedThrough: HEAD, trustedBy: ["anthropic:claude-haiku-5-5"] } });
+  await dup.storage.put("job:j1", { id: "j1", full: false, claimedBy: "worker", claimedAt: NOW, createdAt: NOW });
+  await dup.obj.complete({ jobId: "j1", runId: "worker", reviewedSha: HEAD, fullCoverage: true, drafters: null, since: null });
+  assert.equal((await dup.storage.get("state")).trustedThrough, null, "a duplicate run does not re-stamp it");
+  // A holding mark carries forward, and its models go with it.
+  const ok = await make({ state: { lastReviewed: H1, lastCompleteReviewed: H1, trustedThrough: H1, trustedBy: ["anthropic:claude-opus-5-5"] } });
+  await ok.storage.put("job:j1", { id: "j1", full: false, claimedBy: "worker", claimedAt: NOW, createdAt: NOW });
+  await ok.obj.complete({ jobId: "j1", runId: "worker", reviewedSha: HEAD, fullCoverage: true, drafters: [SONNET], since: H1 });
+  const st = await ok.storage.get("state");
+  assert.equal(st.trustedThrough, HEAD);
+  assert.deepEqual(st.trustedBy.sort(), ["anthropic:claude-opus-5-5", SONNET].sort());
 });
 
 test("a writer's forced approval at a head survives the ordinary decisions that follow, but not a new head", async () => {
@@ -152,7 +180,7 @@ test("complete() records whether the head is trusted, from the drafters the run 
   const cases = [
     { drafters: [SONNET], full: true, before: {}, want: HEAD },
     { drafters: [LITE], full: true, before: {}, want: null },
-    { drafters: [SONNET], full: false, before: { lastCompleteReviewed: OLD, trustedThrough: OLD }, want: HEAD },
+    { drafters: [SONNET], full: false, before: { lastCompleteReviewed: OLD, trustedThrough: OLD, trustedBy: [SONNET] }, want: HEAD },
     { drafters: [SONNET], full: false, before: { lastCompleteReviewed: OLD, trustedThrough: null }, want: null },
   ];
   for (const c of cases) {
@@ -241,7 +269,7 @@ test("complete(): unknown drafters never make an untrusted head trusted; a full 
   await dup.obj.complete({ jobId: "j1", runId: "worker", reviewedSha: HEAD, fullCoverage: true, drafters: null, since: null });
   assert.equal((await dup.storage.get("state")).trustedThrough, null);
   // Already trusted at this commit: an unknown re-run keeps it.
-  const kept = await make({ state: { lastReviewed: HEAD, lastCompleteReviewed: null, trustedThrough: HEAD } });
+  const kept = await make({ state: { lastReviewed: HEAD, lastCompleteReviewed: null, trustedThrough: HEAD, trustedBy: [SONNET] } });
   await kept.storage.put("job:j1", { id: "j1", full: false, claimedBy: "worker", claimedAt: NOW, createdAt: NOW });
   await kept.obj.complete({ jobId: "j1", runId: "worker", reviewedSha: HEAD, fullCoverage: true, drafters: null, since: null });
   assert.equal((await kept.storage.get("state")).trustedThrough, HEAD);

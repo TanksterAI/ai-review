@@ -68,11 +68,14 @@ const UNTRUSTED_DISMISS_PER_STEP = 10;
 // approve. A review drafted by any other model still sets the status, but
 // approves nothing: a weak model that finds nothing has not shown the code is
 // sound. Unset: every complete review may approve (the earlier behaviour).
-// The list a trust mark was made under: a mark made under another list (or
-// none) is not trusted under this one.
-export function approvePolicy(env) {
-  const set = approveDrafters(env);
-  return set ? [...set].sort().join(",") : "";
+// Whether a stored trust mark still holds under the current list: it records
+// every model whose drafting it rests on (trustedBy), and holds only while all
+// of them are on the list. Adding a model keeps marks; removing one, or a mark
+// made with drafters unknown, does not hold. With no list, every mark holds.
+export function markHolds(st, list) {
+  if (!st?.trustedThrough) return false;
+  if (!list) return true;
+  return Array.isArray(st.trustedBy) && st.trustedBy.every((d) => list.has(d));
 }
 
 export function approveDrafters(env) {
@@ -538,8 +541,10 @@ export class PrState {
       if (retargeted) {
         st.lastReviewed = null;
         st.lastCompleteReviewed = null;
-        // Trust was earned against the old base.
+        // Trust was earned against the old base; a writer's approval was too.
         st.trustedThrough = null;
+        st.trustedBy = null;
+        await this.ctx.storage.delete("forcedApproval");
         // A review that was already running for the old base must not put its
         // commit back as reviewed when it finishes (complete()).
         st.baseEpoch = (st.baseEpoch ?? 0) + 1;
@@ -1413,7 +1418,7 @@ export class PrState {
     // and an earlier one of the App's is withdrawn (GitHub keeps counting an
     // approval of an older commit). A writer's explicit approve or resolve
     // (force) stays their call; a reopen goes on to its own path.
-    const trustedHere = st.trustedThrough === head && (st.trustedPolicy ?? "") === approvePolicy(this.env);
+    const trustedHere = st.trustedThrough === head && markHolds(st, approveDrafters(this.env));
     if (!item.reopened && !item.force && approveDrafters(this.env) && st.lastCompleteReviewed === head && !trustedHere
       && (await this.ctx.storage.get("forcedApproval")) !== head) {
       const why = st.trustedThrough === head ? "policy" : st.untrustedWhy ?? "drafter";
@@ -1999,15 +2004,21 @@ export class PrState {
       // whole pull request); otherwise the last complete review, unless the
       // job was a full one.
       const start = since !== undefined ? since : (job.full === true ? null : (st.lastCompleteReviewed ?? null));
+      const list = approveDrafters(this.env);
+      // The earlier mark counts only while it holds under the current list.
+      const prior = markHolds(st, list) ? st.trustedThrough : null;
+      const priorBy = prior && Array.isArray(st.trustedBy) ? st.trustedBy : [];
       const ok = known
-        ? trustAfter({ trusted: approveDrafters(this.env), drafters: used, full: start === null, since: start, trustedThrough: st.trustedThrough ?? null })
-        : !approveDrafters(this.env) || st.trustedThrough === reviewedSha;
+        ? trustAfter({ trusted: list, drafters: used, full: start === null, since: start, trustedThrough: prior })
+        : !list || prior === reviewedSha;
       st.trustedThrough = ok ? reviewedSha : null;
-      st.trustedPolicy = approvePolicy(this.env);
+      // The models this mark rests on: this review's, plus (for an incremental
+      // one, or a re-run with drafters unknown) those of the mark before it.
+      st.trustedBy = !ok ? null : known ? [...new Set([...(start === null ? [] : priorBy), ...used])].slice(0, 20) : (prior ? priorBy : null);
+      delete st.trustedPolicy;
       st.lastDrafters = used.slice(0, 10);
       // Why not, for the notice: a drafter outside the list, unknown
       // drafters, or earlier commits a weaker model read.
-      const list = approveDrafters(this.env);
       st.untrustedWhy = ok ? null : !known ? "unknown" : list && !used.every((d) => list.has(d)) ? "drafter" : "baseline";
       st.lastCompleteReviewed = reviewedSha;
       st.lastCompleteClaimedAt = at;
