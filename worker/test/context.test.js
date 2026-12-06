@@ -2,9 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   CONTEXT_CHARS, MAX_GUIDE_FILES, batchContext, callerHits, changedSymbols, contextLine, excerpt, globToRegExp, guideText,
-  indexTests, isSecretPath, isTestPath, parseTree, pickGuidelines, redact, ruleScope, testsFor, wellFormed,
+  indexTests, isSecretPath, isTestPath, parseTree, pickGuidelines, redact, ruleScope, SECRET_FILE_REASON, shieldSecrets, testsFor, wellFormed,
 } from "../src/context.js";
-import { buildPrompt } from "../src/review.js";
+import { annotatePatch, buildPrompt, prepareFiles } from "../src/review.js";
 import { verifierPrompt } from "../src/verify.js";
 
 const sha = (c) => String(c).repeat(40).slice(0, 40);
@@ -412,4 +412,37 @@ test("ruleScope: a comment after a value is not part of it, and a # inside a quo
   // The rule then applies to the file the scope names.
   const text = '---\npaths:\n  - "src/**" # source files\n---\nVerify tokens.';
   assert.ok(guideText([{ path: ".claude/rules/a.md", dir: "", scope: ruleScope(text), text }], ["src/auth.js"], 5000).includes("Verify tokens."));
+});
+
+test("shieldSecrets withholds a secrets file, blanks credentials without moving a line, and leaves clean and deleted files as they are", () => {
+  const key = "sk-live-0123456789abcdefghijKLMN";
+  const patch = `@@ -1,2 +1,3 @@\n const a = 1;\n+const apiKey = "${key}";\n const b = 2;`;
+  const clean = { filename: "src/b.js", status: "modified", patch: "@@ -1 +1 @@\n-x\n+y" };
+  const gone = { filename: "config/secrets.json", status: "removed", patch: "@@ -1 +0,0 @@\n-{}" };
+  const [env, code, same, deleted] = shieldSecrets([
+    { filename: "deploy/.env.production", status: "added", patch: "@@ -0,0 +1 @@\n+TOKEN=abc" },
+    { filename: "src/a.js", status: "modified", patch },
+    clean,
+    gone,
+  ]);
+  assert.equal(env.withheld, SECRET_FILE_REASON);
+  assert.equal(env.patch, undefined, "the patch is dropped, not just hidden");
+  assert.ok(!code.patch.includes(key));
+  assert.equal(code.redacted, true);
+  assert.equal(code.patch.split("\n").length, patch.split("\n").length);
+  assert.deepEqual([...annotatePatch(code.patch).lines], [...annotatePatch(patch).lines], "comment positions do not move");
+  assert.equal(same, clean, "a file with nothing to blank is the same object");
+  assert.equal(deleted, gone, "a deleted file is skipped as deleted elsewhere");
+  assert.deepEqual(shieldSecrets(undefined), []);
+});
+
+test("the single-pass review path sends no secret either: a withheld file is listed as omitted with its reason", () => {
+  const prepared = prepareFiles(shieldSecrets([
+    { filename: ".npmrc", status: "added", patch: "@@ -0,0 +1 @@\n+//registry.npmjs.org/:_authToken=npm_abcdefghijklmnopqrstuvwxyz0123" },
+    { filename: "src/a.js", status: "added", patch: "@@ -0,0 +1 @@\n+const password = \"correct-horse-battery-staple\";" },
+  ]));
+  assert.ok(!prepared.text.includes("npm_abcdefghij"));
+  assert.ok(!prepared.text.includes("correct-horse-battery-staple"));
+  assert.deepEqual(prepared.omitted, [{ path: ".npmrc", reason: SECRET_FILE_REASON }]);
+  assert.deepEqual(prepared.included, ["src/a.js"]);
 });

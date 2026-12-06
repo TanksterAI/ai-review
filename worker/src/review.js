@@ -141,6 +141,7 @@ export function prepareFiles(files, limits = {}) {
     if (f.status === "removed") { omitted.push({ path, reason: "deleted" }); continue; }
     if (SKIP.some((re) => re.test(path))) { omitted.push({ path, reason: "generated or lockfile" }); continue; }
     if (f.patch_omitted === true) { omitted.push({ path, reason: "over the size budget" }); continue; }
+    if (typeof f.withheld === "string") { omitted.push({ path, reason: f.withheld }); continue; }
     if (typeof f.patch !== "string" || f.patch.length === 0) { omitted.push({ path, reason: "binary or no textual diff" }); continue; }
     // Workers Free allows 10 ms of CPU a request, so the patch is cut to the
     // room left before it is annotated: no file is annotated and then thrown

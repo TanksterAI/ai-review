@@ -35,7 +35,7 @@
 // State lives in the Durable Object's storage under run:<job id>, so a step
 // that fails (the alarm throws and is retried) repeats only itself.
 
-import { MAX_CALLER_SYMBOLS, MAX_CONTEXT_FILES, MAX_CONTEXT_FILE_CHARS, MAX_GUIDE_FILES, MAX_TESTS, GUIDE_FILE_CHARS, batchContext, callerHits, changedSymbols, contextLine, indexTests, isSecretPath, parseTree, pickGuidelines, redact, ruleScope, testsFor } from "./context.js";
+import { MAX_CALLER_SYMBOLS, MAX_CONTEXT_FILES, MAX_CONTEXT_FILE_CHARS, MAX_GUIDE_FILES, MAX_TESTS, GUIDE_FILE_CHARS, batchContext, callerHits, changedSymbols, contextLine, indexTests, isSecretPath, parseTree, pickGuidelines, redact, ruleScope, shieldSecrets, testsFor } from "./context.js";
 import { batchPrepared, coverageOf, onlyHidden, planReview, prLimitReason, skipReason, trimLongLines } from "./coverage.js";
 import { unifiedDiff } from "./linediff.js";
 import { createSerial, nextUtcMidnight, utcDay } from "./budget.js";
@@ -150,7 +150,7 @@ export const doneKeyOf = (run) => `donefull:${run.repo.full}#${run.pr}@${run.hea
 // A file's record holds its patch's length, never the patch: the patch is in
 // pieces of its own, so the plan can choose what fits the pull request's
 // limit before it loads any text.
-const META_FIELDS = ["filename", "status", "additions", "deletions", "sha", "previous_filename", "patch_omitted", "synthetic", "unfetched", "binary", "checked", "contentTries", "minified", "hiddenAdded", "hiddenLines"];
+const META_FIELDS = ["filename", "status", "additions", "deletions", "sha", "previous_filename", "patch_omitted", "synthetic", "unfetched", "binary", "checked", "contentTries", "minified", "hiddenAdded", "hiddenLines", "withheld"];
 
 async function putFile(storage, id, i, f, batchChars) {
   const rec = {};
@@ -520,7 +520,8 @@ async function stagePlan(ctx, run, save) {
       files.push(rec);
     }
   }
-  const plan = planReview(files, { batchChars: ctx.cfg.batchChars, maxPrChars: ctx.cfg.maxPrChars });
+  // The diff goes to the model providers: secrets files withheld, credentials blanked.
+  const plan = planReview(shieldSecrets(files), { batchChars: ctx.cfg.batchChars, maxPrChars: ctx.cfg.maxPrChars });
   // GitHub lists 3,000 files at most: any beyond that are not covered.
   if (!run.since && run.changedFiles > run.files) {
     plan.uncovered.push({ path: `(${run.changedFiles - run.files} more files)`, reason: "GitHub lists at most 3,000 files of a pull request" });

@@ -145,6 +145,32 @@ export function redact(text) {
     .replace(BASIC_HEADER, "$1[redacted]");
 }
 
+// Why a file named like a secrets file is not shown to any model. It is listed
+// as not reviewable, like a binary: secret scanning in CI (gitleaks in the
+// shared security workflow) is the check that reads it, not a model.
+export const SECRET_FILE_REASON = "named like a secrets file: withheld from every model (CI's secret scan checks it)";
+
+/**
+ * The changed files as a model may see them. The pull request's own diff goes
+ * to the model providers, so it gets the same shield as the context beside it:
+ * a file named like a secrets file is withheld (its patch dropped, listed as not reviewable),
+ * and anything in a patch that looks like a credential is blanked. Blanking keeps
+ * every line, so diff line numbers and comment positions do not move. A deleted
+ * file is left alone: it is skipped as deleted and its patch is never sent.
+ */
+export function shieldSecrets(files) {
+  return (Array.isArray(files) ? files : []).map((f) => {
+    if (!f || typeof f.filename !== "string" || f.status === "removed") return f;
+    if (isSecretPath(f.filename)) {
+      const { patch: _patch, ...rest } = f;
+      return { ...rest, withheld: SECRET_FILE_REASON };
+    }
+    if (typeof f.patch !== "string" || f.patch.length === 0) return f;
+    const patch = redact(f.patch);
+    return patch === f.patch ? f : { ...f, patch, redacted: true };
+  });
+}
+
 /** The text with any half of a surrogate pair (a cut through an emoji) replaced, so it is well-formed. */
 export const wellFormed = (text) => String(text ?? "").replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "\ufffd");
 

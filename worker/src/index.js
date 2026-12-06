@@ -28,6 +28,7 @@
 
 import { createJwksCache, verifyGithubOidc, OidcError } from "./oidc.js";
 import { buildPrompt, classifyFindings, codeSpan, placeComments, prepareFiles, renderReview, titleLine } from "./review.js";
+import { shieldSecrets } from "./context.js";
 import { draftWithChain } from "./draft.js";
 import { createLedger, createSerial, nextUtcMidnight, utcDay } from "./budget.js";
 import { capacity, createProviders, draftChain, verifyOff } from "./providers.js";
@@ -155,7 +156,7 @@ export async function runReview({ cfg, env, repository, pr, headSha, input, now,
     return res(409, { status: "duplicate", reason: "this commit was already reviewed; pass force to review it again" });
   }
 
-  const prepared = prepareFiles(input.files, { maxChars: cfg.maxChars });
+  const prepared = prepareFiles(shieldSecrets(input.files), { maxChars: cfg.maxChars });
   if (prepared.included.length === 0) {
     log({ ev: "skipped", repository, pr, omitted: prepared.omitted.length });
     return res(200, { status: "skipped", reason: "no reviewable text changes", omitted: prepared.omitted });
