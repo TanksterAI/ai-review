@@ -229,8 +229,11 @@ export function buildPairs(env, cfg) {
     const have = new Set(chain.map(idOf));
     return [...chain, ...parseChain(env.EVAL_CANDIDATES).filter((x) => !have.has(idOf(x)) && have.add(idOf(x)))];
   };
-  const drafters = withCandidates(draftChain(env, cfg));
-  const verifiers = withCandidates(verifierChain(env));
+  // EVAL_CANDIDATE_ROLE: "drafter" or "verifier" measures the candidates in
+  // that role only, so a short window is spent on the role being decided.
+  const role = String(env.EVAL_CANDIDATE_ROLE ?? "").trim().toLowerCase();
+  const drafters = role === "verifier" ? draftChain(env, cfg) : withCandidates(draftChain(env, cfg));
+  const verifiers = role === "drafter" ? verifierChain(env) : withCandidates(verifierChain(env));
   const out = [];
   for (const d of drafters) {
     for (const v of verifiers) {

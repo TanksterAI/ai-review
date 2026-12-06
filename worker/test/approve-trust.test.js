@@ -1,0 +1,332 @@
+// Approval only on a review drafted by a model trusted to approve
+// (APPROVE_DRAFTERS). A weak model that finds nothing has not shown the code
+// is sound, so its review sets the status but approves nothing, and an
+// earlier approval of the App's is withdrawn.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { PrState, approveDrafters, markHolds, trustAfter } from "../src/pr-state.js";
+import { SUMMARY_BASE, draftersOfRun, RUN } from "../src/review-run.js";
+import { doCtx, memoryStorage } from "./helpers.js";
+
+const NOW = Date.UTC(2026, 11, 6, 22, 0, 0);
+const HEAD = "a".repeat(40);
+const OLD = "b".repeat(40);
+const SONNET = "anthropic:claude-sonnet-5-5";
+const LITE = "gemini:gemini-3.5-flash-lite";
+const ENV = { APPROVE_DRAFTERS: `${SONNET}, anthropic:claude-opus-5-5` };
+
+async function make({ env = ENV, state = {}, decision = null } = {}) {
+  const storage = memoryStorage();
+  const calls = [];
+  const w = { decision, summary: null };
+  const fx = {
+    calls,
+    async canWrite() { return true; },
+    async comment() {},
+    async pullRequest() { calls.push(["pullRequest"]); return { state: "open", draft: false, head: { sha: HEAD } }; },
+    async ownThreads() { return []; },
+    async resolveThread() { return true; },
+    async reviewDecision() { calls.push(["reviewDecision"]); return w.decision; },
+    async approve(_r, _p, review) { calls.push(["approve", review.commitId]); w.decision = { state: "APPROVED", commitId: review.commitId, id: 900, approvedIds: [900] }; },
+    async postReview(_r, _p, review) { calls.push(["postReview", review.event]); return { event: review.event }; },
+    async upsert() {},
+    async dismissReview(_r, _p, id) { calls.push(["dismiss", id]); return true; },
+    async upsertSummary(_r, _p, _id, body) { w.summary = body; return 1; },
+  };
+  const obj = new PrState(doCtx(storage), env, { now: () => NOW, effects: fx });
+  await storage.put("key", { repo: "TanksterAI/agent-os", pr: 53 });
+  await storage.put(SUMMARY_BASE, "### Tankster AI Review");
+  await storage.put("state", { lastReviewed: HEAD, lastCompleteReviewed: HEAD, paused: false, closed: false, ...state });
+  return { obj, storage, fx, w, calls };
+}
+
+async function decide(m, item = {}) {
+  await m.obj.outbox({ type: "decide", ...item });
+  for (let i = 0; i < 20 && ((await m.storage.get("outbox")) ?? []).length; i++) {
+    m.obj.ctx.storage.alarm = null;
+    await m.obj.alarm();
+  }
+}
+const approved = (calls) => calls.filter((c) => c[0] === "approve");
+
+test("the trusted list is read from APPROVE_DRAFTERS; unset means every complete review may approve", () => {
+  assert.equal(approveDrafters({}), null);
+  assert.equal(approveDrafters({ APPROVE_DRAFTERS: "  " }), null);
+  assert.deepEqual([...approveDrafters(ENV)], [SONNET, "anthropic:claude-opus-5-5"]);
+});
+
+test("trust follows the drafters and, for an incremental review, the commits before it", () => {
+  const trusted = approveDrafters(ENV);
+  assert.equal(trustAfter({ trusted, drafters: [SONNET], full: true }), true);
+  assert.equal(trustAfter({ trusted, drafters: [SONNET, LITE], full: true }), false, "one weak batch is enough to lose it");
+  assert.equal(trustAfter({ trusted, drafters: [], full: true }), true, "nothing to draft (no reviewable file)");
+  assert.equal(trustAfter({ trusted, drafters: [SONNET], full: false, since: OLD, trustedThrough: OLD }), true);
+  assert.equal(trustAfter({ trusted, drafters: [SONNET], full: false, since: OLD, trustedThrough: null }), false,
+    "a trusted review of the last commits does not vouch for earlier ones a weak model read");
+  assert.equal(trustAfter({ trusted, drafters: [SONNET], full: false, since: null }), true, "a first review covers everything");
+  assert.equal(trustAfter({ trusted: null, drafters: [LITE], full: true }), true, "no list: as before");
+});
+
+test("a complete review by a weak model approves nothing, says why, and withdraws the App's standing approval", async () => {
+  const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE] }, decision: { state: "APPROVED", commitId: OLD, id: 41, approvedIds: [41] } });
+  await decide(m);
+  assert.equal(approved(m.calls).length, 0);
+  assert.deepEqual(m.calls.filter((c) => c[0] === "dismiss"), [["dismiss", 41]]);
+  assert.match(m.w.summary, /Automatic approval withheld/);
+  assert.match(m.w.summary, /gemini-3\.5-flash-lite/);
+  assert.match(m.w.summary, /not trusted to approve/);
+  assert.equal(m.calls.filter((c) => c[0] === "postReview").length, 0, "a dismissal GitHub accepted needs no change request");
+});
+
+test("a refused dismissal requests changes instead, so no approval of the App's still counts", async () => {
+  const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE] }, decision: { state: "APPROVED", commitId: OLD, id: 41, approvedIds: [41] } });
+  m.fx.dismissReview = async () => false;
+  await decide(m);
+  assert.deepEqual(m.calls.filter((c) => c[0] === "postReview"), [["postReview", "REQUEST_CHANGES"]]);
+  assert.equal(approved(m.calls).length, 0);
+});
+
+test("a review the trusted model drafted approves as before", async () => {
+  const m = await make({ state: { trustedThrough: HEAD, trustedBy: [SONNET], lastDrafters: [SONNET] } });
+  await decide(m);
+  assert.deepEqual(approved(m.calls), [["approve", HEAD]]);
+});
+
+test("a trust mark holds only while every model it rests on is on the list", async () => {
+  const list = approveDrafters(ENV);
+  assert.equal(markHolds({ trustedThrough: HEAD, trustedBy: [SONNET] }, list), true);
+  assert.equal(markHolds({ trustedThrough: HEAD, trustedBy: [SONNET, "anthropic:claude-haiku-5-5"] }, list), false);
+  assert.equal(markHolds({ trustedThrough: HEAD }, list), false, "made with drafters unknown, or under no list");
+  assert.equal(markHolds({ trustedThrough: HEAD }, null), true);
+  const none = await make({ state: { trustedThrough: HEAD, lastDrafters: [LITE] } });
+  await decide(none);
+  assert.equal(approved(none.calls).length, 0, "made while the list was unset");
+  const narrower = await make({ env: { APPROVE_DRAFTERS: "anthropic:claude-opus-5-5" }, state: { trustedThrough: HEAD, trustedBy: [SONNET], lastDrafters: [SONNET] } });
+  await decide(narrower);
+  assert.equal(approved(narrower.calls).length, 0, "Sonnet taken off the list");
+  assert.match(narrower.w.summary, /different list of models/);
+  const wider = await make({ env: { APPROVE_DRAFTERS: `${ENV.APPROVE_DRAFTERS},gemini:gemini-9` }, state: { trustedThrough: HEAD, trustedBy: [SONNET], lastDrafters: [SONNET] } });
+  await decide(wider);
+  assert.deepEqual(approved(wider.calls), [["approve", HEAD]], "adding a model keeps marks");
+});
+
+test("complete(): an earlier mark that no longer holds cannot carry trust forward, incrementally or through unknown drafters", async () => {
+  const H1 = OLD;
+  // H1 was trusted because Haiku drafted it; Haiku has since left the list.
+  const inc = await make({ state: { lastReviewed: H1, lastCompleteReviewed: H1, trustedThrough: H1, trustedBy: ["anthropic:claude-haiku-5-5"] } });
+  await inc.storage.put("job:j1", { id: "j1", full: false, claimedBy: "worker", claimedAt: NOW, createdAt: NOW });
+  await inc.obj.complete({ jobId: "j1", runId: "worker", reviewedSha: HEAD, fullCoverage: true, drafters: [SONNET], since: H1 });
+  assert.equal((await inc.storage.get("state")).trustedThrough, null, "a Sonnet increment over a mark that no longer holds");
+  const dup = await make({ state: { lastReviewed: HEAD, lastCompleteReviewed: null, trustedThrough: HEAD, trustedBy: ["anthropic:claude-haiku-5-5"] } });
+  await dup.storage.put("job:j1", { id: "j1", full: false, claimedBy: "worker", claimedAt: NOW, createdAt: NOW });
+  await dup.obj.complete({ jobId: "j1", runId: "worker", reviewedSha: HEAD, fullCoverage: true, drafters: null, since: null });
+  assert.equal((await dup.storage.get("state")).trustedThrough, null, "a duplicate run does not re-stamp it");
+  // A holding mark carries forward, and its models go with it.
+  const ok = await make({ state: { lastReviewed: H1, lastCompleteReviewed: H1, trustedThrough: H1, trustedBy: ["anthropic:claude-opus-5-5"] } });
+  await ok.storage.put("job:j1", { id: "j1", full: false, claimedBy: "worker", claimedAt: NOW, createdAt: NOW });
+  await ok.obj.complete({ jobId: "j1", runId: "worker", reviewedSha: HEAD, fullCoverage: true, drafters: [SONNET], since: H1 });
+  const st = await ok.storage.get("state");
+  assert.equal(st.trustedThrough, HEAD);
+  assert.deepEqual(st.trustedBy.sort(), ["anthropic:claude-opus-5-5", SONNET].sort());
+});
+
+test("a writer's forced approval at a head survives the ordinary decisions that follow, but not a new head", async () => {
+  const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE] } });
+  await decide(m, { force: true });
+  assert.deepEqual(approved(m.calls), [["approve", HEAD]]);
+  // The resolve's thread webhooks queue ordinary decisions at once.
+  await decide(m);
+  await decide(m);
+  assert.equal(m.calls.filter((c) => c[0] === "dismiss" || c[0] === "postReview").length, 0, "kept");
+  // A new commit reviewed by the weak model: withdrawn.
+  const NEW = "c".repeat(40);
+  m.fx.pullRequest = async () => ({ state: "open", draft: false, head: { sha: NEW } });
+  await m.storage.put("state", { ...(await m.storage.get("state")), lastCompleteReviewed: NEW, trustedThrough: null });
+  await decide(m);
+  assert.deepEqual(m.calls.filter((c) => c[0] === "dismiss"), [["dismiss", 900]]);
+});
+
+test("the notice says why: an untrusted drafter, untrusted earlier commits, or unknown drafters", async () => {
+  for (const [why, pattern] of [["drafter", /not trusted to approve: a model that finds nothing/], ["baseline", /earlier commits were reviewed by a model/], ["unknown", /is not known/]]) {
+    const m = await make({ state: { trustedThrough: null, lastDrafters: [SONNET], untrustedWhy: why } });
+    await decide(m);
+    assert.match(m.w.summary, pattern, why);
+  }
+});
+
+test("complete() records why a head is not trusted", async () => {
+  const cases = [[[LITE], undefined, "drafter"], [[SONNET], OLD, "baseline"], [null, null, "unknown"]];
+  for (const [drafters, since, want] of cases) {
+    const m = await make({ state: { lastReviewed: OLD, lastCompleteReviewed: OLD, trustedThrough: null } });
+    await m.storage.put("job:j1", { id: "j1", full: false, claimedBy: "worker", claimedAt: NOW, createdAt: NOW });
+    await m.obj.complete({ jobId: "j1", runId: "worker", reviewedSha: HEAD, fullCoverage: true, drafters, since: since === undefined ? null : since });
+    assert.equal((await m.storage.get("state")).untrustedWhy, want, want);
+  }
+});
+
+test("a writer's explicit approve stays their call, whatever drafted the review", async () => {
+  const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE] } });
+  await decide(m, { force: true });
+  assert.deepEqual(approved(m.calls), [["approve", HEAD]]);
+});
+
+test("with no list set, a weak model's complete review approves (the earlier behaviour)", async () => {
+  const m = await make({ env: {}, state: { trustedThrough: null, lastDrafters: [LITE] } });
+  await decide(m);
+  assert.deepEqual(approved(m.calls), [["approve", HEAD]]);
+});
+
+test("complete() records whether the head is trusted, from the drafters the run used", async () => {
+  const cases = [
+    { drafters: [SONNET], full: true, before: {}, want: HEAD },
+    { drafters: [LITE], full: true, before: {}, want: null },
+    { drafters: [SONNET], full: false, before: { lastCompleteReviewed: OLD, trustedThrough: OLD, trustedBy: [SONNET] }, want: HEAD },
+    { drafters: [SONNET], full: false, before: { lastCompleteReviewed: OLD, trustedThrough: null }, want: null },
+  ];
+  for (const c of cases) {
+    const m = await make({ state: { lastReviewed: OLD, lastCompleteReviewed: null, ...c.before } });
+    await m.storage.put("job:j1", { id: "j1", full: c.full, claimedBy: "worker", claimedAt: NOW, createdAt: NOW });
+    await m.obj.complete({ jobId: "j1", runId: "worker", reviewedSha: HEAD, fullCoverage: true, drafters: c.drafters });
+    const st = await m.storage.get("state");
+    assert.equal(st.trustedThrough, c.want, JSON.stringify(c));
+    assert.deepEqual(st.lastDrafters, c.drafters);
+  }
+});
+
+test("a refused dismissal, a truncated list or a dismissal GitHub keeps listing requests changes once per head, not on every decision", async () => {
+  const refused = await make({ state: { trustedThrough: null, lastDrafters: [LITE] }, decision: { state: "APPROVED", commitId: OLD, id: 41, approvedIds: [41] } });
+  refused.fx.dismissReview = async () => false;
+  await decide(refused);
+  await decide(refused);
+  assert.deepEqual(refused.calls.filter((c) => c[0] === "postReview"), [["postReview", "REQUEST_CHANGES"]]);
+
+  const truncated = await make({ state: { trustedThrough: null, lastDrafters: [LITE] }, decision: { state: null, commitId: null, id: null, approvedIds: [], truncated: true } });
+  await decide(truncated);
+  assert.deepEqual(truncated.calls.filter((c) => c[0] === "postReview"), [["postReview", "REQUEST_CHANGES"]], "an unlisted approval may stand");
+
+  // Accepted earlier (recorded), but GitHub still lists it.
+  const listed = await make({ state: { trustedThrough: null, lastDrafters: [LITE] }, decision: { state: "APPROVED", commitId: OLD, id: 41, approvedIds: [41] } });
+  await listed.storage.put("withdrawn", [41]);
+  await decide(listed);
+  assert.equal(listed.calls.filter((c) => c[0] === "dismiss").length, 0, "never dismissed twice");
+  assert.deepEqual(listed.calls.filter((c) => c[0] === "postReview"), [["postReview", "REQUEST_CHANGES"]]);
+});
+
+test("many standing approvals are dismissed a few an alarm, newest first, and confirmed by reading the list again", async () => {
+  const ids = Array.from({ length: 25 }, (_, i) => 100 + i);
+  const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE] }, decision: { state: "APPROVED", commitId: OLD, id: 124, approvedIds: ids } });
+  const order = [];
+  m.fx.dismissReview = async (_r, _p, id) => {
+    order.push(id);
+    const left = m.w.decision.approvedIds.filter((x) => x !== id);
+    // As GitHub: once none stands, the App's latest review reads dismissed.
+    m.w.decision = { ...m.w.decision, approvedIds: left, state: left.length ? "APPROVED" : "DISMISSED" };
+    return true;
+  };
+  await m.obj.outbox({ type: "decide" });
+  m.obj.ctx.storage.alarm = null;
+  await m.obj.alarm();
+  assert.equal(order.length, 10, "ten in the first alarm");
+  assert.equal(order[0], 124, "newest first");
+  let t = NOW;
+  m.obj.now = () => (t += 2000);
+  for (let i = 0; i < 10; i++) { m.obj.ctx.storage.alarm = null; await m.obj.alarm(); }
+  assert.equal(order.length, 25);
+  assert.equal(m.calls.filter((c) => c[0] === "postReview").length, 0);
+});
+
+test("a notice-only decision on an untrusted head writes the notice and withdraws nothing", async () => {
+  const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE] }, decision: { state: "APPROVED", commitId: OLD, id: 41, approvedIds: [41] } });
+  await decide(m, { noticeOnly: true });
+  assert.equal(m.calls.filter((c) => c[0] === "dismiss" || c[0] === "postReview" || c[0] === "approve").length, 0);
+  assert.match(m.w.summary, /not trusted to approve/);
+});
+
+test("the notice says a full review by a trusted model, not an incremental one, restores trust", async () => {
+  const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE] } });
+  await decide(m);
+  assert.match(m.w.summary, /full review/);
+});
+
+test("a finished Worker run hands complete() its drafters and where it really started", async () => {
+  const m = await make({ state: { lastReviewed: OLD, lastCompleteReviewed: OLD, trustedThrough: null } });
+  const seen = [];
+  m.obj.complete = async (args) => { seen.push(args); return {}; };
+  m.obj.queueDecide = async () => {};
+  // An incremental review that fell back to full after a force-push: since is null.
+  await m.obj.runDone({ id: "r1", drafters: { [SONNET]: 2 }, since: null }, { reviewedSha: HEAD });
+  assert.deepEqual(seen[0].drafters, [SONNET]);
+  assert.equal(seen[0].since, null);
+  // A run that found the commit already reviewed drafted nothing: unknown.
+  await m.obj.runDone({ id: "r2", drafters: {}, since: null, duplicate: true }, { reviewedSha: HEAD });
+  assert.equal(seen[1].drafters, null);
+});
+
+test("complete(): unknown drafters never make an untrusted head trusted; a full read by a trusted model after a fallback does", async () => {
+  // A retarget and back: the commit is found already reviewed, nothing drafted.
+  const dup = await make({ state: { lastReviewed: null, lastCompleteReviewed: null, trustedThrough: null } });
+  await dup.storage.put("job:j1", { id: "j1", full: false, claimedBy: "worker", claimedAt: NOW, createdAt: NOW });
+  await dup.obj.complete({ jobId: "j1", runId: "worker", reviewedSha: HEAD, fullCoverage: true, drafters: null, since: null });
+  assert.equal((await dup.storage.get("state")).trustedThrough, null);
+  // Already trusted at this commit: an unknown re-run keeps it.
+  const kept = await make({ state: { lastReviewed: HEAD, lastCompleteReviewed: null, trustedThrough: HEAD, trustedBy: [SONNET] } });
+  await kept.storage.put("job:j1", { id: "j1", full: false, claimedBy: "worker", claimedAt: NOW, createdAt: NOW });
+  await kept.obj.complete({ jobId: "j1", runId: "worker", reviewedSha: HEAD, fullCoverage: true, drafters: null, since: null });
+  assert.equal((await kept.storage.get("state")).trustedThrough, HEAD);
+  // An incremental job that fell back to full: the run says since null.
+  const fell = await make({ state: { lastReviewed: OLD, lastCompleteReviewed: OLD, trustedThrough: null } });
+  await fell.storage.put("job:j1", { id: "j1", full: false, claimedBy: "worker", claimedAt: NOW, createdAt: NOW });
+  await fell.obj.complete({ jobId: "j1", runId: "worker", reviewedSha: HEAD, fullCoverage: true, drafters: [SONNET], since: null });
+  assert.equal((await fell.storage.get("state")).trustedThrough, HEAD);
+});
+
+test("every APPROVE_DRAFTERS entry in the deployment names a model as kind:model", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const text = await readFile(new URL("../wrangler.jsonc", import.meta.url), "utf8");
+  const m = text.match(/"APPROVE_DRAFTERS":\s*"([^"]*)"/);
+  assert.ok(m, "set in wrangler.jsonc");
+  const list = [...approveDrafters({ APPROVE_DRAFTERS: m[1] })];
+  assert.ok(list.length > 0);
+  for (const id of list) assert.match(id, /^(anthropic|gemini|workers-ai):[\w@/.-]+$/, id);
+});
+
+test("draftersOfRun reads each batch's own drafter; a drafted batch without one makes the list unknown", async () => {
+  const storage = memoryStorage();
+  const key = (i) => `${RUN}r1:batch:${String(i).padStart(4, "0")}`;
+  await storage.put(key(0), { status: "verified", drafter: { id: SONNET } });
+  await storage.put(key(1), { status: "drafted", drafter: { id: LITE } });
+  await storage.put(key(2), { status: "pending" });
+  // run.drafters lost the second model (a stop between the writes): the batches still have it.
+  assert.deepEqual((await draftersOfRun(storage, { id: "r1", batches: 3, drafters: { [SONNET]: 1 } })).sort(), [LITE, SONNET].sort());
+  await storage.put(key(1), { status: "drafted" });
+  assert.equal(await draftersOfRun(storage, { id: "r1", batches: 3 }), null);
+  assert.deepEqual(await draftersOfRun(storage, { id: "r2", batches: 0 }), [], "nothing reviewable");
+  assert.equal(await draftersOfRun(storage, { id: "r3", batches: 2, duplicate: true }), null);
+});
+
+test("a mark that would rest on more models than it can record is not made, rather than cut short", async () => {
+  const many = Array.from({ length: 50 }, (_, i) => `anthropic:m${i}`);
+  const env = { APPROVE_DRAFTERS: [...many, SONNET].join(",") };
+  const m = await make({ env, state: { lastReviewed: OLD, lastCompleteReviewed: OLD, trustedThrough: OLD, trustedBy: many } });
+  await m.storage.put("job:j1", { id: "j1", full: false, claimedBy: "worker", claimedAt: NOW, createdAt: NOW });
+  await m.obj.complete({ jobId: "j1", runId: "worker", reviewedSha: HEAD, fullCoverage: true, drafters: [SONNET], since: OLD });
+  const st = await m.storage.get("state");
+  assert.equal(st.trustedThrough, null);
+  assert.equal(st.trustedBy, null);
+});
+
+test("with no list set, a mark rebuilt over unknown models records them as unknown, so it does not hold once a list is set", async () => {
+  // No list: the earlier mark has no recorded models (a duplicate run, say).
+  const m = await make({ env: {}, state: { lastReviewed: OLD, lastCompleteReviewed: OLD, trustedThrough: OLD } });
+  await m.storage.put("job:j1", { id: "j1", full: false, claimedBy: "worker", claimedAt: NOW, createdAt: NOW });
+  await m.obj.complete({ jobId: "j1", runId: "worker", reviewedSha: HEAD, fullCoverage: true, drafters: [SONNET], since: OLD });
+  const st = await m.storage.get("state");
+  assert.equal(st.trustedThrough, HEAD, "trusted while there is no list");
+  assert.equal(st.trustedBy, null, "resting on unknown models");
+  assert.equal(markHolds(st, approveDrafters(ENV)), false, "so not once a list is set");
+  // A re-run with drafters unknown keeps recorded models only for the same commit.
+  const other = await make({ env: {}, state: { lastReviewed: OLD, lastCompleteReviewed: null, trustedThrough: OLD, trustedBy: [SONNET] } });
+  await other.storage.put("job:j1", { id: "j1", full: false, claimedBy: "worker", claimedAt: NOW, createdAt: NOW });
+  await other.obj.complete({ jobId: "j1", runId: "worker", reviewedSha: HEAD, fullCoverage: true, drafters: null, since: null });
+  assert.equal((await other.storage.get("state")).trustedBy, null);
+});

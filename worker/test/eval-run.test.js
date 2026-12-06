@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { SEEDED } from "../eval/seeded.js";
-import { ALERT_KEY, DEMOTED_KEY, EvalState, SUMMARY_KEY, evalConfig, evalHealth, loadCases, runCell, scopedKv, startEval } from "../src/eval-run.js";
+import { ALERT_KEY, DEMOTED_KEY, EvalState, SUMMARY_KEY, evalConfig, evalHealth, loadCases, paidUntil, runCell, scopedKv, startEval } from "../src/eval-run.js";
 import { buildPairs, caseRev } from "../src/eval-core.js";
 import { countSubrequests } from "../src/review-run.js";
 import { STEP_SUBREQUESTS } from "../src/review-run.js";
@@ -391,6 +391,20 @@ test("/healthz carries the precision exactly, so a record copied from it cannot 
   const h = await evalHealth(kv);
   assert.equal(h.pairs[0].precision, 132 / 139);
   assert.ok(h.pairs[0].precision < 0.95);
+});
+
+test("EVAL_PAID_UNTIL runs the paid pairs on other days too, up to and including that date, so a candidate is measured without waiting for Sunday", async () => {
+  const env = { ANTHROPIC_API_KEY: "sk", VERIFY_CHAIN: "anthropic:claude-haiku-5-5", VERIFY_FALLBACK: "gemini:gemma-4-31b-it" };
+  const day = new Date(MON).toISOString().slice(0, 10);
+  const open = setup({ env: { ...env, EVAL_PAID_UNTIL: day } });
+  assert.equal((await start(open)).paid, true, "the last day counts");
+  // The day before: the same Monday that ran paid above is free again.
+  const past = setup({ env: { ...env, EVAL_PAID_UNTIL: new Date(MON - 86_400_000).toISOString().slice(0, 10) } });
+  assert.equal((await start(past)).paid, false, "after the date, Sundays only again");
+  for (const bad of ["", "tomorrow", "2026-13-40", "2026-02-31", "2026-12-09T00:00", undefined]) {
+    assert.equal(paidUntil(bad), null, String(bad));
+  }
+  assert.equal(paidUntil("2026-12-09"), Date.UTC(2026, 11, 9, 23, 59, 59, 999));
 });
 
 test("a paid cell starts only if the dearest one so far would still fit under the run's dollar limit", async () => {

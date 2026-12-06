@@ -318,10 +318,28 @@ async function status(ctx, run, state, description) {
   }
 }
 
+// Who drafted a finished run's batches, read from the batches themselves:
+// run.drafters is saved apart from them, so a stop between the two writes
+// could lose a model. null (unknown) when a drafted batch has no drafter
+// recorded, or the run drafted nothing because the commit was already reviewed.
+export async function draftersOfRun(storage, run) {
+  if (run.duplicate) return null;
+  if (!Number.isInteger(run.batches) || run.batches <= 0) return [];
+  const ids = new Set();
+  for (let i = 0; i < run.batches; i++) {
+    const b = await storage.get(batchKey(run.id, i));
+    if (!b || b.status === "pending" || b.status === "failed") continue;
+    if (typeof b.drafter?.id !== "string") return null;
+    ids.add(b.drafter.id);
+  }
+  return [...ids];
+}
+
 async function finish(ctx, run, save, { state, description, posted = false, gaveUp = false, reviewedSha = null }) {
   if (state) await status(ctx, run, state, description);
   // Before the run is marked done (a done run is not picked up again): any
   // follow-up the gate needs, such as resetting a held success, is handed over.
+  if (reviewedSha) run.drafterIds = await draftersOfRun(ctx.storage, run);
   await ctx.beforeDone?.(run, { reviewedSha, state });
   run.stage = "done";
   run.outcome = { state, posted, gaveUp };
@@ -346,6 +364,9 @@ async function stagePr(ctx, run, save) {
   // characters of them.
   if (!run.force && (await ctx.env.LEDGER?.get(doneKeyOf(run)))) {
     ctx.deps.log?.({ ev: "run_duplicate", repository: run.repo.full, pr: run.pr });
+    // Nothing was drafted in this run: who drafted that earlier review is
+    // not known here, so it vouches for nothing (pr-state.js, trust).
+    run.duplicate = true;
     return finish(ctx, run, save, { state: "success", description: "This commit was already reviewed at 100% coverage.", reviewedSha: run.headSha });
   }
   await status(ctx, run, "pending", "Reviewing every changed file…");

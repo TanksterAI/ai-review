@@ -2065,11 +2065,15 @@ test("a retarget forgets what was reviewed against the old base, so the head is 
   await obj.claim({ jobId: j.jobId, runId: "1" });
   await obj.complete({ jobId: j.jobId, runId: "1", reviewedSha: "a".repeat(40), fullCoverage: true });
   assert.equal((await storage.get("state")).lastCompleteReviewed, "a".repeat(40));
+  await storage.put("state", { ...(await storage.get("state")), trustedThrough: "a".repeat(40) });
+  await storage.put("forcedApproval", "a".repeat(40));
   const r = await obj.onEvent({ delivery: "2", ev: review({ action: "edited", baseRef: "release" }) });
   assert.equal(r.action, "job");
   const st = await storage.get("state");
   assert.equal(st.lastReviewed, null);
   assert.equal(st.lastCompleteReviewed, null);
+  assert.equal(st.trustedThrough, null, "trust earned against the old base goes too");
+  assert.equal(await storage.get("forcedApproval"), undefined, "and a writer's approval of it");
   assert.equal((await storage.get(`job:${r.jobId}`)).since, null);
 });
 
