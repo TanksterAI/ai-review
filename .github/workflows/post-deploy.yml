@@ -89,6 +89,13 @@ jobs:
               fi
             else
               bad=0
+              # A manual run has nothing to wait for: a serving version that
+              # answers but names no commit was deployed before tagging, or by
+              # hand without --tag.
+              if [ "${COMMIT}" = serving ] && [ -n "${version}" ] && [ -z "${commit}" ]; then
+                echo "::error title=Serving version names no commit::Version ${version} answers HTTP ${code} but does not report its commit (deployed before tagging, or by hand without --tag <sha>). Redeploy it through Workers Builds."
+                exit 1
+              fi
               now="HTTP ${code}, serving commit ${commit:-unknown}"
               if [ "${now}" != "${last}" ]; then
                 echo "Waiting for ${target}: ${now}"
@@ -96,7 +103,9 @@ jobs:
               fi
             fi
             if [ "$(date +%s)" -ge "${deadline}" ]; then
-              if [ "${code}" -ge 500 ] 2>/dev/null && [ -z "${commit}" ]; then
+              if [ "${COMMIT}" = serving ]; then
+                echo "::error title=No healthy answer::No answer from the serving version named its commit within ${WAIT_SECONDS}s (last: HTTP ${code}). Check the Worker's logs and Sentry."
+              elif [ "${code}" -ge 500 ] 2>/dev/null && [ -z "${commit}" ]; then
                 echo "::error title=Deploy may be live and failing::No answer named ${target} within ${WAIT_SECONDS}s, and the last answers were HTTP ${code} with no commit: the new version is probably serving and throwing. Check the Worker's logs and Sentry, then this commit's Workers Build."
               else
                 echo "::error title=No deploy of this commit::${target} was not serving within ${WAIT_SECONDS}s (last: HTTP ${code}, serving ${commit:-unknown}). Check this commit's Workers Build in Cloudflare."
