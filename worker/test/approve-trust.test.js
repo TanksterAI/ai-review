@@ -146,6 +146,58 @@ test("a writer's forced approval at a head survives the ordinary decisions that 
   assert.deepEqual(m.calls.filter((c) => c[0] === "dismiss"), [["dismiss", 900]]);
 });
 
+test("a writer's forced decision over an approval already standing at the head is kept too", async () => {
+  // An approval of the App's at this head from before the gate (or a lost record).
+  const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE] }, decision: { state: "APPROVED", commitId: HEAD, id: 77, approvedIds: [77] } });
+  await decide(m, { force: true });
+  assert.equal(approved(m.calls).length, 0, "already approved: nothing new filed");
+  assert.equal(await m.storage.get("forcedApproval"), HEAD);
+  await decide(m);
+  assert.equal(m.calls.filter((c) => c[0] === "dismiss" || c[0] === "postReview").length, 0, "the writer's call stands");
+});
+
+test("the dismissal message gives the same reason as the notice", async () => {
+  for (const [why, pattern] of [["baseline", /Earlier commits/], ["unknown", /is not known/], ["policy", /different list of models/], ["drafter", /reviewed by a model that is not trusted/]]) {
+    const m = await make({ state: { trustedThrough: null, lastDrafters: [SONNET], untrustedWhy: why }, decision: { state: "APPROVED", commitId: OLD, id: 41, approvedIds: [41] } });
+    const msgs = [];
+    m.fx.dismissReview = async (_r, _p, id, message) => { m.calls.push(["dismiss", id]); msgs.push(message); return true; };
+    await decide(m);
+    assert.equal(msgs.length, 1, why);
+    assert.match(msgs[0], pattern, why);
+  }
+});
+
+test("a failed notice does not stop the dismissals being confirmed", async () => {
+  const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE] }, decision: { state: "APPROVED", commitId: OLD, id: 41, approvedIds: [41] } });
+  m.fx.upsertSummary = async () => { throw new Error("GitHub 502"); };
+  const res = await m.obj.withholdUntrusted(m.fx, { repo: "TanksterAI/agent-os", pr: 53 }, HEAD, "tankster-ai-review", [LITE], "drafter");
+  assert.deepEqual(m.calls.filter((c) => c[0] === "dismiss"), [["dismiss", 41]]);
+  assert.ok(res && typeof res.holdUntil === "number", "the confirming hold is still returned");
+  assert.ok(((await m.storage.get("outbox")) ?? []).some((x) => x.type === "decide" && x.noticeOnly), "the notice is retried");
+});
+
+test("a failed notice on the last step is retried, so the summary stops saying approved", async () => {
+  const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE] }, decision: { state: "APPROVED", commitId: OLD, id: 41, approvedIds: [41] } });
+  let fail = true;
+  m.fx.upsertSummary = async (_r, _p, _id, body) => { if (fail) { fail = false; throw new Error("GitHub 502"); } m.w.summary = body; return 1; };
+  m.fx.dismissReview = async () => false; // the last step: changes requested, no hold
+  await decide(m);
+  assert.match(m.w.summary ?? "", /Automatic approval withheld/);
+});
+
+test("a reopen clears a writer's forced approval: the next ordinary decision meets the trust gate", async () => {
+  const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE] } });
+  await decide(m, { force: true });
+  assert.equal(await m.storage.get("forcedApproval"), HEAD);
+  await m.obj.onEvent({ delivery: "d1", ev: { kind: "thread", action: "unresolved", repo: "TanksterAI/agent-os", pr: 53, sender: { login: "rishitank", bot: false }, threadId: "t1" } });
+  assert.equal(await m.storage.get("forcedApproval"), undefined);
+  // The thread resolved again: an ordinary decision, which the gate now stops.
+  const before = m.calls.length;
+  await decide(m);
+  assert.equal(approved(m.calls.slice(before)).length, 0);
+  assert.deepEqual(m.calls.slice(before).filter((c) => c[0] === "dismiss"), [["dismiss", 900]], "the forced approval is withdrawn");
+});
+
 test("the notice says why: an untrusted drafter, untrusted earlier commits, or unknown drafters", async () => {
   for (const [why, pattern] of [["drafter", /not trusted to approve: a model that finds nothing/], ["baseline", /earlier commits were reviewed by a model/], ["unknown", /is not known/]]) {
     const m = await make({ state: { trustedThrough: null, lastDrafters: [SONNET], untrustedWhy: why } });
