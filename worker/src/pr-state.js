@@ -2017,7 +2017,12 @@ export class PrState {
       // one, or a re-run with drafters unknown) those of the mark before it.
       // Never cut short: a dropped model could leave the list and the mark
       // still hold, so past the bound the mark is not made at all.
-      const by = !ok ? null : known ? [...new Set([...(start === null ? [] : priorBy), ...used])] : (prior ? priorBy : null);
+      // An incremental review over a mark whose models are not recorded rests
+      // on unknown ones (null), as does a re-run of any other commit.
+      const priorKnown = Array.isArray(st.trustedBy);
+      const by = !ok ? null
+        : known ? (start === null ? [...new Set(used)] : prior && priorKnown ? [...new Set([...priorBy, ...used])] : null)
+          : (prior === reviewedSha && priorKnown ? priorBy : null);
       const fits = by === null || by.length <= MAX_TRUSTED_BY;
       st.trustedThrough = ok && fits ? reviewedSha : null;
       st.trustedBy = ok && fits ? by : null;
@@ -2025,7 +2030,7 @@ export class PrState {
       st.lastDrafters = used.slice(0, 10);
       // Why not, for the notice: a drafter outside the list, unknown
       // drafters, or earlier commits a weaker model read.
-      st.untrustedWhy = ok ? null : !known ? "unknown" : list && !used.every((d) => list.has(d)) ? "drafter" : "baseline";
+      st.untrustedWhy = ok && fits ? null : !known || !fits ? "unknown" : list && !used.every((d) => list.has(d)) ? "drafter" : "baseline";
       st.lastCompleteReviewed = reviewedSha;
       st.lastCompleteClaimedAt = at;
     }

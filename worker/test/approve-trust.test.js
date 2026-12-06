@@ -314,3 +314,19 @@ test("a mark that would rest on more models than it can record is not made, rath
   assert.equal(st.trustedThrough, null);
   assert.equal(st.trustedBy, null);
 });
+
+test("with no list set, a mark rebuilt over unknown models records them as unknown, so it does not hold once a list is set", async () => {
+  // No list: the earlier mark has no recorded models (a duplicate run, say).
+  const m = await make({ env: {}, state: { lastReviewed: OLD, lastCompleteReviewed: OLD, trustedThrough: OLD } });
+  await m.storage.put("job:j1", { id: "j1", full: false, claimedBy: "worker", claimedAt: NOW, createdAt: NOW });
+  await m.obj.complete({ jobId: "j1", runId: "worker", reviewedSha: HEAD, fullCoverage: true, drafters: [SONNET], since: OLD });
+  const st = await m.storage.get("state");
+  assert.equal(st.trustedThrough, HEAD, "trusted while there is no list");
+  assert.equal(st.trustedBy, null, "resting on unknown models");
+  assert.equal(markHolds(st, approveDrafters(ENV)), false, "so not once a list is set");
+  // A re-run with drafters unknown keeps recorded models only for the same commit.
+  const other = await make({ env: {}, state: { lastReviewed: OLD, lastCompleteReviewed: null, trustedThrough: OLD, trustedBy: [SONNET] } });
+  await other.storage.put("job:j1", { id: "j1", full: false, claimedBy: "worker", claimedAt: NOW, createdAt: NOW });
+  await other.obj.complete({ jobId: "j1", runId: "worker", reviewedSha: HEAD, fullCoverage: true, drafters: null, since: null });
+  assert.equal((await other.storage.get("state")).trustedBy, null);
+});
