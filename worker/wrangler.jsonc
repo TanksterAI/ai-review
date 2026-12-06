@@ -90,8 +90,9 @@
     "EVAL_MAX_CELLS": "40",
     // Measuring Sonnet 5.5 as a drafter (README.md, "Adding a model"): paid
     // pairs run every night until EVAL_PAID_UNTIL, up to EVAL_USD_CAP a run.
-    // At most 4 nights x $0.25 = $1. Revert both, and EVAL_USD_CAP to 0.15,
-    // once it is measured.
+    // About 4 nights x $0.25 = $1 (a run can pass its limit by one cell; the
+    // $6/day cap still bounds everything). Revert these, and EVAL_USD_CAP to
+    // 0.15 (it applies on Sundays too meanwhile), once it is measured.
     "EVAL_CANDIDATES": "anthropic:claude-sonnet-5-5",
     "EVAL_CANDIDATE_ROLE": "drafter",
     "EVAL_PAID_UNTIL": "2026-12-10",

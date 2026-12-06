@@ -4,8 +4,8 @@
 // earlier approval of the App's is withdrawn.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { PrState, approveDrafters, trustAfter } from "../src/pr-state.js";
-import { SUMMARY_BASE } from "../src/review-run.js";
+import { PrState, approveDrafters, approvePolicy, trustAfter } from "../src/pr-state.js";
+import { SUMMARY_BASE, draftersOfRun, RUN } from "../src/review-run.js";
 import { doCtx, memoryStorage } from "./helpers.js";
 
 const NOW = Date.UTC(2026, 11, 6, 22, 0, 0);
@@ -87,9 +87,53 @@ test("a refused dismissal requests changes instead, so no approval of the App's 
 });
 
 test("a review the trusted model drafted approves as before", async () => {
-  const m = await make({ state: { trustedThrough: HEAD, lastDrafters: [SONNET] } });
+  const m = await make({ state: { trustedThrough: HEAD, trustedPolicy: approvePolicy(ENV), lastDrafters: [SONNET] } });
   await decide(m);
   assert.deepEqual(approved(m.calls), [["approve", HEAD]]);
+});
+
+test("a trust mark made under another list, or none, does not approve under this one", async () => {
+  const none = await make({ state: { trustedThrough: HEAD, lastDrafters: [LITE] } });
+  await decide(none);
+  assert.equal(approved(none.calls).length, 0, "made while the list was unset");
+  assert.match(none.w.summary, /different list of models/);
+  const narrower = await make({ env: { APPROVE_DRAFTERS: "anthropic:claude-opus-5-5" }, state: { trustedThrough: HEAD, trustedPolicy: approvePolicy(ENV), lastDrafters: [SONNET] } });
+  await decide(narrower);
+  assert.equal(approved(narrower.calls).length, 0, "Sonnet taken off the list");
+});
+
+test("a writer's forced approval at a head survives the ordinary decisions that follow, but not a new head", async () => {
+  const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE] } });
+  await decide(m, { force: true });
+  assert.deepEqual(approved(m.calls), [["approve", HEAD]]);
+  // The resolve's thread webhooks queue ordinary decisions at once.
+  await decide(m);
+  await decide(m);
+  assert.equal(m.calls.filter((c) => c[0] === "dismiss" || c[0] === "postReview").length, 0, "kept");
+  // A new commit reviewed by the weak model: withdrawn.
+  const NEW = "c".repeat(40);
+  m.fx.pullRequest = async () => ({ state: "open", draft: false, head: { sha: NEW } });
+  await m.storage.put("state", { ...(await m.storage.get("state")), lastCompleteReviewed: NEW, trustedThrough: null });
+  await decide(m);
+  assert.deepEqual(m.calls.filter((c) => c[0] === "dismiss"), [["dismiss", 900]]);
+});
+
+test("the notice says why: an untrusted drafter, untrusted earlier commits, or unknown drafters", async () => {
+  for (const [why, pattern] of [["drafter", /not trusted to approve: a model that finds nothing/], ["baseline", /earlier commits were reviewed by a model/], ["unknown", /is not known/]]) {
+    const m = await make({ state: { trustedThrough: null, lastDrafters: [SONNET], untrustedWhy: why } });
+    await decide(m);
+    assert.match(m.w.summary, pattern, why);
+  }
+});
+
+test("complete() records why a head is not trusted", async () => {
+  const cases = [[[LITE], undefined, "drafter"], [[SONNET], OLD, "baseline"], [null, null, "unknown"]];
+  for (const [drafters, since, want] of cases) {
+    const m = await make({ state: { lastReviewed: OLD, lastCompleteReviewed: OLD, trustedThrough: null } });
+    await m.storage.put("job:j1", { id: "j1", full: false, claimedBy: "worker", claimedAt: NOW, createdAt: NOW });
+    await m.obj.complete({ jobId: "j1", runId: "worker", reviewedSha: HEAD, fullCoverage: true, drafters, since: since === undefined ? null : since });
+    assert.equal((await m.storage.get("state")).untrustedWhy, want, want);
+  }
 });
 
 test("a writer's explicit approve stays their call, whatever drafted the review", async () => {
@@ -216,4 +260,18 @@ test("every APPROVE_DRAFTERS entry in the deployment names a model as kind:model
   const list = [...approveDrafters({ APPROVE_DRAFTERS: m[1] })];
   assert.ok(list.length > 0);
   for (const id of list) assert.match(id, /^(anthropic|gemini|workers-ai):[\w@/.-]+$/, id);
+});
+
+test("draftersOfRun reads each batch's own drafter; a drafted batch without one makes the list unknown", async () => {
+  const storage = memoryStorage();
+  const key = (i) => `${RUN}r1:batch:${String(i).padStart(4, "0")}`;
+  await storage.put(key(0), { status: "verified", drafter: { id: SONNET } });
+  await storage.put(key(1), { status: "drafted", drafter: { id: LITE } });
+  await storage.put(key(2), { status: "pending" });
+  // run.drafters lost the second model (a stop between the writes): the batches still have it.
+  assert.deepEqual((await draftersOfRun(storage, { id: "r1", batches: 3, drafters: { [SONNET]: 1 } })).sort(), [LITE, SONNET].sort());
+  await storage.put(key(1), { status: "drafted" });
+  assert.equal(await draftersOfRun(storage, { id: "r1", batches: 3 }), null);
+  assert.deepEqual(await draftersOfRun(storage, { id: "r2", batches: 0 }), [], "nothing reviewable");
+  assert.equal(await draftersOfRun(storage, { id: "r3", batches: 2, duplicate: true }), null);
 });
