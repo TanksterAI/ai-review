@@ -513,12 +513,18 @@ export default {
 
 export { isKvDailyLimit };
 
-// Which Worker version is serving, and when it was deployed (the version
-// metadata binding): lets a post-deploy check tell a new deploy from the old.
+// Which Worker version is serving, when it was deployed, and which commit it
+// was built from (the version metadata binding; Workers Builds deploys with
+// --tag set to the commit SHA). Lets a post-deploy check wait for its own
+// commit rather than guess from times.
 function deployment(env) {
   const m = env?.CF_VERSION_METADATA;
   if (typeof m?.id !== "string") return {};
-  return { version: m.id, ...(typeof m.timestamp === "string" ? { deployed_at: m.timestamp } : {}) };
+  return {
+    version: m.id,
+    ...(typeof m.tag === "string" && /^[0-9a-f]{40}$/.test(m.tag) ? { commit: m.tag } : {}),
+    ...(typeof m.timestamp === "string" ? { deployed_at: m.timestamp } : {}),
+  };
 }
 
 async function health(env) {
