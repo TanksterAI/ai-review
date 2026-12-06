@@ -586,3 +586,23 @@ test("shieldPatch blanks a base64-encoded PEM (Kubernetes and Helm values), and 
   const yaml = "@@ -0,0 +2 @@\n+  replicas: 3\n+  image: ghcr.io/tanksterai/ai-review:sha-1a2b3c4";
   assert.equal(shieldPatch(yaml), yaml);
 });
+
+test("shieldPatch: a padded last key line in a call inside a pair, and a full key line in any code outside one, are blanked; paths are not", () => {
+  const pair = [
+    "@@ -0,0 +1,4 @@",
+    "+sb.append(\"-----BEGIN PRIVATE KEY-----\\n\");",
+    "+sb.append(\"Zm9vYmFyYmF6==\\n\");",
+    "+sb.append(\"-----END PRIVATE KEY-----\\n\");",
+    "+int padding = 2;",
+  ].join("\n");
+  const out = shieldPatch(pair);
+  assert.ok(!out.includes("Zm9vYmFyYmF6"), out);
+  assert.match(out, /int padding = 2;/);
+  const body = "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun";
+  for (const wrapped of [`sb.append("${body}\\n");`, `concat!("${body}\\n",`, `buf.write("${body}")`, `"${body}".encode()`,
+    `line1 = "${body}"`, `{"${body}"}`, `["${body}"]`, `${body}  # comment`]) {
+    assert.ok(!shieldPatch(`@@ -20 +20 @@\n ${wrapped}`).includes(body.slice(10, 40)), wrapped);
+  }
+  const path = "+import { Chart } from \"../packages/Core2/src/components/dashboards/revenue/RevenueChartPanel3\";";
+  assert.equal(shieldPatch(`@@ -0,0 +1 @@\n${path}`), `@@ -0,0 +1 @@\n${path}`);
+});

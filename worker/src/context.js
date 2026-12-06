@@ -205,8 +205,16 @@ const KEY_RUN = /[A-Za-z0-9+/]{32,}={0,2}/g;
 const shortKeyLine = (body) => {
   const t = keyToken(body);
   if (/^[A-Za-z0-9+/]{4,}={0,2}$/.test(t) && /[0-9+/=]/.test(t)) return true;
+  if (/[A-Za-z0-9+/]{6,}={1,2}(?![A-Za-z0-9+/=])/.test(body) && /[A-Za-z0-9+/]*[0-9][A-Za-z0-9+/]*={1,2}/.test(body)) return true;
   return (body.match(KEY_RUN) ?? []).some((run) => /[A-Z]/.test(run) && /[a-z]/.test(run) && /[0-9]/.test(run));
 };
+// Outside a pair, a line holding one base64 run of 60 or more with upper case,
+// lower case and a digit, wrapped in any code (sb.append("…"), "…".encode(),
+// {"…"}): a full key line from a split or middle-only edit. Paths are
+// excepted by their slashes: a 60-character path has more than three.
+const LONG_RUN = /[A-Za-z0-9+/]{60,}={0,2}/g;
+const longKeyRun = (body) => (body.match(LONG_RUN) ?? []).some((run) =>
+  /[A-Z]/.test(run) && /[a-z]/.test(run) && /[0-9]/.test(run) && (run.match(/\//g) ?? []).length <= 3);
 // "-----BEGIN" base64-encoded, as a key appears in Kubernetes secrets, Helm
 // values and CI variables: the whole line is a key, however it is wrapped.
 const ENCODED_PEM = /LS0tLS1CRUdJTi/;
@@ -230,7 +238,7 @@ export function shieldPatch(patch) {
       out.push(prefix + redact(body));
       continue;
     }
-    const isKey = ENCODED_PEM.test(body) || keyBodyLine(body) || (inKey && shortKeyLine(body));
+    const isKey = ENCODED_PEM.test(body) || keyBodyLine(body) || longKeyRun(body) || (inKey && shortKeyLine(body));
     out.push(prefix + (isKey ? "[redacted]" : redact(body)));
   }
   return out.join("\n");
