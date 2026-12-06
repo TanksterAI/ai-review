@@ -531,3 +531,21 @@ test("shieldPatch: code between two PEM constants stays visible, and a key split
   // A 40-character hex SHA (no upper and lower case mix) is not taken for a key.
   assert.match(shieldPatch(`@@ -1 +1 @@\n+const sha = "${"a1".repeat(20)}";`), /a1a1a1/);
 });
+
+test("shieldPatch never blanks ordinary code: long calls and bare words stay visible, inside a PEM pair too", () => {
+  const code = [
+    "await uploadToS3(bucketName, objectKey, fileBuffer)",
+    "return encodeBase64(hashSha256(payloadBytes, secretSalt))",
+    "initialiseOAuth2Client(clientId, redirectUri, scopes)",
+    "doSomethingImportant(firstArgument1, secondArgument2, thirdArg3);",
+    "print(userName1, accountId2, transactionRef3, sessionToken4)",
+  ];
+  const patch = ["@@ -0,0 +1,9 @@", "+const B = \"-----BEGIN PRIVATE KEY-----\";", ...code.map((l) => `+${l}`), "+return der", "+else", "+const E = \"-----END PRIVATE KEY-----\";"].join("\n");
+  const out = shieldPatch(patch);
+  for (const l of [...code, "return der", "else"]) assert.ok(out.includes(l), `${l} stays visible`);
+  // A key line wrapped in code is still a key line.
+  const body = "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun";
+  for (const wrapped of [`  "${body}\\n" +`, `+ '${body}',`, `\`${body}\``, `${body});`]) {
+    assert.ok(!shieldPatch(`@@ -0,0 +1 @@\n+${wrapped}`).includes(body.slice(10, 40)), wrapped);
+  }
+});

@@ -153,14 +153,23 @@ export const SECRET_FILE_REASON = "named like a secrets file: withheld from ever
 // A hunk header: git copies the nearest line above the hunk after the second
 // "@@" (often an assignment), so that text is shielded like any other.
 const HUNK = /^(@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)(.*)$/;
-// A line of a key or certificate body: one run of base64 of PEM width or more,
-// with upper case, lower case and digits, once the quotes, concatenation and
-// escaped newlines code wraps around it are taken off. Judged line by line, so
-// a key is blanked wherever its lines are (in one hunk, across two, or only its
-// middle changed) and code between two PEM constants is never taken for one.
+// A line of a key or certificate body: one unbroken base64 token of 40
+// characters or more, with upper case, lower case and digits (keyToken).
+// Judged line by line, so a key is blanked wherever its lines are (in one
+// hunk, across two, or only its middle changed), and code (calls, spaces,
+// operators) is never taken for one.
 const KEY_BODY = /^[A-Za-z0-9+/]{40,}={0,2}$/;
+// The one token a line holds once the code around a key line is taken off: a
+// leading or trailing "+" (concatenation), a trailing "," ";" or ")", the
+// quotes around it and escaped newlines. Anything with a space, a call or an
+// operator left inside is code, never a key line.
+const keyToken = (body) => body.trim()
+  .replace(/^\+\s*/, "").replace(/\s*\+$/, "")
+  .replace(/[,;)]+$/, "")
+  .replace(/^["'`]/, "").replace(/["'`]$/, "")
+  .replace(/\\[nr]/g, "");
 const keyBodyLine = (body) => {
-  const t = body.replace(/\\[nr]/g, "").replace(/[\s"'`+,;()]/g, "");
+  const t = keyToken(body);
   return KEY_BODY.test(t) && /[A-Z]/.test(t) && /[a-z]/.test(t) && /[0-9]/.test(t);
 };
 
@@ -176,7 +185,10 @@ const KEY_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
 const KEY_END = /-----END [A-Z ]*PRIVATE KEY-----/;
 // Inside a BEGIN...END pair in one hunk, a short line is still part of the key
 // (its last line is short) when it is only base64, with no code punctuation.
-const shortKeyLine = (body) => !/[().;:]/.test(body) && /^[A-Za-z0-9+/]{4,}={0,2}$/.test(body.replace(/\\[nr]/g, "").replace(/[\s"'`+,]/g, ""));
+const shortKeyLine = (body) => {
+  const t = keyToken(body);
+  return /^[A-Za-z0-9+/]{4,}={0,2}$/.test(t) && /[0-9+/=]/.test(t);
+};
 
 export function shieldPatch(patch) {
   const lines = String(patch ?? "").split("\n");
