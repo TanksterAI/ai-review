@@ -425,9 +425,18 @@ export function createEffects(env, deps = {}) {
       const out = [];
       let after = null;
       for (let page = 0; page < 20; page++) {
-        const data = await graphql(token, THREADS_QUERY, { owner: ORG, name, pr: Number(pr), after });
+        // Who resolved a thread can be unreadable to the App (GitHub answers
+        // "Resource not accessible by integration" for that field). That one
+        // field is then read as an unknown resolver, which never counts as a
+        // writer, rather than failing the whole read and so the review.
+        const skipped = [];
+        const data = await graphql(token, THREADS_QUERY, { owner: ORG, name, pr: Number(pr), after }, { tolerate: RESOLVER_FIELD, skipped });
+        const unreadable = new Set(skipped.map((p) => p[4]));
         const conn = data?.repository?.pullRequest?.reviewThreads;
-        for (const t of conn?.nodes ?? []) {
+        // A tolerated error must leave the thread itself: if GitHub nulled the
+        // whole node, a thread would be missing, and an approval could follow.
+        if ([...unreadable].some((i) => !conn?.nodes?.[i])) throw new Error("GitHub GraphQL failed: a review thread could not be read");
+        for (const [i, t] of (conn?.nodes ?? []).entries()) {
           const c = t?.comments?.nodes?.[0];
           if (!c || String(c.author?.login ?? "").toLowerCase() !== String(botLogin).toLowerCase()) continue;
           out.push({
@@ -437,7 +446,7 @@ export function createEffects(env, deps = {}) {
             // are past 2^31 now, where the old Int databaseId fails.
             commentId: commentIdOf(c.fullDatabaseId ?? c.databaseId), body: String(c.body ?? ""), diffHunk: String(c.diffHunk ?? ""),
             originalCommit: c.originalCommit?.oid ?? null, findingId: findingIdOf(c.body),
-            resolvedBy: t.resolvedBy?.login ?? null,
+            resolvedBy: t.resolvedBy?.login ?? (unreadable.has(i) && t.isResolved ? UNKNOWN_RESOLVER : null),
             // Has this App already answered in the thread (so a person may have reopened it)?
             repliedByUs: (t.tail?.nodes ?? []).some((n) => String(n?.body ?? "").includes(MARKER)),
           });
@@ -479,7 +488,7 @@ export function createEffects(env, deps = {}) {
       let more = false;
       try {
         for (let page = 0; page < 4; page++) {
-          const data = await graphql(token, CONVERSATION_QUERY, { owner: ORG, name, pr: Number(pr), after });
+          const data = await graphql(token, CONVERSATION_QUERY, { owner: ORG, name, pr: Number(pr), after }, { tolerate: RESOLVER_FIELD });
           const conn = data?.repository?.pullRequest?.reviewThreads;
           for (const t of conn?.nodes ?? []) {
             const seen = new Set();
@@ -569,10 +578,19 @@ export function createEffects(env, deps = {}) {
   };
 
   // GraphQL answers 200 with errors: those are failures too.
-  async function graphql(token, query, variables) {
+  // tolerate(path): errors at such paths leave that field null and are
+  // returned in `skipped`, so one unreadable field does not fail the read.
+  // Any other error fails it, naming the field.
+  async function graphql(token, query, variables, { tolerate = null, skipped = null } = {}) {
     const out = await app.call("POST", "/graphql", { token, body: { query, variables } });
     if (Array.isArray(out?.errors) && out.errors.length) {
-      throw new Error(`GitHub GraphQL failed: ${String(out.errors[0]?.message ?? "error").slice(0, 120)}`);
+      const fatal = out.errors.filter((e) => !(tolerate && Array.isArray(e?.path) && tolerate(e.path)));
+      if (fatal.length || !out?.data) {
+        const e0 = fatal[0] ?? out.errors[0];
+        const where = Array.isArray(e0?.path) ? ` (at ${e0.path.join(".").slice(0, 120)})` : "";
+        throw new Error(`GitHub GraphQL failed: ${String(e0?.message ?? "error").slice(0, 120)}${where}`);
+      }
+      if (skipped) for (const e of out.errors) skipped.push(e.path);
     }
     return out?.data ?? null;
   }
@@ -581,6 +599,12 @@ export function createEffects(env, deps = {}) {
 const SHA = /^[0-9a-f]{40}$/;
 const REVIEW_EVENTS = new Set(["COMMENT", "REQUEST_CHANGES", "APPROVE"]);
 const DECISIONS = new Set(["APPROVED", "CHANGES_REQUESTED", "DISMISSED"]);
+// The resolver of a thread GitHub would not show: never a writer (hasLevel
+// refuses a login of this shape without asking GitHub).
+export const UNKNOWN_RESOLVER = "(unreadable)";
+// repository.pullRequest.reviewThreads.nodes.<i>.resolvedBy, and nothing else.
+const RESOLVER_FIELD = (p) => p.length === 6 && p[0] === "repository" && p[1] === "pullRequest" && p[2] === "reviewThreads"
+  && p[3] === "nodes" && Number.isInteger(p[4]) && p[5] === "resolvedBy";
 const THREADS_QUERY = `query($owner: String!, $name: String!, $pr: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $pr) {
