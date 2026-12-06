@@ -63,6 +63,8 @@ const DISMISS_PER_STEP = 20;
 // (up to 10 pages), the change request and the notice, well inside the 45
 // requests a decision may spend.
 const UNTRUSTED_DISMISS_PER_STEP = 10;
+// Models a trust mark may rest on (far more than any chain holds).
+const MAX_TRUSTED_BY = 50;
 
 // APPROVE_DRAFTERS: the models (kind:model, comma-separated) whose reviews may
 // approve. A review drafted by any other model still sets the status, but
@@ -2011,10 +2013,14 @@ export class PrState {
       const ok = known
         ? trustAfter({ trusted: list, drafters: used, full: start === null, since: start, trustedThrough: prior })
         : !list || prior === reviewedSha;
-      st.trustedThrough = ok ? reviewedSha : null;
       // The models this mark rests on: this review's, plus (for an incremental
       // one, or a re-run with drafters unknown) those of the mark before it.
-      st.trustedBy = !ok ? null : known ? [...new Set([...(start === null ? [] : priorBy), ...used])].slice(0, 20) : (prior ? priorBy : null);
+      // Never cut short: a dropped model could leave the list and the mark
+      // still hold, so past the bound the mark is not made at all.
+      const by = !ok ? null : known ? [...new Set([...(start === null ? [] : priorBy), ...used])] : (prior ? priorBy : null);
+      const fits = by === null || by.length <= MAX_TRUSTED_BY;
+      st.trustedThrough = ok && fits ? reviewedSha : null;
+      st.trustedBy = ok && fits ? by : null;
       delete st.trustedPolicy;
       st.lastDrafters = used.slice(0, 10);
       // Why not, for the notice: a drafter outside the list, unknown

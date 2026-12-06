@@ -303,3 +303,14 @@ test("draftersOfRun reads each batch's own drafter; a drafted batch without one 
   assert.deepEqual(await draftersOfRun(storage, { id: "r2", batches: 0 }), [], "nothing reviewable");
   assert.equal(await draftersOfRun(storage, { id: "r3", batches: 2, duplicate: true }), null);
 });
+
+test("a mark that would rest on more models than it can record is not made, rather than cut short", async () => {
+  const many = Array.from({ length: 50 }, (_, i) => `anthropic:m${i}`);
+  const env = { APPROVE_DRAFTERS: [...many, SONNET].join(",") };
+  const m = await make({ env, state: { lastReviewed: OLD, lastCompleteReviewed: OLD, trustedThrough: OLD, trustedBy: many } });
+  await m.storage.put("job:j1", { id: "j1", full: false, claimedBy: "worker", claimedAt: NOW, createdAt: NOW });
+  await m.obj.complete({ jobId: "j1", runId: "worker", reviewedSha: HEAD, fullCoverage: true, drafters: [SONNET], since: OLD });
+  const st = await m.storage.get("state");
+  assert.equal(st.trustedThrough, null);
+  assert.equal(st.trustedBy, null);
+});
