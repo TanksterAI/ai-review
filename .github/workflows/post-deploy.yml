@@ -23,8 +23,10 @@
 # commit: a version that is live but crashing shows as the timeout, and the
 # message says so when the last answers were server errors.
 #
-# A manual run checks the last commit on the branch that touched worker/,
-# since that is the one Workers Builds last deployed.
+# A manual run checks whatever version is serving now, by the commit it
+# reports: guessing which commit Workers Builds last deployed from git history
+# is wrong for merge commits (path history can return a side-branch commit)
+# and for pushes that mix worker/ and other commits (the head is deployed).
 name: post-deploy
 
 on:
@@ -37,8 +39,7 @@ concurrency:
   group: post-deploy-${{ github.ref }}
   cancel-in-progress: true
 
-permissions:
-  contents: read # a manual run looks up the last commit that touched worker/
+permissions: {}
 
 jobs:
   live:
@@ -52,19 +53,14 @@ jobs:
         shell: bash
         env:
           URL: https://tankster-ai-review.rishi-tank.workers.dev/healthz
-          COMMIT: ${{ github.sha }}
-          EVENT: ${{ github.event_name }}
-          REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ github.token }}
+          # A push waits for its own commit; a manual run takes the serving one.
+          COMMIT: ${{ github.event_name == 'push' && github.sha || 'serving' }}
           WAIT_SECONDS: "900"
           BAD_IN_A_ROW: "3"
         run: |
           set -euo pipefail
-          if [ "${EVENT}" = workflow_dispatch ]; then
-            COMMIT=$(curl -sSf -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/${REPO}/commits?sha=${COMMIT}&path=worker&per_page=1" | jq -r '.[0].sha')
-            echo "Manual run: checking ${COMMIT}, the last commit that touched worker/."
-          fi
+          target="${COMMIT}"
+          if [ "${COMMIT}" = serving ]; then target="a version that reports its commit"; fi
           deadline=$(( $(date +%s) + WAIT_SECONDS ))
           bad=0
           last=""
@@ -74,36 +70,36 @@ jobs:
             field() { jq -r "$1 // empty" body.json 2>/dev/null || true; }
             commit=$(field .commit)
             version=$(field .version)
-            if [ "${commit}" = "${COMMIT}" ]; then
+            if [ -n "${commit}" ] && { [ "${COMMIT}" = serving ] || [ "${commit}" = "${COMMIT}" ]; }; then
               ok=$(field .ok)
               degraded=$(field .degraded)
               if [ "${code}" = 200 ] && [ "${ok}" = true ]; then
-                echo "Version ${version}, built from ${COMMIT}, is serving and healthy."
+                echo "Version ${version}, built from ${commit}, is serving and healthy."
                 exit 0
               fi
               if [ "${code}" = 503 ] && [ "${degraded}" = kv_daily_limit ]; then
-                echo "::warning title=KV daily limit::Version ${version}, built from ${COMMIT}, is serving; KV is over its free daily limit until $(field .resets_at)."
+                echo "::warning title=KV daily limit::Version ${version}, built from ${commit}, is serving; KV is over its free daily limit until $(field .resets_at)."
                 exit 0
               fi
               bad=$((bad + 1))
               echo "Version ${version} answers HTTP ${code} (${bad} of ${BAD_IN_A_ROW} in a row)."
               if [ "${bad}" -ge "${BAD_IN_A_ROW}" ]; then
-                echo "::error title=Unhealthy deploy::Version ${version}, built from ${COMMIT}, answers HTTP ${code}: $(head -c 500 body.json 2>/dev/null || true)"
+                echo "::error title=Unhealthy deploy::Version ${version}, built from ${commit}, answers HTTP ${code}: $(head -c 500 body.json 2>/dev/null || true)"
                 exit 1
               fi
             else
               bad=0
               now="HTTP ${code}, serving commit ${commit:-unknown}"
               if [ "${now}" != "${last}" ]; then
-                echo "Waiting for ${COMMIT}: ${now}"
+                echo "Waiting for ${target}: ${now}"
                 last="${now}"
               fi
             fi
             if [ "$(date +%s)" -ge "${deadline}" ]; then
               if [ "${code}" -ge 500 ] 2>/dev/null && [ -z "${commit}" ]; then
-                echo "::error title=Deploy may be live and failing::No answer named ${COMMIT} within ${WAIT_SECONDS}s, and the last answers were HTTP ${code} with no commit: the new version is probably serving and throwing. Check the Worker's logs and Sentry, then this commit's Workers Build."
+                echo "::error title=Deploy may be live and failing::No answer named ${target} within ${WAIT_SECONDS}s, and the last answers were HTTP ${code} with no commit: the new version is probably serving and throwing. Check the Worker's logs and Sentry, then this commit's Workers Build."
               else
-                echo "::error title=No deploy of this commit::${COMMIT} was not serving within ${WAIT_SECONDS}s (last: HTTP ${code}, serving ${commit:-unknown}). Check this commit's Workers Build in Cloudflare."
+                echo "::error title=No deploy of this commit::${target} was not serving within ${WAIT_SECONDS}s (last: HTTP ${code}, serving ${commit:-unknown}). Check this commit's Workers Build in Cloudflare."
               fi
               exit 1
             fi
