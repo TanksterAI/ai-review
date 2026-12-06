@@ -35,7 +35,7 @@
 // State lives in the Durable Object's storage under run:<job id>, so a step
 // that fails (the alarm throws and is retried) repeats only itself.
 
-import { MAX_CALLER_SYMBOLS, MAX_CONTEXT_FILES, MAX_CONTEXT_FILE_CHARS, MAX_GUIDE_FILES, MAX_TESTS, GUIDE_FILE_CHARS, batchContext, callerHits, changedSymbols, contextLine, indexTests, isSecretPath, parseTree, pickGuidelines, redact, ruleScope, shieldSecrets, testsFor } from "./context.js";
+import { MAX_CALLER_SYMBOLS, MAX_CONTEXT_FILES, MAX_CONTEXT_FILE_CHARS, MAX_GUIDE_FILES, MAX_TESTS, GUIDE_FILE_CHARS, batchContext, callerHits, changedSymbols, contextLine, indexTests, isSecretPath, parseTree, pickGuidelines, redact, ruleScope, shieldFile, shieldPatch, shieldSecrets, testsFor } from "./context.js";
 import { batchPrepared, coverageOf, onlyHidden, planReview, prLimitReason, skipReason, trimLongLines } from "./coverage.js";
 import { unifiedDiff } from "./linediff.js";
 import { createSerial, nextUtcMidnight, utcDay } from "./budget.js";
@@ -152,7 +152,9 @@ export const doneKeyOf = (run) => `donefull:${run.repo.full}#${run.pr}@${run.hea
 // limit before it loads any text.
 const META_FIELDS = ["filename", "status", "additions", "deletions", "sha", "previous_filename", "patch_omitted", "synthetic", "unfetched", "binary", "checked", "contentTries", "minified", "hiddenAdded", "hiddenLines", "withheld"];
 
-async function putFile(storage, id, i, f, batchChars) {
+async function putFile(storage, id, i, file, batchChars) {
+  // Shielded before anything is stored: a secrets file's patch is never kept.
+  const f = shieldFile(file);
   const rec = {};
   for (const k of META_FIELDS) if (f[k] !== undefined) rec[k] = f[k];
   // Long lines are cut before anything is stored or counted (coverage.js).
@@ -411,7 +413,7 @@ async function stageContent(ctx, run, save) {
   for (let i = run.contentAt ?? 0; i < run.files; i++) {
     const f = await getFile(ctx.storage, run.id, i);
     run.contentAt = i;
-    const needs = f && typeof f.patch !== "string" && !skipReason(f) && !BINARY_EXT.test(f.filename) && f.status !== "removed" && !f.checked;
+    const needs = f && typeof f.patch !== "string" && f.withheld === undefined && !skipReason(f) && !BINARY_EXT.test(f.filename) && f.status !== "removed" && !f.checked;
     if (!needs) continue;
     if (done >= CONTENTS_PER_STEP) { await save(run); return ctx.deps.now(); }
     done++;
@@ -1239,7 +1241,9 @@ async function stageThreads(ctx, run, save) {
         // A removed file may only have moved with the problem intact: another reviewer's thread needs the models to say so.
         if (f.status === "removed") { x.state = x.kind === "peer" ? "open" : "fixed"; continue; }
         if (typeof f.patch !== "string") { x.state = "open"; continue; }
-        const near = nearHunks(f.patch, x.line);
+        // A thread on a secrets file is never shown to a model: a person decides.
+        if (isSecretPath(x.path) || isSecretPath(f.filename)) { x.state = "open"; continue; }
+        const near = nearHunks(shieldPatch(f.patch), x.line);
         if (!near.touched) { x.state = "untouched"; continue; }
         // Cut to fit: the model would judge part of the change. A person does.
         if (near.cut) { x.state = "open"; continue; }
@@ -1262,7 +1266,7 @@ async function stageThreads(ctx, run, save) {
       chars += size;
     }
     const out = await judgeAddressed({
-      items: batch.map((x) => ({ id: x.id, path: x.path, finding: x.body, original: x.original, since: x.near, severe: x.severe })),
+      items: batch.map((x) => ({ id: x.id, path: x.path, finding: x.body, original: shieldPatch(x.original), since: shieldPatch(x.near), severe: x.severe })),
       env: ctx.env, cfg: ctx.cfg, deps: ctx.deps,
     });
     run.spend.neurons += out.neurons ?? 0;

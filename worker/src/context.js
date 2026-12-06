@@ -150,26 +150,65 @@ export function redact(text) {
 // shared security workflow) is the check that reads it, not a model.
 export const SECRET_FILE_REASON = "named like a secrets file: withheld from every model (CI's secret scan checks it)";
 
+const KEY_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
+const KEY_END = /-----END [A-Z ]*PRIVATE KEY-----/;
+const HUNK = /^@@ /;
+
 /**
- * The changed files as a model may see them. The pull request's own diff goes
- * to the model providers, so it gets the same shield as the context beside it:
- * a file named like a secrets file is withheld (its patch dropped, listed as not reviewable),
- * and anything in a patch that looks like a credential is blanked. Blanking keeps
- * every line, so diff line numbers and comment positions do not move. A deleted
- * file is left alone: it is skipped as deleted and its patch is never sent.
+ * A unified diff with anything that looks like a credential blanked, one line
+ * at a time, so every line keeps its own prefix ('+', '-', ' ') and nothing
+ * moves: diff line numbers, comment positions and hunk headers stay true.
+ * A private key's body is blanked line by line from its BEGIN line to its
+ * END line, but only when that END follows in the same hunk: a lone BEGIN
+ * header (a constant in crypto code) blanks the rest of its own line only,
+ * never the code after it.
  */
-export function shieldSecrets(files) {
-  return (Array.isArray(files) ? files : []).map((f) => {
-    if (!f || typeof f.filename !== "string" || f.status === "removed") return f;
-    if (isSecretPath(f.filename)) {
-      const { patch: _patch, ...rest } = f;
-      return { ...rest, withheld: SECRET_FILE_REASON };
+export function shieldPatch(patch) {
+  const lines = String(patch ?? "").split("\n");
+  const out = [];
+  let inKey = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (HUNK.test(line) || line.startsWith("\\")) { inKey = false; out.push(line); continue; }
+    const prefix = /^[-+ ]/.test(line) ? line[0] : "";
+    const body = prefix ? line.slice(1) : line;
+    if (inKey) {
+      if (KEY_END.test(body)) inKey = false;
+      out.push(`${prefix}[redacted]`);
+      continue;
     }
-    if (typeof f.patch !== "string" || f.patch.length === 0) return f;
-    const patch = redact(f.patch);
-    return patch === f.patch ? f : { ...f, patch, redacted: true };
-  });
+    if (KEY_BEGIN.test(body) && !KEY_END.test(body)) {
+      for (let j = i + 1; j < lines.length && !HUNK.test(lines[j]); j++) {
+        if (KEY_END.test(lines[j])) { inKey = true; break; }
+      }
+    }
+    out.push(prefix + redact(body));
+  }
+  return out.join("\n");
 }
+
+/**
+ * One changed file as a model may see it. The pull request's own diff goes to
+ * the model providers, so it gets the same shield as the context beside it: a
+ * file named like a secrets file is withheld (its patch dropped before it is
+ * stored, never fetched, never counted against the limit, listed as not
+ * reviewable), and anything in a patch that looks like a credential is
+ * blanked line by line (shieldPatch). A deleted file is left alone: it is
+ * skipped as deleted and its patch is never sent.
+ */
+export function shieldFile(f) {
+  if (!f || typeof f.filename !== "string" || f.status === "removed") return f;
+  if (typeof f.withheld === "string" || isSecretPath(f.filename) || (f.previous_filename && isSecretPath(f.previous_filename))) {
+    const { patch: _patch, ...rest } = f;
+    return { ...rest, withheld: SECRET_FILE_REASON };
+  }
+  if (typeof f.patch !== "string" || f.patch.length === 0) return f;
+  const patch = shieldPatch(f.patch);
+  return patch === f.patch ? f : { ...f, patch };
+}
+
+/** Every changed file through shieldFile. */
+export const shieldSecrets = (files) => (Array.isArray(files) ? files : []).map(shieldFile);
 
 /** The text with any half of a surrogate pair (a cut through an emoji) replaced, so it is well-formed. */
 export const wellFormed = (text) => String(text ?? "").replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "\ufffd");

@@ -2,9 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   CONTEXT_CHARS, MAX_GUIDE_FILES, batchContext, callerHits, changedSymbols, contextLine, excerpt, globToRegExp, guideText,
-  indexTests, isSecretPath, isTestPath, parseTree, pickGuidelines, redact, ruleScope, SECRET_FILE_REASON, shieldSecrets, testsFor, wellFormed,
+  indexTests, isSecretPath, isTestPath, parseTree, pickGuidelines, redact, ruleScope, SECRET_FILE_REASON, shieldPatch, shieldSecrets, testsFor, wellFormed,
 } from "../src/context.js";
-import { annotatePatch, buildPrompt, prepareFiles } from "../src/review.js";
+import { annotatePatch, buildPrompt, classifyFindings, prepareFiles } from "../src/review.js";
 import { verifierPrompt } from "../src/verify.js";
 
 const sha = (c) => String(c).repeat(40).slice(0, 40);
@@ -428,7 +428,6 @@ test("shieldSecrets withholds a secrets file, blanks credentials without moving 
   assert.equal(env.withheld, SECRET_FILE_REASON);
   assert.equal(env.patch, undefined, "the patch is dropped, not just hidden");
   assert.ok(!code.patch.includes(key));
-  assert.equal(code.redacted, true);
   assert.equal(code.patch.split("\n").length, patch.split("\n").length);
   assert.deepEqual([...annotatePatch(code.patch).lines], [...annotatePatch(patch).lines], "comment positions do not move");
   assert.equal(same, clean, "a file with nothing to blank is the same object");
@@ -445,4 +444,56 @@ test("the single-pass review path sends no secret either: a withheld file is lis
   assert.ok(!prepared.text.includes("correct-horse-battery-staple"));
   assert.deepEqual(prepared.omitted, [{ path: ".npmrc", reason: SECRET_FILE_REASON }]);
   assert.deepEqual(prepared.included, ["src/a.js"]);
+});
+
+test("shieldPatch blanks a private key line by line: every line keeps its prefix, and the code after it keeps its number", () => {
+  const patch = [
+    "@@ -1,2 +1,7 @@",
+    " const a = 1;",
+    "+const pem = `-----BEGIN RSA PRIVATE KEY-----",
+    "+MIIEowIBAAKCAQEAsecretbodyline1",
+    "+secretbodyline2",
+    "+-----END RSA PRIVATE KEY-----`;",
+    "+const b = 2;",
+    " const c = 3;",
+  ].join("\n");
+  const out = shieldPatch(patch);
+  assert.ok(!out.includes("secretbody"));
+  assert.equal(out.split("\n").length, patch.split("\n").length);
+  out.split("\n").forEach((l, i) => assert.equal(l[0], patch.split("\n")[i][0], `line ${i} keeps its prefix`));
+  const before = annotatePatch(patch).content;
+  const after = annotatePatch(out).content;
+  assert.equal(after.get(6), "const b = 2;");
+  assert.equal(before.get(6), after.get(6), "the line after the key is still line 6");
+  assert.deepEqual([...annotatePatch(out).lines], [...annotatePatch(patch).lines]);
+});
+
+test("shieldPatch: a lone BEGIN header blanks only its own line, never the code after it", () => {
+  const patch = [
+    "@@ -1 +1,2 @@",
+    "+const HEADER = \"-----BEGIN PRIVATE KEY-----\";",
+    "+const k = parse(pem);",
+    "@@ -10 +11,2 @@",
+    "+eval(userInput);",
+    "+db.query(`SELECT * FROM t WHERE id = ${id}`);",
+  ].join("\n");
+  const out = shieldPatch(patch);
+  assert.match(out, /eval\(userInput\);/);
+  assert.match(out, /SELECT \* FROM t WHERE id/);
+  assert.match(out, /const k = parse\(pem\);/);
+  assert.equal(out.split("\n").length, patch.split("\n").length);
+});
+
+test("a suggestion over a blanked line, or one that writes the placeholder, is never offered to commit", () => {
+  const prepared = prepareFiles(shieldSecrets([{ filename: "src/a.js", status: "added", patch: "@@ -0,0 +1,2 @@\n+const password = \"correct-horse-battery-staple\";\n+const n = 1;" }]));
+  const answer = { findings: [
+    { path: "src/a.js", line: 1, severity: "major", category: "security", title: "Hard-coded", body: "b", evidence: "const password", suggestion: "const password = process.env.PASSWORD;" },
+    { path: "src/a.js", line: 2, severity: "minor", category: "bug", title: "Placeholder", body: "b", evidence: "const n = 1;", suggestion: "const n = \"[redacted]\";" },
+    { path: "src/a.js", line: 2, severity: "minor", category: "bug", title: "Clean", body: "b", evidence: "const n = 1;", suggestion: "const n = 2;" },
+  ] };
+  const c = classifyFindings(answer, prepared.commentable, prepared.lineText);
+  const by = (t) => c.inline.find((f) => f.title === t);
+  assert.equal(by("Hard-coded").suggestion, null);
+  assert.equal(by("Placeholder").suggestion, null);
+  assert.ok(by("Clean").suggestion, "a suggestion on a clean line is still offered");
 });

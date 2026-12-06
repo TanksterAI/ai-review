@@ -214,6 +214,7 @@ export function planReview(files, { batchChars = BATCH_CHARS, maxPrChars = MAX_P
     const path = f.filename;
     const skip = skipReason(f);
     if (skip) { skipped.push({ path, reason: skip }); continue; }
+    if (typeof f.withheld === "string") { skipped.push({ path, reason: f.withheld }); continue; }
     const max = (LONG_LINE_BATCHES * batchChars).toLocaleString("en-GB");
     const data = DATA_FILE.test(path);
     const unread = (n) => `${n} added line${n === 1 ? "" : "s"} over ${max} characters could not be shown to a model (generated code belongs under dist/ or in a .min.js file)`;
@@ -223,7 +224,6 @@ export function planReview(files, { batchChars = BATCH_CHARS, maxPrChars = MAX_P
       else uncovered.push({ path, reason: unread(Number(f.hiddenAdded) || 1) });
       continue;
     }
-    if (typeof f.withheld === "string") { skipped.push({ path, reason: f.withheld }); continue; }
     if (typeof f.unfetched === "string") { uncovered.push({ path, reason: f.unfetched }); continue; }
     if (f.patch_omitted === true) { uncovered.push({ path, reason: "its diff was not sent" }); continue; }
     if (typeof f.patch !== "string" || f.patch.length === 0) { skipped.push({ path, reason: "binary or no textual diff" }); continue; }

@@ -671,6 +671,22 @@ test("/mcp is routed to the MCP handler: no token is a 401, and nothing else on 
   assert.equal(res.status, 401);
 });
 
+test("the single-pass review sends no secret to the model: a secrets file is left out, a credential in code is blanked", async () => {
+  const KEY = "sk-live-0123456789abcdefghijKLMN";
+  const ai = aiReturning(JSON.stringify({ summary: "s", findings: [] }));
+  const e = env(ai);
+  const body = { ...goodBody, pr: 40, files: [
+    { filename: ".env", status: "added", patch: "@@ -0,0 +1 @@\n+TOKEN=dotenv-secret-value" },
+    { filename: "src/a.js", status: "modified", patch: `${GROUNDED_PATCH}\n+const apiKey = "${KEY}";` },
+  ] };
+  const res = await handleReview(await req(body), e, deps);
+  assert.equal(res.status, 200);
+  const sent = JSON.stringify(ai.calls.map((c) => c.input));
+  assert.ok(ai.calls.length > 0);
+  assert.ok(!sent.includes(KEY));
+  assert.ok(!sent.includes("dotenv-secret-value"));
+});
+
 test("healthz says so when the daily KV limit is used up, instead of failing with a bare error", async () => {
   const e = env(aiReturning(answer));
   const limit = async () => { throw new Error("KV get() limit exceeded for the day."); };
