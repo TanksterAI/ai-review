@@ -18,7 +18,13 @@
 # (degraded "kv_daily_limit") is a Cloudflare free-plan quota that ends at
 # midnight UTC, not a broken deploy: it passes with a warning. Three other
 # answers in a row from the new version, or no new version within 15
-# minutes, fail.
+# minutes, fail. /healthz deliberately throws on any other error (so the
+# runtime and Sentry see it), and Cloudflare's error page then names no
+# commit: a version that is live but crashing shows as the timeout, and the
+# message says so when the last answers were server errors.
+#
+# A manual run checks the last commit on the branch that touched worker/,
+# since that is the one Workers Builds last deployed.
 name: post-deploy
 
 on:
@@ -31,7 +37,8 @@ concurrency:
   group: post-deploy-${{ github.ref }}
   cancel-in-progress: true
 
-permissions: {}
+permissions:
+  contents: read # a manual run looks up the last commit that touched worker/
 
 jobs:
   live:
@@ -46,10 +53,18 @@ jobs:
         env:
           URL: https://tankster-ai-review.rishi-tank.workers.dev/healthz
           COMMIT: ${{ github.sha }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
           WAIT_SECONDS: "900"
           BAD_IN_A_ROW: "3"
         run: |
           set -euo pipefail
+          if [ "${EVENT}" = workflow_dispatch ]; then
+            COMMIT=$(curl -sSf -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${REPO}/commits?sha=${COMMIT}&path=worker&per_page=1" | jq -r '.[0].sha')
+            echo "Manual run: checking ${COMMIT}, the last commit that touched worker/."
+          fi
           deadline=$(( $(date +%s) + WAIT_SECONDS ))
           bad=0
           last=""
@@ -85,7 +100,11 @@ jobs:
               fi
             fi
             if [ "$(date +%s)" -ge "${deadline}" ]; then
-              echo "::error title=No deploy of this commit::${COMMIT} was not serving within ${WAIT_SECONDS}s (last: HTTP ${code}, serving ${commit:-unknown}). Check this commit's Workers Build in Cloudflare."
+              if [ "${code}" -ge 500 ] 2>/dev/null && [ -z "${commit}" ]; then
+                echo "::error title=Deploy may be live and failing::No answer named ${COMMIT} within ${WAIT_SECONDS}s, and the last answers were HTTP ${code} with no commit: the new version is probably serving and throwing. Check the Worker's logs and Sentry, then this commit's Workers Build."
+              else
+                echo "::error title=No deploy of this commit::${COMMIT} was not serving within ${WAIT_SECONDS}s (last: HTTP ${code}, serving ${commit:-unknown}). Check this commit's Workers Build in Cloudflare."
+              fi
               exit 1
             fi
             sleep 20
