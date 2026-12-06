@@ -633,7 +633,10 @@ export class PrState {
         const put = this.ctx.storage.put({ [`${REOPENED}${ev.threadId}`]: n, reopenSeq: n });
         // A reopened thread loses any earlier acceptance.
         const unaccept = this.ctx.storage.delete(`${ACCEPTED}${ev.threadId}`);
-        await Promise.all([put, unaccept]);
+        // And a writer's earlier forced approval: a resolve after the reopen
+        // is an ordinary decision, so it meets the trust gate again.
+        const unforce = this.ctx.storage.delete("forcedApproval");
+        await Promise.all([put, unaccept, unforce]);
       } else if (ev.threadId && ev.sender?.login) {
         const mark = await reopenMark(this.ctx.storage, ev.threadId);
         if (mark !== undefined) await this.outbox({ type: "unmark", threadId: ev.threadId, mark, login: ev.sender.login });
@@ -1790,7 +1793,11 @@ export class PrState {
     // that confirms the dismissals (an alarm past its retry limit drops it).
     const notice = async () => {
       try { await this.noticeApproval(fx, key, { untrusted: head, drafters, why: why0, slug }); }
-      catch (e) { console.log(JSON.stringify({ svc: "ai-review", ev: "notice_failed", repo: key.repo, pr: key.pr, error: String(e?.message ?? e).slice(0, 200) })); }
+      catch (e) {
+        console.log(JSON.stringify({ svc: "ai-review", ev: "notice_failed", pr: key.pr, error: String(e?.message ?? e).slice(0, 200) }));
+        // As the reopen withdrawal: a decision for the notice alone retries it.
+        await this.queueDecide({ noticeOnly: true });
+      }
     };
     let needChanges = Boolean(decision?.truncated) || (standing.length > 0 && pending.length === 0);
     let tried = 0;
