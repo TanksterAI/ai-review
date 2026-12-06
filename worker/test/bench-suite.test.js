@@ -199,3 +199,22 @@ test("changing repeats under the same id starts the run again", async () => {
   assert.equal(again.of, (CASES_PER_TICK + 1) * 3);
   assert.equal(again.done, CASES_PER_TICK); // from the start, not 2 ticks in
 });
+
+test("every labelled defect in bench/suite.json lands on a line the bench shows the model", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const { benchPrepare } = await import("../src/bench.js");
+  const { config } = await import("../src/config.js");
+  const cfg = config({});
+  const suite = JSON.parse(await readFile(new URL("../../bench/suite.json", import.meta.url), "utf8"));
+  const unseen = [];
+  for (const c of suite.cases) {
+    const p = benchPrepare(c.files, cfg);
+    for (const d of c.defects ?? []) {
+      const lines = p.commentable.get(d.path);
+      let seen = false;
+      for (let l = d.from; l <= d.to; l++) if (lines?.has(l)) seen = true;
+      if (!seen) unseen.push(`${c.id} ${d.path}:${d.from}-${d.to}`);
+    }
+  }
+  assert.deepEqual(unseen, [], "a defect the model can never see caps recall for reasons that are not the model's");
+});

@@ -125,6 +125,10 @@ export async function handleBench(request, env, deps = {}) {
 // The measuring itself, apart from who may ask: the draft chain, then grounding,
 // then (unless off) the verifier, over the diff in `input`. Returns {code, body};
 // handleBench sends it, and the hourly suite (bench-suite.js) scores it.
+export function benchPrepare(files, cfg) {
+  return prepareFiles(shieldSecrets(files), { maxChars: Math.max(cfg.maxChars, cfg.batchChars), maxFileChars: cfg.batchChars });
+}
+
 export async function runBench(env, input, deps = {}) {
   const res = (code, body) => ({ code, body });
   const cfg = config(env);
@@ -139,7 +143,11 @@ export async function runBench(env, input, deps = {}) {
   if (input.escalate_chain !== undefined && !escalateText) return res(400, { status: "rejected", reason: "escalate_chain must be kind:model entries" });
   const benchEnv = { ...env, ...(chainText ? { DRAFT_CHAIN: chainText } : {}), ...(verifyText ? { VERIFY_CHAIN: verifyText } : {}), ...(escalateText ? { ESCALATE_CHAIN: escalateText } : {}) };
 
-  const prepared = prepareFiles(shieldSecrets(input.files), { maxChars: cfg.maxChars });
+  // A file is cut no shorter than a production batch (BATCH_CHARS): the Worker's
+  // review splits a large file into batches and reads all of it, so a
+  // benchmark that cut it at prepareFiles' default would measure a reviewer
+  // that never sees most of a big diff.
+  const prepared = benchPrepare(input.files, cfg);
   if (prepared.included.length === 0) return res(200, { status: "skipped", reason: "no reviewable text changes", omitted: prepared.omitted });
 
   const repository = "TanksterAI/bench";
