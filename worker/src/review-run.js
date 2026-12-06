@@ -346,6 +346,9 @@ async function stagePr(ctx, run, save) {
   // characters of them.
   if (!run.force && (await ctx.env.LEDGER?.get(doneKeyOf(run)))) {
     ctx.deps.log?.({ ev: "run_duplicate", repository: run.repo.full, pr: run.pr });
+    // Nothing was drafted in this run: who drafted that earlier review is
+    // not known here, so it vouches for nothing (pr-state.js, trust).
+    run.duplicate = true;
     return finish(ctx, run, save, { state: "success", description: "This commit was already reviewed at 100% coverage.", reviewedSha: run.headSha });
   }
   await status(ctx, run, "pending", "Reviewing every changed file…");

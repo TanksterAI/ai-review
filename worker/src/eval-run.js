@@ -62,8 +62,10 @@ export function evalConfig(env) {
 
 export function paidUntil(v) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(v ?? "").trim())) return null;
-  const t = Date.parse(`${String(v).trim()}T23:59:59.999Z`);
-  return Number.isFinite(t) ? t : null;
+  const day = String(v).trim();
+  const t = Date.parse(`${day}T23:59:59.999Z`);
+  // A date that does not exist (2026-02-31) is refused, not rolled over.
+  return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === day ? t : null;
 }
 
 /**

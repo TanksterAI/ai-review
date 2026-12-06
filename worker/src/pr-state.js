@@ -59,6 +59,10 @@ const RESOLVE_PER_STEP = 20;
 // Approvals one alarm dismisses at most, for the same reason: the rest are
 // dismissed by the next alarms, each a hold rather than a failed attempt.
 const DISMISS_PER_STEP = 20;
+// Dismissals of an untrusted head's approvals per alarm: with the review list
+// (up to 10 pages), the change request and the notice, well inside the 45
+// requests a decision may spend.
+const UNTRUSTED_DISMISS_PER_STEP = 10;
 
 // APPROVE_DRAFTERS: the models (kind:model, comma-separated) whose reviews may
 // approve. A review drafted by any other model still sets the status, but
@@ -1309,7 +1313,12 @@ export class PrState {
   // and its stored state goes. One given up says so on the PR.
   async runDone(run, { reviewedSha, gaveUp, description }) {
     if (reviewedSha) {
-      await this.complete({ jobId: run.id, runId: "worker", reviewedSha, fullCoverage: true, drafters: Object.keys(run.drafters ?? {}) });
+      // run.since is where the review really started: null when it read the
+      // whole pull request (a full review, or an incremental one that fell
+      // back to full after a force-push). A run that found the commit already
+      // reviewed drafted nothing, so its drafters are unknown.
+      await this.complete({ jobId: run.id, runId: "worker", reviewedSha, fullCoverage: true,
+        drafters: run.duplicate ? null : Object.keys(run.drafters ?? {}), since: run.since ?? null });
       // The latest commit has a complete review: approve, if nothing is open.
       await this.queueDecide({});
     } else {
@@ -1396,6 +1405,8 @@ export class PrState {
     // approval of an older commit). A writer's explicit approve or resolve
     // (force) stays their call; a reopen goes on to its own path.
     if (!item.reopened && !item.force && approveDrafters(this.env) && st.lastCompleteReviewed === head && st.trustedThrough !== head) {
+      // A notice-only decision never withdraws (README): it writes the notice.
+      if (item.noticeOnly) { await this.noticeApproval(fx, key, { untrusted: head, drafters: st.lastDrafters ?? [], slug }); return undefined; }
       return this.withholdUntrusted(fx, key, head, slug, st.lastDrafters ?? []);
     }
     // External calls let other events run: a thread reopened while they are
@@ -1733,6 +1744,11 @@ export class PrState {
   // approval withheld"): why the pull request is not approved, with links to
   // the open threads, or that it is. Written only when it changes, and only
   // once a review has written the summary.
+  // Withdraws the App's standing approvals on a head no trusted model
+  // reviewed. As the reopen withdrawal: dismissals first (newest first, a few
+  // an alarm, each recorded as GitHub accepts it); changes are requested,
+  // once per head, when GitHub refuses one, still lists one it accepted, or
+  // the review list is too long to read whole.
   async withholdUntrusted(fx, key, head, slug, drafters) {
     const decision = await fx.reviewDecision(key.repo, key.pr, `${slug}[bot]`);
     const standing = Array.isArray(decision?.approvedIds) && decision.approvedIds.length
@@ -1740,20 +1756,28 @@ export class PrState {
     const done = new Set((await this.ctx.storage.get("withdrawn")) ?? []);
     const pending = [...standing].reverse().filter((id) => Number.isSafeInteger(id) && !done.has(id));
     const why = "The latest commit was reviewed by a model that is not trusted to approve, so this pull request is no longer approved by the reviewer.";
-    let refused = false;
-    for (const id of pending.slice(0, DISMISS_PER_STEP)) {
-      if (typeof fx.dismissReview !== "function" || !(await fx.dismissReview(key.repo, key.pr, id, why))) { refused = true; break; }
+    let needChanges = Boolean(decision?.truncated) || (standing.length > 0 && pending.length === 0);
+    let tried = 0;
+    for (const id of pending.slice(0, UNTRUSTED_DISMISS_PER_STEP)) {
+      tried++;
+      if (typeof fx.dismissReview !== "function" || !(await fx.dismissReview(key.repo, key.pr, id, why))) { needChanges = true; break; }
       done.add(id);
       await this.ctx.storage.put("withdrawn", [...done]);
     }
-    if (refused) {
+    // More to dismiss: the next alarm reads the list again and goes on.
+    if (!needChanges && pending.length > tried) {
+      await this.noticeApproval(fx, key, { untrusted: head, drafters, slug });
+      return { holdUntil: this.now() + 1000 };
+    }
+    if (needChanges && (await this.ctx.storage.get("untrustedChanges")) !== head) {
       const filed = await fx.postReview(key.repo, key.pr, { commitId: head, comments: [], event: "REQUEST_CHANGES", body: `${MARKER}\n${why}` });
       if (filed?.event && filed.event !== "REQUEST_CHANGES") throw new Error("the approval could not be withdrawn: GitHub filed the change request as a comment");
+      await this.ctx.storage.put("untrustedChanges", head);
     }
     await this.noticeApproval(fx, key, { untrusted: head, drafters, slug });
-    console.log(JSON.stringify({ svc: "ai-review", ev: "approval_withheld_untrusted", repo: key.repo, pr: key.pr, drafters: drafters.slice(0, 5), withdrawn: pending.length }));
-    // More approvals than one alarm dismisses: the next alarm takes the rest.
-    if (!refused && pending.length > DISMISS_PER_STEP) return { holdUntil: this.now() + 1000 };
+    console.log(JSON.stringify({ svc: "ai-review", ev: "approval_withheld_untrusted", repo: key.repo, pr: key.pr, drafters: drafters.slice(0, 5), dismissed: tried, changesRequested: needChanges }));
+    // Dismissed this alarm: the next one confirms GitHub no longer lists them.
+    if (tried > 0 && !needChanges) return { holdUntil: this.now() + 1000 };
     return undefined;
   }
 
@@ -1769,7 +1793,7 @@ export class PrState {
       const who = drafters.length ? drafters.map((d) => `\`${String(d).replace(/`/g, "")}\``).join(", ") : "a model";
       notice = ["**Automatic approval withheld**", "",
         `The latest review was drafted by ${who}, which is not trusted to approve: a model that finds nothing has not shown the code is sound until it is measured to catch what matters. The review status still passes.`,
-        "", `A person's approval is needed, or a review drafted by a trusted model. Commit: \`${String(untrusted).slice(0, 12)}\`.`].join("\n");
+        "", `A person's approval is needed, or a full review drafted by a trusted model (\`@${slug} full review\`, when one is in the drafting chain): an incremental review cannot vouch for commits a weaker model read. Commit: \`${String(untrusted).slice(0, 12)}\`.`].join("\n");
     }
     else {
       const lines = ["**Automatic approval withheld**", ""];
@@ -1928,7 +1952,7 @@ export class PrState {
 
   // fullCoverage: the Worker's own review covered every file (review-run.js);
   // only such a review moves lastCompleteReviewed, its incremental start.
-  async complete({ jobId, runId, reviewedSha, fullCoverage = false, drafters = null }) {
+  async complete({ jobId, runId, reviewedSha, fullCoverage = false, drafters = null, since = undefined }) {
     const job = await this.ctx.storage.get(`job:${jobId}`);
     if (!job || job.claimedBy !== String(runId)) return { error: "not your job" };
     const st = await this.state();
@@ -1946,11 +1970,17 @@ export class PrState {
     }
     if (sameBase && fullCoverage && /^[0-9a-f]{40}$/.test(String(reviewedSha)) && at >= (st.lastCompleteClaimedAt ?? 0)) {
       // Trust is decided against the trust before this review moved it on.
-      const used = Array.isArray(drafters) ? drafters.filter((d) => typeof d === "string") : [];
-      // A Worker run starts from the last complete review (startWorkerRun),
-      // so that is the commit the trust before it must cover.
-      const full = job.full === true;
-      const ok = trustAfter({ trusted: approveDrafters(this.env), drafters: used, full, since: full ? null : (st.lastCompleteReviewed ?? null), trustedThrough: st.trustedThrough ?? null });
+      // Unknown drafters (none given, or a run that drafted nothing because
+      // the commit was already reviewed) keep trust only where it already was.
+      const known = Array.isArray(drafters);
+      const used = known ? drafters.filter((d) => typeof d === "string") : [];
+      // Where the review started: given by the Worker run (null: it read the
+      // whole pull request); otherwise the last complete review, unless the
+      // job was a full one.
+      const start = since !== undefined ? since : (job.full === true ? null : (st.lastCompleteReviewed ?? null));
+      const ok = known
+        ? trustAfter({ trusted: approveDrafters(this.env), drafters: used, full: start === null, since: start, trustedThrough: st.trustedThrough ?? null })
+        : !approveDrafters(this.env) || st.trustedThrough === reviewedSha;
       st.trustedThrough = ok ? reviewedSha : null;
       st.lastDrafters = used.slice(0, 10);
       st.lastCompleteReviewed = reviewedSha;

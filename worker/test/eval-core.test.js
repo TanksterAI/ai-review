@@ -150,6 +150,18 @@ test("pairs: every drafter with every verifier but itself; the Anthropic ones ar
   assert.equal(idOf({ kind: "gemini", model: "m" }), "gemini:m");
 });
 
+test("EVAL_CANDIDATE_ROLE limits a candidate to the role being decided", () => {
+  const base = { DRAFT_CHAIN: "gemini:g1", VERIFY_CHAIN: "anthropic:claude-haiku-5-5", VERIFY_FALLBACK: "gemini:g1", EVAL_CANDIDATES: "anthropic:claude-sonnet-5-5" };
+  const ids = (env) => buildPairs(env, config(env)).map((p) => p.id);
+  const sonnet = "anthropic:claude-sonnet-5-5";
+  assert.ok(ids(base).some((id) => id.startsWith(`${sonnet}>`)) && ids(base).some((id) => id.endsWith(`>${sonnet}`)), "both roles by default");
+  const drafter = ids({ ...base, EVAL_CANDIDATE_ROLE: "drafter" });
+  assert.ok(drafter.some((id) => id.startsWith(`${sonnet}>`)));
+  assert.ok(!drafter.some((id) => id.endsWith(`>${sonnet}`)), "never as a verifier");
+  const verifier = ids({ ...base, EVAL_CANDIDATE_ROLE: "verifier" });
+  assert.ok(verifier.some((id) => id.endsWith(`>${sonnet}`)) && !verifier.some((id) => id.startsWith(`${sonnet}>`)));
+});
+
 test("planning: cells with no result, or a revised case, go before cells that are only stale, so a capped night reaches every case", () => {
   const pairs = [{ id: "p1", paid: false }];
   const caseRevs = new Map([["c1", "r1"], ["c2", "r2"], ["c3", "r3"], ["c4", "r4"]]);

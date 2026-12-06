@@ -29,6 +29,7 @@ async function make({ env = ENV, state = {}, decision = null } = {}) {
     async reviewDecision() { calls.push(["reviewDecision"]); return w.decision; },
     async approve(_r, _p, review) { calls.push(["approve", review.commitId]); w.decision = { state: "APPROVED", commitId: review.commitId, id: 900, approvedIds: [900] }; },
     async postReview(_r, _p, review) { calls.push(["postReview", review.event]); return { event: review.event }; },
+    async upsert() {},
     async dismissReview(_r, _p, id) { calls.push(["dismiss", id]); return true; },
     async upsertSummary(_r, _p, _id, body) { w.summary = body; return 1; },
   };
@@ -118,4 +119,101 @@ test("complete() records whether the head is trusted, from the drafters the run 
     assert.equal(st.trustedThrough, c.want, JSON.stringify(c));
     assert.deepEqual(st.lastDrafters, c.drafters);
   }
+});
+
+test("a refused dismissal, a truncated list or a dismissal GitHub keeps listing requests changes once per head, not on every decision", async () => {
+  const refused = await make({ state: { trustedThrough: null, lastDrafters: [LITE] }, decision: { state: "APPROVED", commitId: OLD, id: 41, approvedIds: [41] } });
+  refused.fx.dismissReview = async () => false;
+  await decide(refused);
+  await decide(refused);
+  assert.deepEqual(refused.calls.filter((c) => c[0] === "postReview"), [["postReview", "REQUEST_CHANGES"]]);
+
+  const truncated = await make({ state: { trustedThrough: null, lastDrafters: [LITE] }, decision: { state: null, commitId: null, id: null, approvedIds: [], truncated: true } });
+  await decide(truncated);
+  assert.deepEqual(truncated.calls.filter((c) => c[0] === "postReview"), [["postReview", "REQUEST_CHANGES"]], "an unlisted approval may stand");
+
+  // Accepted earlier (recorded), but GitHub still lists it.
+  const listed = await make({ state: { trustedThrough: null, lastDrafters: [LITE] }, decision: { state: "APPROVED", commitId: OLD, id: 41, approvedIds: [41] } });
+  await listed.storage.put("withdrawn", [41]);
+  await decide(listed);
+  assert.equal(listed.calls.filter((c) => c[0] === "dismiss").length, 0, "never dismissed twice");
+  assert.deepEqual(listed.calls.filter((c) => c[0] === "postReview"), [["postReview", "REQUEST_CHANGES"]]);
+});
+
+test("many standing approvals are dismissed a few an alarm, newest first, and confirmed by reading the list again", async () => {
+  const ids = Array.from({ length: 25 }, (_, i) => 100 + i);
+  const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE] }, decision: { state: "APPROVED", commitId: OLD, id: 124, approvedIds: ids } });
+  const order = [];
+  m.fx.dismissReview = async (_r, _p, id) => {
+    order.push(id);
+    const left = m.w.decision.approvedIds.filter((x) => x !== id);
+    // As GitHub: once none stands, the App's latest review reads dismissed.
+    m.w.decision = { ...m.w.decision, approvedIds: left, state: left.length ? "APPROVED" : "DISMISSED" };
+    return true;
+  };
+  await m.obj.outbox({ type: "decide" });
+  m.obj.ctx.storage.alarm = null;
+  await m.obj.alarm();
+  assert.equal(order.length, 10, "ten in the first alarm");
+  assert.equal(order[0], 124, "newest first");
+  let t = NOW;
+  m.obj.now = () => (t += 2000);
+  for (let i = 0; i < 10; i++) { m.obj.ctx.storage.alarm = null; await m.obj.alarm(); }
+  assert.equal(order.length, 25);
+  assert.equal(m.calls.filter((c) => c[0] === "postReview").length, 0);
+});
+
+test("a notice-only decision on an untrusted head writes the notice and withdraws nothing", async () => {
+  const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE] }, decision: { state: "APPROVED", commitId: OLD, id: 41, approvedIds: [41] } });
+  await decide(m, { noticeOnly: true });
+  assert.equal(m.calls.filter((c) => c[0] === "dismiss" || c[0] === "postReview" || c[0] === "approve").length, 0);
+  assert.match(m.w.summary, /not trusted to approve/);
+});
+
+test("the notice says a full review by a trusted model, not an incremental one, restores trust", async () => {
+  const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE] } });
+  await decide(m);
+  assert.match(m.w.summary, /full review/);
+});
+
+test("a finished Worker run hands complete() its drafters and where it really started", async () => {
+  const m = await make({ state: { lastReviewed: OLD, lastCompleteReviewed: OLD, trustedThrough: null } });
+  const seen = [];
+  m.obj.complete = async (args) => { seen.push(args); return {}; };
+  m.obj.queueDecide = async () => {};
+  // An incremental review that fell back to full after a force-push: since is null.
+  await m.obj.runDone({ id: "r1", drafters: { [SONNET]: 2 }, since: null }, { reviewedSha: HEAD });
+  assert.deepEqual(seen[0].drafters, [SONNET]);
+  assert.equal(seen[0].since, null);
+  // A run that found the commit already reviewed drafted nothing: unknown.
+  await m.obj.runDone({ id: "r2", drafters: {}, since: null, duplicate: true }, { reviewedSha: HEAD });
+  assert.equal(seen[1].drafters, null);
+});
+
+test("complete(): unknown drafters never make an untrusted head trusted; a full read by a trusted model after a fallback does", async () => {
+  // A retarget and back: the commit is found already reviewed, nothing drafted.
+  const dup = await make({ state: { lastReviewed: null, lastCompleteReviewed: null, trustedThrough: null } });
+  await dup.storage.put("job:j1", { id: "j1", full: false, claimedBy: "worker", claimedAt: NOW, createdAt: NOW });
+  await dup.obj.complete({ jobId: "j1", runId: "worker", reviewedSha: HEAD, fullCoverage: true, drafters: null, since: null });
+  assert.equal((await dup.storage.get("state")).trustedThrough, null);
+  // Already trusted at this commit: an unknown re-run keeps it.
+  const kept = await make({ state: { lastReviewed: HEAD, lastCompleteReviewed: null, trustedThrough: HEAD } });
+  await kept.storage.put("job:j1", { id: "j1", full: false, claimedBy: "worker", claimedAt: NOW, createdAt: NOW });
+  await kept.obj.complete({ jobId: "j1", runId: "worker", reviewedSha: HEAD, fullCoverage: true, drafters: null, since: null });
+  assert.equal((await kept.storage.get("state")).trustedThrough, HEAD);
+  // An incremental job that fell back to full: the run says since null.
+  const fell = await make({ state: { lastReviewed: OLD, lastCompleteReviewed: OLD, trustedThrough: null } });
+  await fell.storage.put("job:j1", { id: "j1", full: false, claimedBy: "worker", claimedAt: NOW, createdAt: NOW });
+  await fell.obj.complete({ jobId: "j1", runId: "worker", reviewedSha: HEAD, fullCoverage: true, drafters: [SONNET], since: null });
+  assert.equal((await fell.storage.get("state")).trustedThrough, HEAD);
+});
+
+test("every APPROVE_DRAFTERS entry in the deployment names a model as kind:model", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const text = await readFile(new URL("../wrangler.jsonc", import.meta.url), "utf8");
+  const m = text.match(/"APPROVE_DRAFTERS":\s*"([^"]*)"/);
+  assert.ok(m, "set in wrangler.jsonc");
+  const list = [...approveDrafters({ APPROVE_DRAFTERS: m[1] })];
+  assert.ok(list.length > 0);
+  for (const id of list) assert.match(id, /^(anthropic|gemini|workers-ai):[\w@/.-]+$/, id);
 });

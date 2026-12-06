@@ -398,9 +398,10 @@ test("EVAL_PAID_UNTIL runs the paid pairs on other days too, up to and including
   const day = new Date(MON).toISOString().slice(0, 10);
   const open = setup({ env: { ...env, EVAL_PAID_UNTIL: day } });
   assert.equal((await start(open)).paid, true, "the last day counts");
+  // The day before: the same Monday that ran paid above is free again.
   const past = setup({ env: { ...env, EVAL_PAID_UNTIL: new Date(MON - 86_400_000).toISOString().slice(0, 10) } });
   assert.equal((await start(past)).paid, false, "after the date, Sundays only again");
-  for (const bad of ["", "tomorrow", "2026-13-40", "2026-12-09T00:00", undefined]) {
+  for (const bad of ["", "tomorrow", "2026-13-40", "2026-02-31", "2026-12-09T00:00", undefined]) {
     assert.equal(paidUntil(bad), null, String(bad));
   }
   assert.equal(paidUntil("2026-12-09"), Date.UTC(2026, 11, 9, 23, 59, 59, 999));
