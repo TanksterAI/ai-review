@@ -218,3 +218,11 @@ test("every labelled defect in bench/suite.json lands on a line the bench shows 
   }
   assert.deepEqual(unseen, [], "a defect the model can never see caps recall for reasons that are not the model's");
 });
+
+test("runBench prepares files through benchPrepare, so the visibility test covers what the bench sends", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const src = await readFile(new URL("../src/bench.js", import.meta.url), "utf8");
+  const body = src.slice(src.indexOf("export async function runBench"));
+  assert.match(body, /const prepared = benchPrepare\(input\.files, cfg\);/);
+  assert.doesNotMatch(body, /prepareFiles\(/, "no second way of preparing files inside runBench");
+});
