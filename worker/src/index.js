@@ -513,6 +513,14 @@ export default {
 
 export { isKvDailyLimit };
 
+// Which Worker version is serving, and when it was deployed (the version
+// metadata binding): lets a post-deploy check tell a new deploy from the old.
+function deployment(env) {
+  const m = env?.CF_VERSION_METADATA;
+  if (typeof m?.id !== "string") return {};
+  return { version: m.id, ...(typeof m.timestamp === "string" ? { deployed_at: m.timestamp } : {}) };
+}
+
 async function health(env) {
   const cfg = config(env);
   const now = () => Date.now();
@@ -525,7 +533,7 @@ async function health(env) {
   }
   const lead = draftChain(env, cfg).find((x) => providers.find((p) => p.id === `${x.kind}:${x.model}`)?.configured);
   const evaluation = env.LEDGER ? await evalHealth(env.LEDGER) : null;
-  return json(200, { ok: true, sweep: await lastSweep(env), bench: await lastBench(env), model: lead?.model ?? cfg.model, budget: { day: utcDay(), cap: cfg.cap, spent: Math.round(spent) }, providers, ...(evaluation ? { eval: evaluation } : {}) });
+  return json(200, { ok: true, ...deployment(env), sweep: await lastSweep(env), bench: await lastBench(env), model: lead?.model ?? cfg.model, budget: { day: utcDay(), cap: cfg.cap, spent: Math.round(spent) }, providers, ...(evaluation ? { eval: evaluation } : {}) });
 }
 
 async function route(request, env, ctx) {
@@ -540,7 +548,7 @@ async function route(request, env, ctx) {
       // Any other error is still thrown and reported.
       if (!isKvDailyLimit(e)) throw e;
       const cfg = config(env);
-      return json(503, { ok: false, degraded: "kv_daily_limit", resets_at: new Date(nextUtcMidnight(Date.now())).toISOString(), model: cfg.model, budget: { day: utcDay(), cap: cfg.cap } });
+      return json(503, { ok: false, ...deployment(env), degraded: "kv_daily_limit", resets_at: new Date(nextUtcMidnight(Date.now())).toISOString(), model: cfg.model, budget: { day: utcDay(), cap: cfg.cap } });
     }
   }
   if (url.pathname === "/v1/github/webhook" && request.method === "POST") return handleWebhook(request, env);

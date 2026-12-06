@@ -1,0 +1,76 @@
+# After a push to main, Cloudflare Workers Builds deploys the Worker (no
+# Cloudflare token lives in GitHub). This run waits until a version deployed
+# after the push is serving, then checks it is healthy, so a broken or missing
+# deploy shows up as a failed check on the commit instead of going unseen.
+#
+# Healthy: /healthz answers 200 with ok true. A 503 for the KV daily limit
+# (degraded "kv_daily_limit") is a Cloudflare free-plan quota that ends at
+# midnight UTC, not a broken deploy: it passes with a warning. Anything else,
+# or no new version within the wait, fails.
+name: post-deploy
+
+on:
+  push:
+    branches: [main]
+    paths: ["worker/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: post-deploy
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  live:
+    name: live
+    # This repository is public: GitHub-hosted runners are free and unlimited
+    # here, and the org's own runners refuse public repositories.
+    runs-on: ubuntu-latest # hosted-only: public repository
+    timeout-minutes: 20
+    steps:
+      - name: Wait for the new version and check its health
+        shell: bash
+        env:
+          URL: https://tankster-ai-review.rishi-tank.workers.dev/healthz
+          # The pushed commit's time; empty on a manual run, which checks
+          # whatever is serving now.
+          SINCE: ${{ github.event.head_commit.timestamp }}
+          WAIT_SECONDS: "900"
+        run: |
+          set -euo pipefail
+          since=0
+          if [ -n "${SINCE}" ]; then since=$(date -d "${SINCE}" +%s); fi
+          deadline=$(( $(date +%s) + WAIT_SECONDS ))
+          last=""
+          while :; do
+            code=$(curl -sS -m 20 -o body.json -w '%{http_code}' "${URL}" || echo 000)
+            version=$(jq -r '.version // empty' body.json 2>/dev/null || true)
+            at=$(jq -r '.deployed_at // empty' body.json 2>/dev/null || true)
+            at_s=0
+            if [ -n "${at}" ]; then at_s=$(date -d "${at}" +%s); fi
+            if [ -n "${version}" ] && [ "${at_s}" -ge "${since}" ]; then
+              ok=$(jq -r '.ok' body.json)
+              degraded=$(jq -r '.degraded // empty' body.json)
+              if [ "${code}" = 200 ] && [ "${ok}" = true ]; then
+                echo "Version ${version}, deployed ${at}, is serving and healthy."
+                exit 0
+              fi
+              if [ "${code}" = 503 ] && [ "${degraded}" = kv_daily_limit ]; then
+                echo "::warning title=KV daily limit::Version ${version}, deployed ${at}, is serving; KV is over its free daily limit until $(jq -r '.resets_at' body.json)."
+                exit 0
+              fi
+              echo "::error title=Unhealthy deploy::Version ${version}, deployed ${at}, answers HTTP ${code}: $(head -c 500 body.json)"
+              exit 1
+            fi
+            now="HTTP ${code}, version ${version:-none}, deployed ${at:-unknown}"
+            if [ "${now}" != "${last}" ]; then
+              echo "Waiting for a version deployed after ${SINCE:-now}: ${now}"
+              last="${now}"
+            fi
+            if [ "$(date +%s)" -ge "${deadline}" ]; then
+              echo "::error title=No new deploy::No version deployed after ${SINCE} was serving within ${WAIT_SECONDS}s (last: ${now}). Check this commit's Workers Build in Cloudflare."
+              exit 1
+            fi
+            sleep 20
+          done

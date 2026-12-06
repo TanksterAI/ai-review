@@ -684,6 +684,23 @@ test("healthz says so when the daily KV limit is used up, instead of failing wit
   assert.equal(body.budget.cap, 6000);
 });
 
+test("healthz names the serving version and its deploy time, on 200 and on the KV-limit 503, and omits them without the binding", async () => {
+  const meta = { CF_VERSION_METADATA: { id: "8c1f-version", tag: "", timestamp: "2026-12-06T07:40:00.000Z" } };
+  const up = await (await worker.fetch(new Request("https://x/healthz"), env(aiReturning(answer), meta))).json();
+  assert.equal(up.version, "8c1f-version");
+  assert.equal(up.deployed_at, "2026-12-06T07:40:00.000Z");
+  const e = env(aiReturning(answer), meta);
+  const limit = async () => { throw new Error("KV get() limit exceeded for the day."); };
+  e.LEDGER = { get: limit, put: limit, list: limit, delete: limit };
+  const res = await worker.fetch(new Request("https://x/healthz"), e);
+  assert.equal(res.status, 503);
+  const down = await res.json();
+  assert.equal(down.version, "8c1f-version");
+  assert.equal(down.deployed_at, "2026-12-06T07:40:00.000Z");
+  const bare = await (await worker.fetch(new Request("https://x/healthz"), env(aiReturning(answer)))).json();
+  assert.ok(!("version" in bare) && !("deployed_at" in bare));
+});
+
 test("healthz answers 503 however late in its reads the daily KV limit is hit, never 200 with a hole", async () => {
   let sawLimit = false;
   let sawOk = false;
