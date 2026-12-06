@@ -53,7 +53,17 @@ export function evalConfig(env) {
     maxPairs: Math.max(1, Math.floor(num(env.EVAL_MAX_PAIRS, 3))),
     neuronCap: num(env.EVAL_NEURON_CAP, 1500),
     usdCap: num(env.EVAL_USD_CAP, 0.15),
+    // EVAL_PAID_UNTIL (YYYY-MM-DD, UTC, inclusive): paid pairs also run on
+    // other days until then, so a candidate (EVAL_CANDIDATES) can be measured
+    // without waiting for Sunday. Unset or unreadable: Sundays only.
+    paidUntil: paidUntil(env.EVAL_PAID_UNTIL),
   };
+}
+
+export function paidUntil(v) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(v ?? "").trim())) return null;
+  const t = Date.parse(`${String(v).trim()}T23:59:59.999Z`);
+  return Number.isFinite(t) ? t : null;
 }
 
 /**
@@ -194,7 +204,8 @@ export class EvalState {
     const now = this.now();
     const run = await this.ctx.storage.get("run");
     if (run && now - run.startedAt < MAX_RUN_LIFE_MS && !force) return { started: false, reason: "a run is in progress" };
-    const fresh = { id: `${now}`, stage: "plan", startedAt: now, paid: isPaidDay(now), queue: [], index: 0, spend: { neurons: 0, usd: 0 }, tries: 0, ran: 0 };
+    const paid = isPaidDay(now) || (ev.paidUntil !== null && now <= ev.paidUntil);
+    const fresh = { id: `${now}`, stage: "plan", startedAt: now, paid, queue: [], index: 0, spend: { neurons: 0, usd: 0 }, tries: 0, ran: 0 };
     await this.ctx.storage.put("run", fresh);
     await this.ctx.storage.setAlarm(now);
     return { started: true, id: fresh.id, paid: fresh.paid };
