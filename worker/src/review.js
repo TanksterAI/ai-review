@@ -140,6 +140,7 @@ export function prepareFiles(files, limits = {}) {
     const path = f.filename;
     if (f.status === "removed") { omitted.push({ path, reason: "deleted" }); continue; }
     if (SKIP.some((re) => re.test(path))) { omitted.push({ path, reason: "generated or lockfile" }); continue; }
+    if (typeof f.withheld === "string") { omitted.push({ path, reason: f.withheld }); continue; }
     if (f.patch_omitted === true) { omitted.push({ path, reason: "over the size budget" }); continue; }
     if (typeof f.patch !== "string" || f.patch.length === 0) { omitted.push({ path, reason: "binary or no textual diff" }); continue; }
     // Workers Free allows 10 ms of CPU a request, so the patch is cut to the
@@ -422,7 +423,11 @@ function validSuggestion(f, path, line, commentable, lineText) {
     if (text.get(n).endsWith("\r")) return null;
     original.push(text.get(n));
   }
+  // A line the model saw blanked: committing a suggestion over it would write
+  // "[redacted]" (or a guess) over the real value.
+  if (original.some((t) => t.includes("[redacted]"))) return null;
   const code = f.suggestion.replace(/\r/g, "").replace(/\n$/, "");
+  if (code.includes("[redacted]")) return null;
   // Empty would be a one-click deletion of the whole range; the prompt's own
   // placeholder text is not a fix either. Deletions go through the prompt.
   if (code.trim() === "" || /^replacement code\b/i.test(code.trim())) return null;

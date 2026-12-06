@@ -365,6 +365,28 @@ test("a batch no model can review after three tries makes the review incomplete,
   assert.match(s.github.statuses.at(-1).description, /^Incomplete: \d+ of 18 files reviewed\./);
 });
 
+test("a pull request's own diff reaches no model with a secret in it: a secrets file is withheld and listed, a credential in code is blanked", async () => {
+  const KEY = "sk-live-0123456789abcdefghijKLMN";
+  const DOTENV = "hunter2-dotenv-value-not-for-models";
+  const code = `@@ -0,0 +1,3 @@\n+const a = 1;\n+const apiKey = "${KEY}";\n+const b = 2;`;
+  const files = [
+    file(".env", `@@ -0,0 +1,1 @@\n+DB_PASSWORD=${DOTENV}`),
+    file("src/a.js", code),
+  ];
+  const s = setup({ github: fakeGithub({ files }) });
+  await runAll(s);
+  const sent = s.models.calls.map((c) => c.text).join("\n");
+  assert.ok(s.models.calls.length > 0, "a model was asked about the code");
+  assert.ok(!sent.includes(KEY), "the credential in src/a.js was blanked before any model saw it");
+  assert.ok(!sent.includes(DOTENV), "the .env file never went to a model");
+  assert.ok(!sent.includes("### .env ("), "the .env file was not shown at all");
+  assert.match(sent, /apiKey = "\[redacted\]"/, "the line is still shown, blanked, at its own number");
+  const { body } = s.github.summaries[0];
+  assert.match(body, /Not reviewable \(1\): [^\n]*`\.env` \(named like a secrets file: withheld from every model \(CI's secret scan checks it\)\)/);
+  assert.match(body, /Coverage: 1 of 1 reviewable file \(100%\)/);
+  assert.equal(s.github.statuses.at(-1).state, "success");
+});
+
 test("findings from several batches merge into one review: unique ids, and one seen twice is shown once", () => {
   const f = (id, path, line, title, severity = "minor") => ({ id, path, line, title, severity });
   const v = { off: false, weak: false, fallback: false, fallbackBy: [], selfExcluded: [] };
@@ -730,6 +752,38 @@ test("earlier threads: fixed ones get CodeRabbit's note and are resolved; untouc
   assert.ok(s.github.calls.includes("ownThreads:tankster-ai-review"));
   // Five earlier threads were open (not this review's own, nor the resolved one).
   assert.match(s.github.summaries[0].body, /Earlier findings: 2 earlier findings addressed and resolved; 3 still open\./);
+});
+
+test("earlier threads: no secret reaches the model that judges them, and a thread on a secrets file is left to a person", async () => {
+  const KEY = "sk-live-0123456789abcdefghijKLMN";
+  const threads = [
+    ownThread({ diffHunk: `@@ -18,3 +18,3 @@\n+const apiKey = "${KEY}";` }),
+    ownThread({ id: "PRRT_s", findingId: "ffff6666", commentId: 76, path: ".env", line: 1, originalLine: 1, diffHunk: "@@ -0,0 +1 @@\n+TOKEN=dotenv-secret-value", body: "**Minor (bug): s**\n<sub>Potential issue · finding `ffff6666`</sub>\n\ns" }),
+  ];
+  const near = `@@ -19,3 +19,3 @@\n keep();\n-const bound = n + 1;\n+const bound = n; // ${KEY}\n more();`;
+  const since = () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: near }, { filename: ".env", status: "modified", patch: "@@ -1 +1 @@\n-TOKEN=dotenv-secret-value\n+TOKEN=other-secret-value" }] });
+  const models = judging({ "t:PRRT_a": "fixed", "t:PRRT_s": "fixed" });
+  const s = setup({ github: threadsGithub({ files: SMALL, threads, since }), models, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+  await runAll(s);
+  const sent = JSON.stringify(models.judged);
+  assert.deepEqual(models.judged.flat().map((x) => x.id), ["t:PRRT_a"], "the .env thread is not sent to a model");
+  assert.ok(!sent.includes(KEY), "the key in the old hunk and in the change since is blanked");
+  assert.ok(!sent.includes("dotenv-secret-value") && !sent.includes("other-secret-value"));
+  assert.ok(!s.github.resolved.includes("PRRT_s"), "a person decides on the secrets file's thread");
+});
+
+test("a secrets file GitHub sent without a patch is never fetched, never stored and never counted against the limit", async () => {
+  const files = [
+    file("infra/prod.tfstate", undefined, { sha: "3".repeat(40) }),
+    file("src/a.js", added(5, "a_")),
+  ];
+  const github = fakeGithub({ files, blobs: new Map([["3".repeat(40), "{\"secret\": \"tfstate-value\"}"]]) });
+  const s = setup({ github });
+  await runAll(s);
+  assert.ok(!github.calls.includes("blob:33"), "its text is never read");
+  assert.ok(!s.models.calls.some((c) => c.text.includes("tfstate-value")));
+  assert.match(github.summaries[0].body, /`infra\/prod\.tfstate` \(named like a secrets file: withheld from every model/);
+  assert.equal(github.statuses.at(-1).state, "success");
 });
 
 test("threads after a force-push, or when no model can answer, stay open; the review still finishes", async () => {

@@ -145,6 +145,141 @@ export function redact(text) {
     .replace(BASIC_HEADER, "$1[redacted]");
 }
 
+// Why a file named like a secrets file is not shown to any model. It is listed
+// as not reviewable, like a binary: secret scanning in CI (gitleaks in the
+// shared security workflow) is the check that reads it, not a model.
+export const SECRET_FILE_REASON = "named like a secrets file: withheld from every model (CI's secret scan checks it)";
+
+// A hunk header: git copies the nearest line above the hunk after the second
+// "@@" (often an assignment), so that text is shielded like any other.
+const HUNK = /^(@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)(.*)$/;
+// A line of a key or certificate body: one unbroken base64 token of 40
+// characters or more, with upper case, lower case and digits (keyToken).
+// Judged line by line, so a key is blanked wherever its lines are (in one
+// hunk, across two, or only its middle changed), and code (calls, spaces,
+// operators) is never taken for one.
+const KEY_BODY = /^[A-Za-z0-9+/]{40,}={0,2}$/;
+// The one token a line holds once the code around a key line is taken off:
+// escaped newlines, string prefixes (b"", r"", f"", u"", @"", $""), quotes,
+// an empty string joined on ("…" + "\n"), the operators and punctuation that
+// join or end a line of code ( + . << ( ) , ; and a trailing \ ), and the
+// config shapes a key is pasted into: a YAML key ("tls.key: …") or list item
+// ("- …") and an XML element ("<key>…</key>"). Anything with a space, a call
+// or an operator left inside is code, never a key line.
+const keyToken = (body) => {
+  let t = body.trim()
+    .replace(/\\[nr]/g, "")
+    .replace(/(^|[^A-Za-z0-9_])(?:[bBrRfFuU]{1,2}|[@$])(?=["'`])/g, "$1")
+    .replace(/["'`]/g, "")
+    .replace(/^<[\w:.-]+>|<\/[\w:.-]+>$/g, "")
+    .replace(/^[\w.-]+:\s+/, "")
+    .replace(/^-\s+/, "");
+  let prev;
+  do {
+    prev = t;
+    t = t.replace(/^[\s(+.<]+/, "").replace(/[\s)+.,;<\\]+$/, "");
+  } while (t !== prev);
+  return t;
+};
+const keyBodyLine = (body) => {
+  const t = keyToken(body);
+  return KEY_BODY.test(t) && /[A-Z]/.test(t) && /[a-z]/.test(t) && /[0-9]/.test(t);
+};
+
+/**
+ * A unified diff with anything that looks like a credential blanked, one line
+ * at a time, so every line keeps its own prefix ('+', '-', ' ') and nothing
+ * moves: diff line numbers, comment positions and hunk ranges stay true. The
+ * text after a hunk header's range is shielded too. A private key's BEGIN line
+ * is blanked from the marker on (redact), and each body line on its own
+ * (keyBodyLine).
+ */
+const KEY_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
+const KEY_END = /-----END [A-Z ]*PRIVATE KEY-----/;
+// Inside a BEGIN...END pair in one hunk, a line is part of the key when, as
+// one token, it is short base64 (a key's last line is short), or when it holds
+// a base64 run of 32 or more with upper case, lower case and a digit anywhere
+// in it, however it is wrapped (a full key line is 64 or 76). Identifiers in
+// ordinary code between two PEM constants (initialiseOAuth2Client) are shorter.
+const KEY_RUN = /[A-Za-z0-9+/]{32,}={0,2}/g;
+const shortKeyLine = (body) => {
+  const t = keyToken(body);
+  if (/^[A-Za-z0-9+/]{4,}={0,2}$/.test(t) && /[0-9+/=]/.test(t)) return true;
+  if (/[A-Za-z0-9+/]{6,}={1,2}(?![A-Za-z0-9+/=])/.test(body) && /[A-Za-z0-9+/]*[0-9][A-Za-z0-9+/]*={1,2}/.test(body)) return true;
+  return (body.match(KEY_RUN) ?? []).some((run) => /[A-Z]/.test(run) && /[a-z]/.test(run) && /[0-9]/.test(run));
+};
+// Outside a pair, a line holding one base64 run of 60 or more with upper case,
+// lower case and a digit, wrapped in any code (sb.append("…"), "…".encode(),
+// {"…"}): a full key line from a split or middle-only edit. Paths are
+// excepted by their slashes: a 60-character path has more than three.
+const LONG_RUN = /[A-Za-z0-9+/]{60,}={0,2}/g;
+// A key line also has a + or / inside, or several digits; a long test name or
+// identifier (TestHandlerReturns404WhenTheUserIsMissing...) has neither.
+// Subresource-integrity hashes (sha384-...) are public and sit beside the
+// <script src> a reviewer must see, so they stay visible.
+const SRI = /sha(?:256|384|512)-$/;
+const longKeyRun = (body) => {
+  for (const m of body.matchAll(LONG_RUN)) {
+    const run = m[0];
+    if (SRI.test(body.slice(Math.max(0, m.index - 7), m.index))) continue;
+    if (!(/[A-Z]/.test(run) && /[a-z]/.test(run) && /[0-9]/.test(run))) continue;
+    if ((run.match(/\//g) ?? []).length > 3) continue;
+    if (/[+/]/.test(run) || (run.match(/[0-9]/g) ?? []).length >= 4) return true;
+  }
+  return false;
+};
+// "-----BEGIN" base64-encoded, as a key appears in Kubernetes secrets, Helm
+// values and CI variables: the whole line is a key, however it is wrapped.
+const ENCODED_PEM = /LS0tLS1CRUdJTi/;
+
+export function shieldPatch(patch) {
+  const lines = String(patch ?? "").split("\n");
+  const out = [];
+  let inKey = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const hunk = HUNK.exec(line);
+    if (hunk) { inKey = false; out.push(hunk[1] + redact(hunk[2])); continue; }
+    if (line.startsWith("\\")) { out.push(line); continue; }
+    const prefix = /^[-+ ]/.test(line) ? line[0] : "";
+    const body = prefix ? line.slice(1) : line;
+    if (KEY_END.test(body)) { inKey = false; out.push(prefix + redact(body)); continue; }
+    if (KEY_BEGIN.test(body)) {
+      for (let j = i + 1; j < lines.length && !HUNK.test(lines[j]); j++) {
+        if (KEY_END.test(lines[j])) { inKey = true; break; }
+      }
+      out.push(prefix + redact(body));
+      continue;
+    }
+    const isKey = ENCODED_PEM.test(body) || keyBodyLine(body) || longKeyRun(body) || (inKey && shortKeyLine(body));
+    out.push(prefix + (isKey ? "[redacted]" : redact(body)));
+  }
+  return out.join("\n");
+}
+
+/**
+ * One changed file as a model may see it. The pull request's own diff goes to
+ * the model providers, so it gets the same shield as the context beside it: a
+ * file named like a secrets file is withheld (its patch dropped before it is
+ * stored, never fetched, never counted against the limit, listed as not
+ * reviewable), and anything in a patch that looks like a credential is
+ * blanked line by line (shieldPatch). A deleted file is left alone: it is
+ * skipped as deleted and its patch is never sent.
+ */
+export function shieldFile(f) {
+  if (!f || typeof f.filename !== "string" || f.status === "removed") return f;
+  if (typeof f.withheld === "string" || isSecretPath(f.filename) || (f.previous_filename && isSecretPath(f.previous_filename))) {
+    const { patch: _patch, ...rest } = f;
+    return { ...rest, withheld: SECRET_FILE_REASON };
+  }
+  if (typeof f.patch !== "string" || f.patch.length === 0) return f;
+  const patch = shieldPatch(f.patch);
+  return patch === f.patch ? f : { ...f, patch };
+}
+
+/** Every changed file through shieldFile. */
+export const shieldSecrets = (files) => (Array.isArray(files) ? files : []).map(shieldFile);
+
 /** The text with any half of a surrogate pair (a cut through an emoji) replaced, so it is well-formed. */
 export const wellFormed = (text) => String(text ?? "").replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "\ufffd");
 

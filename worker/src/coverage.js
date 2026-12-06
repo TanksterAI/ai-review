@@ -214,6 +214,7 @@ export function planReview(files, { batchChars = BATCH_CHARS, maxPrChars = MAX_P
     const path = f.filename;
     const skip = skipReason(f);
     if (skip) { skipped.push({ path, reason: skip }); continue; }
+    if (typeof f.withheld === "string") { skipped.push({ path, reason: f.withheld }); continue; }
     const max = (LONG_LINE_BATCHES * batchChars).toLocaleString("en-GB");
     const data = DATA_FILE.test(path);
     const unread = (n) => `${n} added line${n === 1 ? "" : "s"} over ${max} characters could not be shown to a model (generated code belongs under dist/ or in a .min.js file)`;

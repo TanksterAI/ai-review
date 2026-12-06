@@ -2,9 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   CONTEXT_CHARS, MAX_GUIDE_FILES, batchContext, callerHits, changedSymbols, contextLine, excerpt, globToRegExp, guideText,
-  indexTests, isSecretPath, isTestPath, parseTree, pickGuidelines, redact, ruleScope, testsFor, wellFormed,
+  indexTests, isSecretPath, isTestPath, parseTree, pickGuidelines, redact, ruleScope, SECRET_FILE_REASON, shieldPatch, shieldSecrets, testsFor, wellFormed,
 } from "../src/context.js";
-import { buildPrompt } from "../src/review.js";
+import { annotatePatch, buildPrompt, classifyFindings, prepareFiles } from "../src/review.js";
 import { verifierPrompt } from "../src/verify.js";
 
 const sha = (c) => String(c).repeat(40).slice(0, 40);
@@ -412,4 +412,209 @@ test("ruleScope: a comment after a value is not part of it, and a # inside a quo
   // The rule then applies to the file the scope names.
   const text = '---\npaths:\n  - "src/**" # source files\n---\nVerify tokens.';
   assert.ok(guideText([{ path: ".claude/rules/a.md", dir: "", scope: ruleScope(text), text }], ["src/auth.js"], 5000).includes("Verify tokens."));
+});
+
+test("shieldSecrets withholds a secrets file, blanks credentials without moving a line, and leaves clean and deleted files as they are", () => {
+  const key = "sk-live-0123456789abcdefghijKLMN";
+  const patch = `@@ -1,2 +1,3 @@\n const a = 1;\n+const apiKey = "${key}";\n const b = 2;`;
+  const clean = { filename: "src/b.js", status: "modified", patch: "@@ -1 +1 @@\n-x\n+y" };
+  const gone = { filename: "config/secrets.json", status: "removed", patch: "@@ -1 +0,0 @@\n-{}" };
+  const [env, code, same, deleted] = shieldSecrets([
+    { filename: "deploy/.env.production", status: "added", patch: "@@ -0,0 +1 @@\n+TOKEN=abc" },
+    { filename: "src/a.js", status: "modified", patch },
+    clean,
+    gone,
+  ]);
+  assert.equal(env.withheld, SECRET_FILE_REASON);
+  assert.equal(env.patch, undefined, "the patch is dropped, not just hidden");
+  assert.ok(!code.patch.includes(key));
+  assert.equal(code.patch.split("\n").length, patch.split("\n").length);
+  assert.deepEqual([...annotatePatch(code.patch).lines], [...annotatePatch(patch).lines], "comment positions do not move");
+  assert.equal(same, clean, "a file with nothing to blank is the same object");
+  assert.equal(deleted, gone, "a deleted file is skipped as deleted elsewhere");
+  assert.deepEqual(shieldSecrets(undefined), []);
+});
+
+test("the single-pass review path sends no secret either: a withheld file is listed as omitted with its reason", () => {
+  const prepared = prepareFiles(shieldSecrets([
+    { filename: ".npmrc", status: "added", patch: "@@ -0,0 +1 @@\n+//registry.npmjs.org/:_authToken=npm_abcdefghijklmnopqrstuvwxyz0123" },
+    { filename: "src/a.js", status: "added", patch: "@@ -0,0 +1 @@\n+const password = \"correct-horse-battery-staple\";" },
+  ]));
+  assert.ok(!prepared.text.includes("npm_abcdefghij"));
+  assert.ok(!prepared.text.includes("correct-horse-battery-staple"));
+  assert.deepEqual(prepared.omitted, [{ path: ".npmrc", reason: SECRET_FILE_REASON }]);
+  assert.deepEqual(prepared.included, ["src/a.js"]);
+});
+
+test("shieldPatch blanks a private key line by line: every line keeps its prefix, and the code after it keeps its number", () => {
+  const patch = [
+    "@@ -1,2 +1,7 @@",
+    " const a = 1;",
+    "+const pem = `-----BEGIN RSA PRIVATE KEY-----",
+    "+MIIEowIBAAKCAQEAsecretbodyline1",
+    "+secretbodyline2",
+    "+-----END RSA PRIVATE KEY-----`;",
+    "+const b = 2;",
+    " const c = 3;",
+  ].join("\n");
+  const out = shieldPatch(patch);
+  assert.ok(!out.includes("secretbody"));
+  assert.equal(out.split("\n").length, patch.split("\n").length);
+  out.split("\n").forEach((l, i) => assert.equal(l[0], patch.split("\n")[i][0], `line ${i} keeps its prefix`));
+  const before = annotatePatch(patch).content;
+  const after = annotatePatch(out).content;
+  assert.equal(after.get(6), "const b = 2;");
+  assert.equal(before.get(6), after.get(6), "the line after the key is still line 6");
+  assert.deepEqual([...annotatePatch(out).lines], [...annotatePatch(patch).lines]);
+});
+
+test("shieldPatch: a lone BEGIN header blanks only its own line, never the code after it", () => {
+  const patch = [
+    "@@ -1 +1,2 @@",
+    "+const HEADER = \"-----BEGIN PRIVATE KEY-----\";",
+    "+const k = parse(pem);",
+    "@@ -10 +11,2 @@",
+    "+eval(userInput);",
+    "+db.query(`SELECT * FROM t WHERE id = ${id}`);",
+  ].join("\n");
+  const out = shieldPatch(patch);
+  assert.match(out, /eval\(userInput\);/);
+  assert.match(out, /SELECT \* FROM t WHERE id/);
+  assert.match(out, /const k = parse\(pem\);/);
+  assert.equal(out.split("\n").length, patch.split("\n").length);
+});
+
+test("a suggestion over a blanked line, or one that writes the placeholder, is never offered to commit", () => {
+  const prepared = prepareFiles(shieldSecrets([{ filename: "src/a.js", status: "added", patch: "@@ -0,0 +1,2 @@\n+const password = \"correct-horse-battery-staple\";\n+const n = 1;" }]));
+  const answer = { findings: [
+    { path: "src/a.js", line: 1, severity: "major", category: "security", title: "Hard-coded", body: "b", evidence: "const password", suggestion: "const password = process.env.PASSWORD;" },
+    { path: "src/a.js", line: 2, severity: "minor", category: "bug", title: "Placeholder", body: "b", evidence: "const n = 1;", suggestion: "const n = \"[redacted]\";" },
+    { path: "src/a.js", line: 2, severity: "minor", category: "bug", title: "Clean", body: "b", evidence: "const n = 1;", suggestion: "const n = 2;" },
+  ] };
+  const c = classifyFindings(answer, prepared.commentable, prepared.lineText);
+  const by = (t) => c.inline.find((f) => f.title === t);
+  assert.equal(by("Hard-coded").suggestion, null);
+  assert.equal(by("Placeholder").suggestion, null);
+  assert.ok(by("Clean").suggestion, "a suggestion on a clean line is still offered");
+});
+
+test("shieldPatch: the text git puts after a hunk header is shielded, and the range is kept", () => {
+  const patch = "@@ -10,3 +10,4 @@ SECRET_KEY = \"django-insecure-0123456789abcdefghijklmnop\"\n x = 1\n+y = 2";
+  const out = shieldPatch(patch);
+  assert.ok(!out.includes("django-insecure-0123456789"), out);
+  assert.match(out, /^@@ -10,3 \+10,4 @@ SECRET_KEY = "\[redacted\]"/);
+  assert.deepEqual([...annotatePatch(out).lines], [...annotatePatch(patch).lines]);
+});
+
+test("shieldPatch: code between two PEM constants stays visible, and a key split across hunks is blanked", () => {
+  const between = [
+    "@@ -1 +1,4 @@",
+    "+const BEGIN = \"-----BEGIN PRIVATE KEY-----\";",
+    "+exec(req.query.cmd);",
+    "+const END = \"-----END PRIVATE KEY-----\";",
+    "+const n = 1;",
+  ].join("\n");
+  assert.match(shieldPatch(between), /exec\(req\.query\.cmd\);/);
+  const body = "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun";
+  const split = [
+    "@@ -1,2 +1,2 @@",
+    "-----BEGIN RSA PRIVATE KEY-----",
+    `-${body}`,
+    `+${body.replace("u1", "v2")}`,
+    "@@ -20,2 +20,2 @@",
+    ` "${body.slice(2)}\\n" +`,
+    " -----END RSA PRIVATE KEY-----",
+  ].join("\n");
+  const out = shieldPatch(split);
+  assert.ok(!out.includes(body.slice(10, 40)), out);
+  assert.equal(out.split("\n").length, split.split("\n").length);
+  // A 40-character hex SHA (no upper and lower case mix) is not taken for a key.
+  assert.match(shieldPatch(`@@ -1 +1 @@\n+const sha = "${"a1".repeat(20)}";`), /a1a1a1/);
+});
+
+test("shieldPatch never blanks ordinary code: long calls and bare words stay visible, inside a PEM pair too", () => {
+  const code = [
+    "await uploadToS3(bucketName, objectKey, fileBuffer)",
+    "return encodeBase64(hashSha256(payloadBytes, secretSalt))",
+    "initialiseOAuth2Client(clientId, redirectUri, scopes)",
+    "doSomethingImportant(firstArgument1, secondArgument2, thirdArg3);",
+    "print(userName1, accountId2, transactionRef3, sessionToken4)",
+  ];
+  const patch = ["@@ -0,0 +1,9 @@", "+const B = \"-----BEGIN PRIVATE KEY-----\";", ...code.map((l) => `+${l}`), "+return der", "+else", "+const E = \"-----END PRIVATE KEY-----\";"].join("\n");
+  const out = shieldPatch(patch);
+  for (const l of [...code, "return der", "else"]) assert.ok(out.includes(l), `${l} stays visible`);
+  // A key line wrapped in code is still a key line.
+  const body = "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun";
+  for (const wrapped of [`  "${body}\\n" +`, `+ '${body}',`, `\`${body}\``, `${body});`]) {
+    assert.ok(!shieldPatch(`@@ -0,0 +1 @@\n+${wrapped}`).includes(body.slice(10, 40)), wrapped);
+  }
+});
+
+test("shieldPatch blanks key lines in every common code wrapping, and a Python bytes fixture between BEGIN and END", () => {
+  const body = "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun";
+  const fixture = [
+    "@@ -0,0 +1,6 @@",
+    "+KEY = (b\"-----BEGIN PRIVATE KEY-----\\n\"",
+    `+  b"${body}\\n"`,
+    `+  b"${body.slice(0, 20)}=\\n"`,
+    `+  decode("${body.replace("u1", "w3")}"),`,
+    "+  b\"-----END PRIVATE KEY-----\\n\")",
+    "+assert load(KEY)",
+  ].join("\n");
+  const out = shieldPatch(fixture);
+  assert.ok(!out.includes(body.slice(10, 40)), out);
+  assert.ok(!out.includes(body.replace("u1", "w3").slice(10, 40)), "a key line inside a call, between BEGIN and END");
+  assert.ok(!out.includes(body.slice(2, 18)), "the short last line is blanked too");
+  assert.match(out, /assert load\(KEY\)/, "code after the key stays visible");
+  assert.equal(out.split("\n").length, fixture.split("\n").length);
+  // Each wrapping on its own, with no BEGIN or END in the hunk.
+  for (const wrapped of [
+    `b"${body}\\n"`, `r"${body}"`, `f"${body}\\n"`, `@"${body}"`, `rb'${body}'`, `("${body}"`,
+    `"${body}" \\`, `"${body}" + "\\n" +`, `"${body}\\r\\n" .`, `<< "${body}"`, `$"${body}"`,
+    `tls.key: ${body}`, `- ${body}`, `<key>${body}</key>`,
+  ]) {
+    assert.ok(!shieldPatch(`@@ -0,0 +1 @@\n+${wrapped}`).includes(body.slice(10, 40)), wrapped);
+  }
+});
+
+test("shieldPatch blanks a base64-encoded PEM (Kubernetes and Helm values), and leaves ordinary YAML alone", () => {
+  const encoded = "LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCk1JSUV2Z0lCQURBTkJna3Foa2lHOXcwQkFRRUZBQVNDQktnd2dnU2tBZ0VBQW9JQkFRQw==";
+  for (const line of [`  tls.key: ${encoded}`, `    key: "${encoded}"`, `  - ${encoded.slice(0, 30)}`]) {
+    const out = shieldPatch(`@@ -0,0 +1 @@\n+${line}`);
+    assert.ok(!out.includes("LS0tLS1CRUdJTi"), line);
+  }
+  const yaml = "@@ -0,0 +2 @@\n+  replicas: 3\n+  image: ghcr.io/tanksterai/ai-review:sha-1a2b3c4";
+  assert.equal(shieldPatch(yaml), yaml);
+});
+
+test("shieldPatch: a padded last key line in a call inside a pair, and a full key line in any code outside one, are blanked; paths are not", () => {
+  const pair = [
+    "@@ -0,0 +1,4 @@",
+    "+sb.append(\"-----BEGIN PRIVATE KEY-----\\n\");",
+    "+sb.append(\"Zm9vYmFyYmF6==\\n\");",
+    "+sb.append(\"-----END PRIVATE KEY-----\\n\");",
+    "+int padding = 2;",
+  ].join("\n");
+  const out = shieldPatch(pair);
+  assert.ok(!out.includes("Zm9vYmFyYmF6"), out);
+  assert.match(out, /int padding = 2;/);
+  const body = "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun";
+  for (const wrapped of [`sb.append("${body}\\n");`, `concat!("${body}\\n",`, `buf.write("${body}")`, `"${body}".encode()`,
+    `line1 = "${body}"`, `{"${body}"}`, `["${body}"]`, `${body}  # comment`]) {
+    assert.ok(!shieldPatch(`@@ -20 +20 @@\n ${wrapped}`).includes(body.slice(10, 40)), wrapped);
+  }
+  const path = "+import { Chart } from \"../packages/Core2/src/components/dashboards/revenue/RevenueChartPanel3\";";
+  assert.equal(shieldPatch(`@@ -0,0 +1 @@\n${path}`), `@@ -0,0 +1 @@\n${path}`);
+});
+
+test("shieldPatch leaves long test names, identifiers and integrity hashes visible", () => {
+  const visible = [
+    "func TestHandlerReturns404WhenTheUserIsMissingFromTheDatabaseAndCacheIsCold(t *testing.T) {",
+    "void testThatV2ApiRejectsRequestsWithoutAnAuthorisationHeaderEvenWhenSignedIn() {",
+    '<script src="https://cdn.example.com/lib.js" integrity="sha384-oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC" crossorigin="anonymous"></script>',
+  ];
+  for (const line of visible) {
+    const patch = `@@ -0,0 +1 @@\n+${line}`;
+    assert.equal(shieldPatch(patch), patch, line);
+  }
 });

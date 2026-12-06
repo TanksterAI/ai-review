@@ -22,6 +22,7 @@
 //   200 {status: "benched", drafted, grounded, verified?, shown, usage}
 
 import { buildPrompt, classifyFindings, prepareFiles } from "./review.js";
+import { shieldSecrets } from "./context.js";
 import { draftWithChain } from "./draft.js";
 import { RATES, createSerial } from "./budget.js";
 import { ANTHROPIC_PRICES, createProviders, draftChain, verifyOff } from "./providers.js";
@@ -138,7 +139,7 @@ export async function runBench(env, input, deps = {}) {
   if (input.escalate_chain !== undefined && !escalateText) return res(400, { status: "rejected", reason: "escalate_chain must be kind:model entries" });
   const benchEnv = { ...env, ...(chainText ? { DRAFT_CHAIN: chainText } : {}), ...(verifyText ? { VERIFY_CHAIN: verifyText } : {}), ...(escalateText ? { ESCALATE_CHAIN: escalateText } : {}) };
 
-  const prepared = prepareFiles(input.files, { maxChars: cfg.maxChars });
+  const prepared = prepareFiles(shieldSecrets(input.files), { maxChars: cfg.maxChars });
   if (prepared.included.length === 0) return res(200, { status: "skipped", reason: "no reviewable text changes", omitted: prepared.omitted });
 
   const repository = "TanksterAI/bench";
