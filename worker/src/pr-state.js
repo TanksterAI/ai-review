@@ -1717,6 +1717,9 @@ export class PrState {
     // gates have passed, so it is approved again (and the record cleared).
     const withdrawn = new Set((await this.ctx.storage.get("withdrawn")) ?? []);
     if (decision?.state === "APPROVED" && decision.commitId === head && !withdrawn.has(decision.id)) {
+      // A writer's command over an approval already standing is still the
+      // writer's call: kept through later ordinary decisions at this head.
+      if (item.force) await this.ctx.storage.put("forcedApproval", head);
       await this.ctx.storage.delete("withdrawn");
       await this.noticeApproval(fx, key, { approved: head });
       return undefined;
@@ -1778,7 +1781,17 @@ export class PrState {
       ? decision.approvedIds : decision?.state === "APPROVED" && Number.isSafeInteger(decision.id) ? [decision.id] : [];
     const done = new Set((await this.ctx.storage.get("withdrawn")) ?? []);
     const pending = [...standing].reverse().filter((id) => Number.isSafeInteger(id) && !done.has(id));
-    const why = "The latest commit was reviewed by a model that is not trusted to approve, so this pull request is no longer approved by the reviewer.";
+    const why = {
+      baseline: "Earlier commits of this pull request were reviewed by a model that is not trusted to approve, and the latest review covered only the commits since, so this pull request is no longer approved by the reviewer.",
+      unknown: "Which model reviewed the latest commit is not known, so this pull request is no longer approved by the reviewer.",
+      policy: "The latest commit was trusted under a different list of models trusted to approve, so this pull request is no longer approved by the reviewer.",
+    }[why0] ?? "The latest commit was reviewed by a model that is not trusted to approve, so this pull request is no longer approved by the reviewer.";
+    // The notice is best-effort here: a failed write must not stop the hold
+    // that confirms the dismissals (an alarm past its retry limit drops it).
+    const notice = async () => {
+      try { await this.noticeApproval(fx, key, { untrusted: head, drafters, why: why0, slug }); }
+      catch (e) { console.log(JSON.stringify({ svc: "ai-review", ev: "notice_failed", repo: key.repo, pr: key.pr, error: String(e?.message ?? e).slice(0, 200) })); }
+    };
     let needChanges = Boolean(decision?.truncated) || (standing.length > 0 && pending.length === 0);
     let tried = 0;
     for (const id of pending.slice(0, UNTRUSTED_DISMISS_PER_STEP)) {
@@ -1789,7 +1802,7 @@ export class PrState {
     }
     // More to dismiss: the next alarm reads the list again and goes on.
     if (!needChanges && pending.length > tried) {
-      await this.noticeApproval(fx, key, { untrusted: head, drafters, why: why0, slug });
+      await notice();
       return { holdUntil: this.now() + 1000 };
     }
     if (needChanges && (await this.ctx.storage.get("untrustedChanges")) !== head) {
@@ -1797,7 +1810,7 @@ export class PrState {
       if (filed?.event && filed.event !== "REQUEST_CHANGES") throw new Error("the approval could not be withdrawn: GitHub filed the change request as a comment");
       await this.ctx.storage.put("untrustedChanges", head);
     }
-    await this.noticeApproval(fx, key, { untrusted: head, drafters, why: why0, slug });
+    await notice();
     console.log(JSON.stringify({ svc: "ai-review", ev: "approval_withheld_untrusted", repo: key.repo, pr: key.pr, drafters: drafters.slice(0, 5), dismissed: tried, changesRequested: needChanges }));
     // Dismissed this alarm: the next one confirms GitHub no longer lists them.
     if (tried > 0 && !needChanges) return { holdUntil: this.now() + 1000 };
