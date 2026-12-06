@@ -213,8 +213,21 @@ const shortKeyLine = (body) => {
 // {"…"}): a full key line from a split or middle-only edit. Paths are
 // excepted by their slashes: a 60-character path has more than three.
 const LONG_RUN = /[A-Za-z0-9+/]{60,}={0,2}/g;
-const longKeyRun = (body) => (body.match(LONG_RUN) ?? []).some((run) =>
-  /[A-Z]/.test(run) && /[a-z]/.test(run) && /[0-9]/.test(run) && (run.match(/\//g) ?? []).length <= 3);
+// A key line also has a + or / inside, or several digits; a long test name or
+// identifier (TestHandlerReturns404WhenTheUserIsMissing...) has neither.
+// Subresource-integrity hashes (sha384-...) are public and sit beside the
+// <script src> a reviewer must see, so they stay visible.
+const SRI = /sha(?:256|384|512)-$/;
+const longKeyRun = (body) => {
+  for (const m of body.matchAll(LONG_RUN)) {
+    const run = m[0];
+    if (SRI.test(body.slice(Math.max(0, m.index - 7), m.index))) continue;
+    if (!(/[A-Z]/.test(run) && /[a-z]/.test(run) && /[0-9]/.test(run))) continue;
+    if ((run.match(/\//g) ?? []).length > 3) continue;
+    if (/[+/]/.test(run) || (run.match(/[0-9]/g) ?? []).length >= 4) return true;
+  }
+  return false;
+};
 // "-----BEGIN" base64-encoded, as a key appears in Kubernetes secrets, Helm
 // values and CI variables: the whole line is a key, however it is wrapped.
 const ENCODED_PEM = /LS0tLS1CRUdJTi/;

@@ -606,3 +606,15 @@ test("shieldPatch: a padded last key line in a call inside a pair, and a full ke
   const path = "+import { Chart } from \"../packages/Core2/src/components/dashboards/revenue/RevenueChartPanel3\";";
   assert.equal(shieldPatch(`@@ -0,0 +1 @@\n${path}`), `@@ -0,0 +1 @@\n${path}`);
 });
+
+test("shieldPatch leaves long test names, identifiers and integrity hashes visible", () => {
+  const visible = [
+    "func TestHandlerReturns404WhenTheUserIsMissingFromTheDatabaseAndCacheIsCold(t *testing.T) {",
+    "void testThatV2ApiRejectsRequestsWithoutAnAuthorisationHeaderEvenWhenSignedIn() {",
+    '<script src="https://cdn.example.com/lib.js" integrity="sha384-oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC" crossorigin="anonymous"></script>',
+  ];
+  for (const line of visible) {
+    const patch = `@@ -0,0 +1 @@\n+${line}`;
+    assert.equal(shieldPatch(patch), patch, line);
+  }
+});
