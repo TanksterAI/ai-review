@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { READ_TIMEOUT_MS, commentIdOf, createEffects, MARKER } from "../src/effects.js";
+import { READ_TIMEOUT_MS, commentIdOf, createEffects, MARKER, UNKNOWN_RESOLVER } from "../src/effects.js";
 
 function fakeApp(respond = () => ({})) {
   const log = { tokens: [], calls: [] };
@@ -345,6 +345,26 @@ test("ownThreads: the App's own threads across pages, read through GraphQL with 
   ]);
   // Ids past 2^31 come as fullDatabaseId, a string: read as a safe integer.
   assert.match(app.log.calls[0].body.query, /fullDatabaseId/);
+});
+
+test("ownThreads: a resolver GitHub will not show is read as unknown (never a writer); any other refused field still fails, and says where", async () => {
+  const nodes = [thread({ id: "PRRT_1", isResolved: true, resolvedBy: null }), thread({ id: "PRRT_2", isResolved: true, resolvedBy: { login: "rishitank" } })];
+  const forbidden = (path) => ({ message: "Resource not accessible by integration", type: "FORBIDDEN", ...(path ? { path } : {}) });
+  const app = fakeApp(() => ({
+    data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } } } },
+    errors: [forbidden(["repository", "pullRequest", "reviewThreads", "nodes", 0, "resolvedBy"])],
+  }));
+  const list = await createEffects({}, { app }).ownThreads("TanksterAI/x", 3, "tankster-ai-review");
+  assert.deepEqual(list.map((t) => [t.id, t.resolvedBy]), [["PRRT_1", UNKNOWN_RESOLVER], ["PRRT_2", "rishitank"]]);
+  // Never a writer, and no request is made to find out.
+  const perm = fakeApp(() => { throw new Error("asked"); });
+  assert.equal(await createEffects({}, { app: perm }).canWrite("TanksterAI/x", UNKNOWN_RESOLVER), false);
+
+  for (const path of [["repository", "pullRequest", "reviewThreads", "nodes", 0, "comments"], ["repository", "pullRequest"], undefined]) {
+    const bad = fakeApp(() => ({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes } } } }, errors: [forbidden(path)] }));
+    await assert.rejects(createEffects({}, { app: bad }).ownThreads("TanksterAI/x", 3, "tankster-ai-review"),
+      path ? new RegExp(`at ${path.join("\\.")}`) : /GraphQL failed: Resource not accessible by integration$/, String(path));
+  }
 });
 
 test("commentIdOf: fullDatabaseId strings and old Ints; nothing else", () => {
