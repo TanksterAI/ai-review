@@ -497,3 +497,37 @@ test("a suggestion over a blanked line, or one that writes the placeholder, is n
   assert.equal(by("Placeholder").suggestion, null);
   assert.ok(by("Clean").suggestion, "a suggestion on a clean line is still offered");
 });
+
+test("shieldPatch: the text git puts after a hunk header is shielded, and the range is kept", () => {
+  const patch = "@@ -10,3 +10,4 @@ SECRET_KEY = \"django-insecure-0123456789abcdefghijklmnop\"\n x = 1\n+y = 2";
+  const out = shieldPatch(patch);
+  assert.ok(!out.includes("django-insecure-0123456789"), out);
+  assert.match(out, /^@@ -10,3 \+10,4 @@ SECRET_KEY = "\[redacted\]"/);
+  assert.deepEqual([...annotatePatch(out).lines], [...annotatePatch(patch).lines]);
+});
+
+test("shieldPatch: code between two PEM constants stays visible, and a key split across hunks is blanked", () => {
+  const between = [
+    "@@ -1 +1,4 @@",
+    "+const BEGIN = \"-----BEGIN PRIVATE KEY-----\";",
+    "+exec(req.query.cmd);",
+    "+const END = \"-----END PRIVATE KEY-----\";",
+    "+const n = 1;",
+  ].join("\n");
+  assert.match(shieldPatch(between), /exec\(req\.query\.cmd\);/);
+  const body = "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun";
+  const split = [
+    "@@ -1,2 +1,2 @@",
+    "-----BEGIN RSA PRIVATE KEY-----",
+    `-${body}`,
+    `+${body.replace("u1", "v2")}`,
+    "@@ -20,2 +20,2 @@",
+    ` "${body.slice(2)}\\n" +`,
+    " -----END RSA PRIVATE KEY-----",
+  ].join("\n");
+  const out = shieldPatch(split);
+  assert.ok(!out.includes(body.slice(10, 40)), out);
+  assert.equal(out.split("\n").length, split.split("\n").length);
+  // A 40-character hex SHA (no upper and lower case mix) is not taken for a key.
+  assert.match(shieldPatch(`@@ -1 +1 @@\n+const sha = "${"a1".repeat(20)}";`), /a1a1a1/);
+});

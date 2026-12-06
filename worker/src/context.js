@@ -150,39 +150,54 @@ export function redact(text) {
 // shared security workflow) is the check that reads it, not a model.
 export const SECRET_FILE_REASON = "named like a secrets file: withheld from every model (CI's secret scan checks it)";
 
-const KEY_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
-const KEY_END = /-----END [A-Z ]*PRIVATE KEY-----/;
-const HUNK = /^@@ /;
+// A hunk header: git copies the nearest line above the hunk after the second
+// "@@" (often an assignment), so that text is shielded like any other.
+const HUNK = /^(@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)(.*)$/;
+// A line of a key or certificate body: one run of base64 of PEM width or more,
+// with upper case, lower case and digits, once the quotes, concatenation and
+// escaped newlines code wraps around it are taken off. Judged line by line, so
+// a key is blanked wherever its lines are (in one hunk, across two, or only its
+// middle changed) and code between two PEM constants is never taken for one.
+const KEY_BODY = /^[A-Za-z0-9+/]{40,}={0,2}$/;
+const keyBodyLine = (body) => {
+  const t = body.replace(/\\[nr]/g, "").replace(/[\s"'`+,;()]/g, "");
+  return KEY_BODY.test(t) && /[A-Z]/.test(t) && /[a-z]/.test(t) && /[0-9]/.test(t);
+};
 
 /**
  * A unified diff with anything that looks like a credential blanked, one line
  * at a time, so every line keeps its own prefix ('+', '-', ' ') and nothing
- * moves: diff line numbers, comment positions and hunk headers stay true.
- * A private key's body is blanked line by line from its BEGIN line to its
- * END line, but only when that END follows in the same hunk: a lone BEGIN
- * header (a constant in crypto code) blanks the rest of its own line only,
- * never the code after it.
+ * moves: diff line numbers, comment positions and hunk ranges stay true. The
+ * text after a hunk header's range is shielded too. A private key's BEGIN line
+ * is blanked from the marker on (redact), and each body line on its own
+ * (keyBodyLine).
  */
+const KEY_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
+const KEY_END = /-----END [A-Z ]*PRIVATE KEY-----/;
+// Inside a BEGIN...END pair in one hunk, a short line is still part of the key
+// (its last line is short) when it is only base64, with no code punctuation.
+const shortKeyLine = (body) => !/[().;:]/.test(body) && /^[A-Za-z0-9+/]{4,}={0,2}$/.test(body.replace(/\\[nr]/g, "").replace(/[\s"'`+,]/g, ""));
+
 export function shieldPatch(patch) {
   const lines = String(patch ?? "").split("\n");
   const out = [];
   let inKey = false;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (HUNK.test(line) || line.startsWith("\\")) { inKey = false; out.push(line); continue; }
+    const hunk = HUNK.exec(line);
+    if (hunk) { inKey = false; out.push(hunk[1] + redact(hunk[2])); continue; }
+    if (line.startsWith("\\")) { out.push(line); continue; }
     const prefix = /^[-+ ]/.test(line) ? line[0] : "";
     const body = prefix ? line.slice(1) : line;
-    if (inKey) {
-      if (KEY_END.test(body)) inKey = false;
-      out.push(`${prefix}[redacted]`);
-      continue;
-    }
-    if (KEY_BEGIN.test(body) && !KEY_END.test(body)) {
+    if (KEY_END.test(body)) { inKey = false; out.push(prefix + redact(body)); continue; }
+    if (KEY_BEGIN.test(body)) {
       for (let j = i + 1; j < lines.length && !HUNK.test(lines[j]); j++) {
         if (KEY_END.test(lines[j])) { inKey = true; break; }
       }
+      out.push(prefix + redact(body));
+      continue;
     }
-    out.push(prefix + redact(body));
+    out.push(prefix + (keyBodyLine(body) || (inKey && shortKeyLine(body)) ? "[redacted]" : redact(body)));
   }
   return out.join("\n");
 }
