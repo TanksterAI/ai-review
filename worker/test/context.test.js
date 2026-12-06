@@ -549,3 +549,40 @@ test("shieldPatch never blanks ordinary code: long calls and bare words stay vis
     assert.ok(!shieldPatch(`@@ -0,0 +1 @@\n+${wrapped}`).includes(body.slice(10, 40)), wrapped);
   }
 });
+
+test("shieldPatch blanks key lines in every common code wrapping, and a Python bytes fixture between BEGIN and END", () => {
+  const body = "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun";
+  const fixture = [
+    "@@ -0,0 +1,6 @@",
+    "+KEY = (b\"-----BEGIN PRIVATE KEY-----\\n\"",
+    `+  b"${body}\\n"`,
+    `+  b"${body.slice(0, 20)}=\\n"`,
+    `+  decode("${body.replace("u1", "w3")}"),`,
+    "+  b\"-----END PRIVATE KEY-----\\n\")",
+    "+assert load(KEY)",
+  ].join("\n");
+  const out = shieldPatch(fixture);
+  assert.ok(!out.includes(body.slice(10, 40)), out);
+  assert.ok(!out.includes(body.replace("u1", "w3").slice(10, 40)), "a key line inside a call, between BEGIN and END");
+  assert.ok(!out.includes(body.slice(2, 18)), "the short last line is blanked too");
+  assert.match(out, /assert load\(KEY\)/, "code after the key stays visible");
+  assert.equal(out.split("\n").length, fixture.split("\n").length);
+  // Each wrapping on its own, with no BEGIN or END in the hunk.
+  for (const wrapped of [
+    `b"${body}\\n"`, `r"${body}"`, `f"${body}\\n"`, `@"${body}"`, `rb'${body}'`, `("${body}"`,
+    `"${body}" \\`, `"${body}" + "\\n" +`, `"${body}\\r\\n" .`, `<< "${body}"`, `$"${body}"`,
+    `tls.key: ${body}`, `- ${body}`, `<key>${body}</key>`,
+  ]) {
+    assert.ok(!shieldPatch(`@@ -0,0 +1 @@\n+${wrapped}`).includes(body.slice(10, 40)), wrapped);
+  }
+});
+
+test("shieldPatch blanks a base64-encoded PEM (Kubernetes and Helm values), and leaves ordinary YAML alone", () => {
+  const encoded = "LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCk1JSUV2Z0lCQURBTkJna3Foa2lHOXcwQkFRRUZBQVNDQktnd2dnU2tBZ0VBQW9JQkFRQw==";
+  for (const line of [`  tls.key: ${encoded}`, `    key: "${encoded}"`, `  - ${encoded.slice(0, 30)}`]) {
+    const out = shieldPatch(`@@ -0,0 +1 @@\n+${line}`);
+    assert.ok(!out.includes("LS0tLS1CRUdJTi"), line);
+  }
+  const yaml = "@@ -0,0 +2 @@\n+  replicas: 3\n+  image: ghcr.io/tanksterai/ai-review:sha-1a2b3c4";
+  assert.equal(shieldPatch(yaml), yaml);
+});

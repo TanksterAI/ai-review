@@ -159,15 +159,28 @@ const HUNK = /^(@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)(.*)$/;
 // hunk, across two, or only its middle changed), and code (calls, spaces,
 // operators) is never taken for one.
 const KEY_BODY = /^[A-Za-z0-9+/]{40,}={0,2}$/;
-// The one token a line holds once the code around a key line is taken off: a
-// leading or trailing "+" (concatenation), a trailing "," ";" or ")", the
-// quotes around it and escaped newlines. Anything with a space, a call or an
-// operator left inside is code, never a key line.
-const keyToken = (body) => body.trim()
-  .replace(/^\+\s*/, "").replace(/\s*\+$/, "")
-  .replace(/[,;)]+$/, "")
-  .replace(/^["'`]/, "").replace(/["'`]$/, "")
-  .replace(/\\[nr]/g, "");
+// The one token a line holds once the code around a key line is taken off:
+// escaped newlines, string prefixes (b"", r"", f"", u"", @"", $""), quotes,
+// an empty string joined on ("…" + "\n"), the operators and punctuation that
+// join or end a line of code ( + . << ( ) , ; and a trailing \ ), and the
+// config shapes a key is pasted into: a YAML key ("tls.key: …") or list item
+// ("- …") and an XML element ("<key>…</key>"). Anything with a space, a call
+// or an operator left inside is code, never a key line.
+const keyToken = (body) => {
+  let t = body.trim()
+    .replace(/\\[nr]/g, "")
+    .replace(/(^|[^A-Za-z0-9_])(?:[bBrRfFuU]{1,2}|[@$])(?=["'`])/g, "$1")
+    .replace(/["'`]/g, "")
+    .replace(/^<[\w:.-]+>|<\/[\w:.-]+>$/g, "")
+    .replace(/^[\w.-]+:\s+/, "")
+    .replace(/^-\s+/, "");
+  let prev;
+  do {
+    prev = t;
+    t = t.replace(/^[\s(+.<]+/, "").replace(/[\s)+.,;<\\]+$/, "");
+  } while (t !== prev);
+  return t;
+};
 const keyBodyLine = (body) => {
   const t = keyToken(body);
   return KEY_BODY.test(t) && /[A-Z]/.test(t) && /[a-z]/.test(t) && /[0-9]/.test(t);
@@ -183,12 +196,20 @@ const keyBodyLine = (body) => {
  */
 const KEY_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
 const KEY_END = /-----END [A-Z ]*PRIVATE KEY-----/;
-// Inside a BEGIN...END pair in one hunk, a short line is still part of the key
-// (its last line is short) when it is only base64, with no code punctuation.
+// Inside a BEGIN...END pair in one hunk, a line is part of the key when, as
+// one token, it is short base64 (a key's last line is short), or when it holds
+// a base64 run of 32 or more with upper case, lower case and a digit anywhere
+// in it, however it is wrapped (a full key line is 64 or 76). Identifiers in
+// ordinary code between two PEM constants (initialiseOAuth2Client) are shorter.
+const KEY_RUN = /[A-Za-z0-9+/]{32,}={0,2}/g;
 const shortKeyLine = (body) => {
   const t = keyToken(body);
-  return /^[A-Za-z0-9+/]{4,}={0,2}$/.test(t) && /[0-9+/=]/.test(t);
+  if (/^[A-Za-z0-9+/]{4,}={0,2}$/.test(t) && /[0-9+/=]/.test(t)) return true;
+  return (body.match(KEY_RUN) ?? []).some((run) => /[A-Z]/.test(run) && /[a-z]/.test(run) && /[0-9]/.test(run));
 };
+// "-----BEGIN" base64-encoded, as a key appears in Kubernetes secrets, Helm
+// values and CI variables: the whole line is a key, however it is wrapped.
+const ENCODED_PEM = /LS0tLS1CRUdJTi/;
 
 export function shieldPatch(patch) {
   const lines = String(patch ?? "").split("\n");
@@ -209,7 +230,8 @@ export function shieldPatch(patch) {
       out.push(prefix + redact(body));
       continue;
     }
-    out.push(prefix + (keyBodyLine(body) || (inKey && shortKeyLine(body)) ? "[redacted]" : redact(body)));
+    const isKey = ENCODED_PEM.test(body) || keyBodyLine(body) || (inKey && shortKeyLine(body));
+    out.push(prefix + (isKey ? "[redacted]" : redact(body)));
   }
   return out.join("\n");
 }
