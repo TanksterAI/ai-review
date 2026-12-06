@@ -433,6 +433,9 @@ export function createEffects(env, deps = {}) {
         const data = await graphql(token, THREADS_QUERY, { owner: ORG, name, pr: Number(pr), after }, { tolerate: RESOLVER_FIELD, skipped });
         const unreadable = new Set(skipped.map((p) => p[4]));
         const conn = data?.repository?.pullRequest?.reviewThreads;
+        // A tolerated error must leave the thread itself: if GitHub nulled the
+        // whole node, a thread would be missing, and an approval could follow.
+        if ([...unreadable].some((i) => !conn?.nodes?.[i])) throw new Error("GitHub GraphQL failed: a review thread could not be read");
         for (const [i, t] of (conn?.nodes ?? []).entries()) {
           const c = t?.comments?.nodes?.[0];
           if (!c || String(c.author?.login ?? "").toLowerCase() !== String(botLogin).toLowerCase()) continue;

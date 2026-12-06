@@ -367,6 +367,28 @@ test("ownThreads: a resolver GitHub will not show is read as unknown (never a wr
   }
 });
 
+test("ownThreads: the tolerated resolver error is pinned to its own thread, its own page, a resolved thread, and that one field", async () => {
+  const forbidden = (path) => ({ message: "Resource not accessible by integration", type: "FORBIDDEN", path });
+  const page = (nodes, errors, next = null) => ({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: Boolean(next), endCursor: next }, nodes } } } }, errors });
+  const at = (i) => ["repository", "pullRequest", "reviewThreads", "nodes", i, "resolvedBy"];
+  // The error names the second thread of the second page; only that one is unknown.
+  const pages = [
+    page([thread({ id: "A", isResolved: true, resolvedBy: { login: "rishitank" } }), thread({ id: "B", isResolved: true, resolvedBy: null })], [], "c1"),
+    page([thread({ id: "C", isResolved: true, resolvedBy: null }), thread({ id: "D", isResolved: true, resolvedBy: null }), thread({ id: "E", isResolved: false, resolvedBy: null })], [forbidden(at(1)), forbidden(at(2))]),
+  ];
+  const list = await createEffects({}, { app: fakeApp(() => pages.shift()) }).ownThreads("TanksterAI/x", 3, "tankster-ai-review");
+  assert.deepEqual(list.map((t) => [t.id, t.resolvedBy]), [["A", "rishitank"], ["B", null], ["C", null], ["D", UNKNOWN_RESOLVER], ["E", null]],
+    "page one's B and page two's C have no error of their own; an open thread (E) has no resolver to doubt");
+  // A longer or shorter path, or no data at all, is not tolerated.
+  for (const [errors, data] of [[[forbidden([...at(0), "login"])], true], [[forbidden(at(0).slice(0, 5))], true], [[forbidden(at(0))], false]]) {
+    const body = data ? page([thread({ isResolved: true, resolvedBy: null })], errors) : { data: null, errors };
+    await assert.rejects(createEffects({}, { app: fakeApp(() => body) }).ownThreads("TanksterAI/x", 3, "tankster-ai-review"), /GraphQL failed/);
+  }
+  // The whole thread nulled under a resolver error: never a silent drop.
+  const nulled = page([null], [forbidden(at(0))]);
+  await assert.rejects(createEffects({}, { app: fakeApp(() => nulled) }).ownThreads("TanksterAI/x", 3, "tankster-ai-review"), /could not be read/);
+});
+
 test("commentIdOf: fullDatabaseId strings and old Ints; nothing else", () => {
   assert.equal(commentIdOf("4637412430"), 4637412430);
   assert.equal(commentIdOf(11), 11);
