@@ -191,6 +191,11 @@ test("a reopen clears a writer's forced approval: the next ordinary decision mee
   assert.equal(await m.storage.get("forcedApproval"), HEAD);
   await m.obj.onEvent({ delivery: "d1", ev: { kind: "thread", action: "unresolved", repo: "TanksterAI/agent-os", pr: 53, sender: { login: "rishitank", bot: false }, threadId: "t1" } });
   assert.equal(await m.storage.get("forcedApproval"), undefined);
+  // The thread resolved again: an ordinary decision, which the gate now stops.
+  const before = m.calls.length;
+  await decide(m);
+  assert.equal(approved(m.calls.slice(before)).length, 0);
+  assert.deepEqual(m.calls.slice(before).filter((c) => c[0] === "dismiss"), [["dismiss", 900]], "the forced approval is withdrawn");
 });
 
 test("the notice says why: an untrusted drafter, untrusted earlier commits, or unknown drafters", async () => {
