@@ -1,0 +1,130 @@
+diff --git a/worker/src/addressed.js b/worker/src/addressed.js
+index ea50f17..9114b19 100644
+--- a/worker/src/addressed.js
++++ b/worker/src/addressed.js
+@@ -161,20 +161,24 @@ export function addressedNote(body, sha, first = null) {
+   // Only the notes at the very end (where they are appended) are replaced:
+   // a note-shaped line inside the finding, in a code block say, is kept.
+   const lines = text.split(/\r?\n/);
++  // A code block left open at the end (a comment edited by hand): its lines
++  // are the block's text, kept as they are, even one shaped like a note. The
++  // block is closed first, so the note sits outside it and the next call
++  // finds it at the end and replaces it.
++  const open = fenceOpenAfter(lines);
++  if (open) return `${text}\n${open.ch.repeat(open.len)}\n\n${note}`;
+   let end = lines.length;
+   let notes = 0;
+   while (end > 0 && (lines[end - 1].trim() === "" || EARLIER_NOTE.test(lines[end - 1]))) {
+     if (lines[end - 1].trim() !== "") notes++;
+     end--;
+   }
+-  // Inside a code block left open at the end (a comment edited by hand), the
+-  // trailing lines are the block's text, not notes: kept, and the note added.
+-  // The same call again leaves it as it is.
+-  if (!notes || fenceOpenAfter(lines.slice(0, end))) return text.endsWith(`\n\n${note}`) ? text : `${text}\n\n${note}`;
++  if (!notes) return `${text}\n\n${note}`;
+   return `${lines.slice(0, end).join("\n")}\n\n${note}`;
+ }
+-// Whether these lines leave a fenced code block open (CommonMark: a fence
+-// closes only with the same character, at least as long, and nothing after).
++// The fenced code block these lines leave open, {ch, len}, or null
++// (CommonMark: a fence closes only with the same character, at least as long,
++// and nothing but spaces or tabs after).
+ function fenceOpenAfter(lines) {
+   let open = null;
+   for (const l of lines) {
+@@ -185,7 +189,7 @@ function fenceOpenAfter(lines) {
+     if (!open) { if (!(ch === "`" && rest.includes("`"))) open = { ch, len }; }
+     else if (ch === open.ch && len >= open.len && /^[ \t]*$/.test(rest)) open = null;
+   }
+-  return open !== null;
++  return open;
+ }
+ const EARLIER_NOTE = new RegExp(`^${ADDRESSED_MARK} Addressed in (?:commit [0-9a-f]{7}|commits [0-9a-f]{7} to [0-9a-f]{7})$`);
+ 
+diff --git a/worker/src/review-run.js b/worker/src/review-run.js
+index adcbb8e..2f8250c 100644
+--- a/worker/src/review-run.js
++++ b/worker/src/review-run.js
+@@ -1413,6 +1413,7 @@ async function stageThreads(ctx, run, save) {
+         if (!refused) {
+           // Kept failing: open, and it still holds back approval.
+           x.state = "open";
++          x.exhausted = true;
+           th.unresolvable = (th.unresolvable ?? 0) + 1;
+           continue;
+         }
+@@ -1477,6 +1478,8 @@ async function stageThreads(ctx, run, save) {
+     if ((await ctx.storage.get(`${LEFT_OPEN}${x.threadId}`)) !== true) continue;
+     x.state = "resolved";
+     th.refused = (th.refused ?? 0) + 1;
++    // Counted once: no longer one GitHub kept failing on.
++    if (x.exhausted) { x.exhausted = false; th.unresolvable = Math.max(0, (th.unresolvable ?? 0) - 1); }
+   }
+   return done(th);
+ }
+diff --git a/worker/test/addressed.test.js b/worker/test/addressed.test.js
+index fab619c..5f05ae8 100644
+--- a/worker/test/addressed.test.js
++++ b/worker/test/addressed.test.js
+@@ -254,25 +254,29 @@ test("addressedNote replaces its earlier note on a later commit instead of stack
+   const example = "**Major**\n\n```md\n✅ Addressed in commit abc1234\n```";
+   assert.equal(addressedNote(example, "1111111" + "0".repeat(33)), `${example}\n\n✅ Addressed in commit 1111111`);
+   assert.equal(addressedNote(`${example}\n\n✅ Addressed in commit 1111111`, "2222222" + "0".repeat(33)), `${example}\n\n✅ Addressed in commit 2222222`);
+-  // A code block left open at the end (edited by hand): its last line is kept.
++  // A code block left open at the end (edited by hand): its last line is kept,
++  // and the block is closed before the note, so the note stays replaceable.
+   const unclosed = "Finding\n\n```md\n✅ Addressed in commit abc1234";
+-  assert.equal(addressedNote(unclosed, "1111111" + "0".repeat(33)), `${unclosed}\n\n✅ Addressed in commit 1111111`);
+-  // Called again with the same commit: unchanged, inside an open fence too.
+   const once = addressedNote(unclosed, "1111111" + "0".repeat(33));
++  assert.equal(once, `${unclosed}\n\`\`\`\n\n✅ Addressed in commit 1111111`);
++  // Called again with the same commit: unchanged; with a later one: replaced.
+   assert.equal(addressedNote(once, "1111111" + "0".repeat(33)), once);
++  assert.equal(addressedNote(once, "2222222" + "0".repeat(33)), `${unclosed}\n\`\`\`\n\n✅ Addressed in commit 2222222`);
+   // An info string with U+2028 or U+2029 still opens a fence.
+   for (const sep of ["\u2028", "\u2029"]) {
+     const odd = `Finding\n\n\`\`\`md${sep}info\n✅ Addressed in commit abc1234`;
+-    assert.equal(addressedNote(odd, "1111111" + "0".repeat(33)), `${odd}\n\n✅ Addressed in commit 1111111`);
++    assert.equal(addressedNote(odd, "1111111" + "0".repeat(33)), `${odd}\n\`\`\`\n\n✅ Addressed in commit 1111111`);
+   }
+   // A closing fence takes only spaces or tabs after it.
+   for (const sep of ["\u2028", "\u2029"]) {
+     const odd = `Finding\n\n\`\`\`md\n\`\`\`${sep}\n✅ Addressed in commit abc1234`;
+-    assert.equal(addressedNote(odd, "1111111" + "0".repeat(33)), `${odd}\n\n✅ Addressed in commit 1111111`);
++    const one = addressedNote(odd, "1111111" + "0".repeat(33));
++    assert.equal(one, `${odd}\n\`\`\`\n\n✅ Addressed in commit 1111111`);
++    assert.equal(addressedNote(one, "2222222" + "0".repeat(33)), `${odd}\n\`\`\`\n\n✅ Addressed in commit 2222222`, "one note, replaced");
+   }
+   // A fence closes only with its own marker, at least as long.
+-  for (const open of ["Finding\n\n```md\n~~~\n✅ Addressed in commit abc1234", "Finding\n\n````md\n```\n✅ Addressed in commit abc1234", "Finding\n\n```md\n``` not a close\n✅ Addressed in commit abc1234"]) {
+-    assert.equal(addressedNote(open, "1111111" + "0".repeat(33)), `${open}\n\n✅ Addressed in commit 1111111`, open);
++  for (const [open, fence] of [["Finding\n\n```md\n~~~\n✅ Addressed in commit abc1234", "```"], ["Finding\n\n````md\n```\n✅ Addressed in commit abc1234", "````"], ["Finding\n\n```md\n``` not a close\n✅ Addressed in commit abc1234", "```"]]) {
++    assert.equal(addressedNote(open, "1111111" + "0".repeat(33)), `${open}\n${fence}\n\n✅ Addressed in commit 1111111`, open);
+   }
+   // Closed with a longer fence of the same marker: the trailing note is replaced.
+   const closed = "Finding\n\n```md\nx\n````\n\n✅ Addressed in commit abc1234";
+diff --git a/worker/test/review-run.test.js b/worker/test/review-run.test.js
+index 46dd17c..d56d9eb 100644
+--- a/worker/test/review-run.test.js
++++ b/worker/test/review-run.test.js
+@@ -1684,6 +1684,19 @@ test("a thread judged still present but left open by a writer's command meanwhil
+   assert.doesNotMatch(github.summaries[0].body, /still open/);
+ });
+ 
++test("a thread GitHub kept failing on, then left open by a writer's command, is reported once, as left open", async () => {
++  const github = threadsGithub({ files: SMALL, threads: [ownThread()], since: () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }] }) });
++  const s = setup({ github, models: judging({ "t:PRRT_a": "fixed" }), env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
++  let tries = 0;
++  github.resolveThread = async () => { tries++; if (tries === 3) await leaveOpen(s.storage, ["PRRT_a"]); throw new Error("GitHub 502"); };
++  await runAll(s);
++  assert.equal(tries, 3);
++  const body = github.summaries[0].body;
++  assert.match(body, /1 earlier finding addressed, left for a person to resolve/);
++  assert.doesNotMatch(body, /GitHub kept failing/);
++  assert.doesNotMatch(body, /still open/);
++});
++
+ test("any other failure to resolve is still retried, and the thread is resolved once GitHub answers", async () => {
+   const github = threadsGithub({ files: SMALL, threads: [ownThread()], since: () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }] }) });
+   const resolve = github.resolveThread;

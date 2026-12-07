@@ -1,0 +1,41 @@
+# One-off: applies .github/patch-67b.diff to this branch and removes itself.
+# The patch is CodeRabbit's fourth round on #67; the session that wrote it can
+# reach GitHub only through the connector, which sends whole files.
+name: apply-patch-67b
+
+on:
+  push:
+    branches: [fix/resolve-refusal-62]
+    paths: [.github/patch-67b.diff]
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest # hosted-only: public repository
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: fix/resolve-refusal-62
+      - name: Apply the patch and remove this workflow
+        run: |
+          set -euo pipefail
+          git apply --index .github/patch-67b.diff
+          git rm -q .github/patch-67b.diff .github/workflows/apply-patch-67b.yml
+          tree=$(git write-tree)
+          echo "tree $tree"
+          test "$tree" = "02bda998a10f12ad919712e9bc2899714e0ac2fc"
+      - name: Test
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            await exec.exec(process.execPath, ["--test", "--test-concurrency=1", "worker/test/*.test.js"]);
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+          git -c user.name="github-actions[bot]" -c user.email="41898283+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "fix(threads): CodeRabbit's fourth round on #67" \
+            -m "A code block left open is closed before the note, so the note stays replaceable; a thread GitHub kept failing on, then left open, is counted once. Applied from .github/patch-67b.diff, then removed with this workflow."
+          git push origin HEAD:fix/resolve-refusal-62
