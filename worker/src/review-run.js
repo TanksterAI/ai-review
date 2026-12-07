@@ -891,6 +891,7 @@ async function stageDraft(ctx, run, save) {
     if (d.answer) {
       b.status = "drafted";
       b.stalls = 0;
+      b.blips = 0;
       b.stallWait = false;
       b.findings = Array.isArray(d.answer.findings) ? d.answer.findings.slice(0, 40) : [];
       b.drafter = { id: d.used.id, kind: d.used.kind, model: d.used.model, label: d.used.label };
@@ -908,8 +909,37 @@ async function stageDraft(ctx, run, save) {
         if ((b.draftTries = (b.draftTries ?? 0) + 1) >= MAX_TRIES) { b.status = "failed"; b.reason = d.outcomes.at(-1)?.reason ?? "no model could review it in time"; }
       }
     } else {
-      const wait = earliestWait(d.outcomes, ctx.deps.now());
-      if (wait) { b.waitUntil = wait; b.stallWait = false; }
+      // Drafters skipped as out of quota before this step reset too: the earliest reset of any.
+      const waits = [earliestWait(d.outcomes, ctx.deps.now()), ...resets].filter((x) => x > ctx.deps.now());
+      const wait = waits.length ? Math.min(...waits) : null;
+      // A model that failed for a moment (a 5xx, unreachable) may answer in a
+      // minute: try again soon, not at the next quota reset of another one
+      // (a run once waited six hours behind two Gemini 503s). Only once the
+      // blips have lasted the stall allowance does it wait for the reset.
+      const blip = d.outcomes.some((o) => o.kind === "unavailable" && !o.resetAt);
+      // Blips have a count of their own (blips), apart from the steps that
+      // ran out of time (stalls): sharing one let a single short step, at a
+      // count a long blip had raised to the limit, spend a whole try.
+      if (blip && !(wait && (b.blips ?? 0) + 1 >= STALLS_PER_TRY)) {
+        b.blips = (b.blips ?? 0) + 1;
+        const backoff = stallBackoffMs(b.blips);
+        b.waitUntil = ctx.deps.now() + backoff;
+        b.stallWait = true;
+        if (wait) b.waitUntil = Math.min(b.waitUntil, wait);
+        if (!wait && b.blips >= STALLS_PER_TRY) {
+          b.blips = 0;
+          if ((b.draftTries = (b.draftTries ?? 0) + 1) >= MAX_TRIES) { b.status = "failed"; b.reason = d.outcomes.at(-1)?.reason ?? "no model could review it"; }
+        }
+      } else if (wait) {
+        b.waitUntil = wait;
+        b.stallWait = false;
+        // A blip still going keeps its count: resetting it here would restart
+        // the retry ramp at every per-minute quota reset. So while every step
+        // ends on a blip or a quota with a reset to wait for, no try is counted
+        // and the run's 3-day cap is what ends it; each step waits for a real
+        // reset, so that is slow, not a hot loop.
+        if (!blip) b.blips = 0;
+      }
       else if ((b.draftTries = (b.draftTries ?? 0) + 1) >= MAX_TRIES) { b.status = "failed"; b.reason = d.outcomes.at(-1)?.reason ?? "no model could review it"; }
     }
     await ctx.storage.put(batchKey(run.id, i), b);
