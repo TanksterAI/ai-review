@@ -276,7 +276,9 @@ export function planNight({ pairs, caseRevs, cells, now, maxPairs, maxCells, sta
     const have = ids.map((id) => cells.get(`${p.id}|${id}`)).map((c, i) => (c && c.rev === caseRevs.get(ids[i]) ? c : null)).filter(Boolean);
     return { have: have.length, oldest: have.length ? Math.min(...have.map((c) => c.at ?? 0)) : 0 };
   };
-  const ranked = eligible.map((p, i) => ({ p, i, ...standingOf(p) }));
+  // Only pairs with a cell due take a slot: a pair whose every case is fresh
+  // would leave its slot empty while other pairs wait.
+  const ranked = eligible.map((p, i) => ({ p, i, ...standingOf(p) })).filter((x) => ids.some((id) => !fresh(x.p, id)));
   // One candidate pair (EVAL_CANDIDATES) first each night: it is what the
   // window is for, and listed last it would wait behind every unrun free
   // pair. The one furthest along that still has cases to run, so a pair is

@@ -187,6 +187,19 @@ test("planning: one candidate pair a night goes first, finished before the next 
   assert.ok(night3[0].pair.startsWith(S) && !night3[0].pair.endsWith("claude-haiku-5-5"));
 });
 
+test("planning: a pair with every case fresh takes no slot", () => {
+  const pairs = [{ id: "cand", paid: true, candidate: true }, { id: "p1", paid: false }, { id: "p2", paid: false }];
+  const caseRevs = new Map([["c1", "r1"], ["c2", "r2"]]);
+  const now = 10 * 3600_000;
+  const cells = new Map([["cand|c1", { at: now - 1000, rev: "r1" }], ["cand|c2", { at: now - 1000, rev: "r2" }], ["p1|c1", { at: now - 1000, rev: "r1" }], ["p1|c2", { at: now - 1000, rev: "r2" }]]);
+  const plan = planNight({ pairs, caseRevs, cells, now, maxPairs: 1, maxCells: 40, includePaid: true });
+  assert.deepEqual([...new Set(plan.map((x) => x.pair))], ["p2"], "the fresh candidate and the fresh free pair give way");
+  // A finished candidate pair, its results gone stale, is not run again in place of the next one.
+  const stale = new Map([["cand|c1", { at: 0, rev: "r1" }], ["cand|c2", { at: 0, rev: "r2" }]]);
+  const two = [...pairs, { id: "cand2", paid: true, candidate: true }];
+  assert.equal(planNight({ pairs: two, caseRevs, cells: stale, now, maxPairs: 1, maxCells: 40, includePaid: true })[0].pair, "cand2");
+});
+
 test("buildPairs: with no role set a candidate is marked in either role; as verifier, only there", () => {
   const base = { DRAFT_CHAIN: "gemini:g1", VERIFY_CHAIN: "anthropic:claude-haiku-5-5", VERIFY_FALLBACK: "gemini:g1", EVAL_CANDIDATES: "anthropic:claude-sonnet-5-5" };
   const marked = (env) => buildPairs(env, config(env)).filter((p) => p.candidate).map((p) => p.id);
