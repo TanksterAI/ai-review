@@ -340,7 +340,16 @@ async function finish(ctx, run, save, { state, description, posted = false, gave
   // A run given up after its post step has already marked the commit done:
   // the next review would find the mark and skip as a duplicate, so the
   // threads and summary it never finished would stay unfinished. The mark goes.
-  if (gaveUp && run.headSha && ctx.env.LEDGER) await ctx.env.LEDGER.delete(doneKeyOf(run));
+  // A KV failure here must not stop the run from ending: a run that cannot
+  // finish posts no status and holds every other job on the PR. Logged; the
+  // mark then lasts until its expiry, and a `full review` still runs in full.
+  if (gaveUp && run.headSha && ctx.env.LEDGER) {
+    try {
+      await ctx.env.LEDGER.delete(doneKeyOf(run));
+    } catch (e) {
+      ctx.deps.log?.({ ev: "done_mark_kept", error: String(e?.message ?? e).slice(0, 160) });
+    }
+  }
   if (state) await status(ctx, run, state, description);
   // Before the run is marked done (a done run is not picked up again): any
   // follow-up the gate needs, such as resetting a held success, is handed over.

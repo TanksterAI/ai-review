@@ -510,6 +510,15 @@ test("a run given up after posting does not leave its commit marked done: the ne
   assert.equal(again.github.statuses.at(-1).state, "success");
 });
 
+test("a run given up still ends, with its status, when removing the done mark fails", async () => {
+  const s = setup();
+  s.github.ownThreads = async () => { throw new Error("GitHub 502"); };
+  s.env.LEDGER.delete = async () => { throw new Error("KV 500"); };
+  await runAll(s);
+  assert.equal(s.done.at(-1).gaveUp, true, "the run ended");
+  assert.equal(s.github.statuses.at(-1).state, "error");
+});
+
 test("files GitHub sent without a patch are fetched only while they fit the pull request's limit", async () => {
   const big = (i) => Array.from({ length: 2000 }, (_, k) => `const big${i}_${k} = ${k};`).join("\n");
   const files = Array.from({ length: 6 }, (_, i) => file(`data/big${i}.js`, undefined, { sha: String(i + 1).repeat(40) }));
