@@ -70,6 +70,9 @@ export const DRAFT_PARALLEL = 4;
 // counted as not covered.
 const MAX_TRIES = 3;
 export const MAX_RUN_LIFE_MS = 3 * 24 * 3600_000;
+// How long the required status may pass while every drafter is out and nothing
+// has been reviewed (Rishi, 7 Dec: an hour, then pending until a model is back).
+export const OUTAGE_PASS_MS = 60 * 60_000;
 export const MAX_FETCH_BYTES = 5 * 1024 * 1024;
 // Patches are stored in pieces: a Durable Object value is bounded.
 const PIECE = 512 * 1024;
@@ -1022,14 +1025,27 @@ async function next(ctx, run, save, batches, at, nextStage) {
   // run is not out of quota, so the gate stays pending until something is reviewed.
   const stalled = left.some((b) => b.stallWait && b.waitUntil > now);
   const at_ = new Date(run.waitUntil).toISOString().slice(11, 16);
+  // The pass lasts OUTAGE_PASS_MS from the run's first neutral wait (Rishi,
+  // 7 Dec: "after an hour of nothing reviewed, the check blocks merges"): a short
+  // outage blocks no one, a long one stops reading as a passed check. The hour
+  // counts from that first wait, not afresh for each outage in the run.
+  const quiet = done.size === 0 && !stalled;
+  if (quiet) run.neutralSince ??= now;
+  const overdue = quiet && now - run.neutralSince >= OUTAGE_PASS_MS;
   const delayed = stalled
     ? `Review delayed: a model did not answer in time; trying again at ${at_} UTC; ${cov.covered} of ${cov.reviewable} files reviewed so far.`
-    : `Review delayed: waiting for a model provider to reset at ${at_} UTC; ${cov.covered} of ${cov.reviewable} files reviewed so far.`;
-  const neutral = done.size === 0 && !stalled;
+    : `Review delayed: ${overdue ? "nothing reviewed for over an hour; " : ""}waiting for a model provider to reset at ${at_} UTC; ${cov.covered} of ${cov.reviewable} files reviewed so far.`;
+  const neutral = quiet && !overdue;
   // Held until a non-success write lands, so a failed write cannot clear it.
   if (neutral) run.heldSuccess = true;
   await status(ctx, run, neutral ? "success" : "pending", delayed);
   if (!neutral && run.lastStatusOk) run.heldSuccess = false;
+  // Wake when the pass runs out, so the status turns pending on time even when
+  // the provider resets hours later (the message above keeps the reset time).
+  if (neutral) run.waitUntil = Math.min(run.waitUntil, run.neutralSince + OUTAGE_PASS_MS);
+  // A pass still held (the pending write failed) is tried again within a
+  // minute, not left standing until the provider resets.
+  else if (run.heldSuccess && run.statusOk !== false) run.waitUntil = Math.min(run.waitUntil, now + 60_000);
   await save(run);
   return run.waitUntil;
 }

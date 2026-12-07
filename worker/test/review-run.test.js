@@ -358,6 +358,80 @@ test("only when every drafter is out does a batch wait, and the status says so; 
   assert.equal(s.github.statuses.at(-1).state, "success");
 });
 
+test("the outage pass lasts an hour: then the status is pending until a model has reviewed something", async () => {
+  // Rishi, 7 Dec: while every drafter is out and nothing is reviewed, the
+  // required status passes for at most an hour, then blocks merges.
+  let out = true;
+  const models = fakeModels({
+    gemini: { "gemini-3.5-flash-lite": () => (out ? geminiDay : null), "gemma-4-31b-it": () => (out ? geminiDay : null) },
+    anthropic: (body, asked) => {
+      if (body.output_config?.format) return reply(200, { content: [{ type: "text", text: JSON.stringify({ verdicts: asked.map((f) => ({ id: f.id, verdict: "confirmed", severity: f.severity, suggestion_ok: false, prompt_ok: false, reason: "r" })) }) }], stop_reason: "end_turn", usage: { input_tokens: 10, output_tokens: 10 } });
+      return reply(402, { error: { type: "billing_error", message: "Your credit balance is too low" } });
+    },
+  });
+  const s = setup({ models });
+  const start = s.getNow();
+  await startRun(s.storage, s.job, start);
+  let at = null;
+  for (let i = 0; i < 20; i++) {
+    at = await stepRun(s.ctx, s.job.id);
+    if (at > s.getNow()) break;
+  }
+  assert.equal(s.github.statuses.at(-1).state, "success", "a pass while the outage is new");
+  // The run wakes at the hour, though the provider resets hours later.
+  assert.ok(at <= start + 60 * 60_000 + 60_000, `wakes by the hour: ${(at - start) / 60_000} min`);
+  s.setNow(at);
+  at = await stepRun(s.ctx, s.job.id);
+  const last = s.github.statuses.at(-1);
+  assert.equal(last.state, "pending", "after an hour with nothing reviewed it blocks merges");
+  assert.match(last.description, /^Review delayed: nothing reviewed for over an hour; waiting for a model provider to reset at \d\d:\d\d UTC; 0 of 18 files reviewed so far\.$/);
+  assert.ok(at > s.getNow(), "and sleeps until the reset");
+  // The reset comes and the providers are still out: still pending, no new pass.
+  const writes = s.github.statuses.length;
+  s.setNow(at);
+  s.env.LEDGER.map.clear();
+  for (let i = 0; i < 20; i++) {
+    at = await stepRun(s.ctx, s.job.id);
+    if (at > s.getNow()) break;
+  }
+  assert.ok(s.github.statuses.length > writes, "a status was written after the reset");
+  assert.equal(s.github.statuses.at(-1).state, "pending", "no fresh hour of passing in the same run");
+  // The providers reset; the review finishes and passes.
+  out = false;
+  s.setNow(at);
+  s.env.LEDGER.map.clear();
+  for (let i = 0; i < 100 && at !== null; i++) {
+    at = await stepRun(s.ctx, s.job.id);
+    if (at > s.getNow()) s.setNow(at);
+  }
+  assert.equal(s.github.posted.length, 1);
+  assert.equal(s.github.statuses.at(-1).state, "success");
+});
+
+test("if the pending write at the hour fails, it is tried again within a minute, not at the reset", async () => {
+  const models = fakeModels({
+    gemini: { "gemini-3.5-flash-lite": () => geminiDay, "gemma-4-31b-it": () => geminiDay },
+    anthropic: () => reply(402, { error: { type: "billing_error", message: "Your credit balance is too low" } }),
+  });
+  const s = setup({ models });
+  await startRun(s.storage, s.job, s.getNow());
+  let at = null;
+  for (let i = 0; i < 20; i++) {
+    at = await stepRun(s.ctx, s.job.id);
+    if (at > s.getNow()) break;
+  }
+  assert.equal(s.github.statuses.at(-1).state, "success");
+  s.setNow(at);
+  const write = s.github.setStatus;
+  s.github.setStatus = async () => { throw new Error("github down"); };
+  at = await stepRun(s.ctx, s.job.id);
+  assert.ok(at - s.getNow() <= 60_000, `retried within a minute: ${(at - s.getNow()) / 60_000} min`);
+  s.github.setStatus = write;
+  s.setNow(at);
+  await stepRun(s.ctx, s.job.id);
+  assert.equal(s.github.statuses.at(-1).state, "pending", "the retry lands the pending status");
+});
+
 test("a file GitHub sent without its patch is diffed by the Worker and reviewed; its findings stay in the body", async () => {
   const oldText = Array.from({ length: 50 }, (_, i) => `const keep${i} = ${i};`).join("\n");
   const newText = oldText.replace("const keep20 = 20;", "const changed20 = compute(20);");
