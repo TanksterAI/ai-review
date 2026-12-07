@@ -250,4 +250,7 @@ test("addressedNote replaces its earlier note on a later commit instead of stack
   const done = `${body}\n\n✅ Addressed in commits c207f9c to 4a75191\n\n✅ Addressed in commits c207f9c to c6f12a0`;
   assert.equal(addressedNote(done, "c6f12a0" + "0".repeat(33), first), `${body}\n\n✅ Addressed in commits c207f9c to c6f12a0`);
   assert.equal(addressedNote(addressedNote(body, "c6f12a0" + "0".repeat(33)), "c6f12a0" + "0".repeat(33)), `${body}\n\n✅ Addressed in commit c6f12a0`);
+  // Blank lines inside the finding (a code block) are kept as they are.
+  const code = "**Major**\n\n```js\na();\n\n\n\nb();\n```";
+  assert.equal(addressedNote(addressedNote(code, "4a75191" + "0".repeat(33)), "c6f12a0" + "0".repeat(33)), `${code}\n\n✅ Addressed in commit c6f12a0`);
 });
