@@ -212,7 +212,7 @@ export const CONTEXT_INSTRUCTIONS = [
 export const REFUTE_INSTRUCTIONS = [
   "Where the change adds or alters a check that decides whether something is allowed (a gate, a validation, an authorisation or permission check, a threshold, a comparison of hashes, signatures or ids, a test that guards safety), try to defeat it.",
   "Name a concrete input or state that the check lets through but should refuse, or refuses but should allow. Consider the other side of a comparison being broken or extreme (a baseline that errored, an empty or maximal count, an equal but different set), a flag or field the checked party sets for itself, a file or record that can change between the check and its use, and a path or name that can be spelled two ways.",
-  "If you can build such an input from the code shown, report it as an issue with that input in the claim. If you cannot, say nothing about it.",
+  "If you can build such an input from the code shown, report it as an issue with that input in the claim. If you suspect one but cannot build it from the code shown, report it only as you would any unsure finding: at minor severity, never critical or major.",
 ];
 
 // What the conversation blocks are, and are not (conversation.js builds them).
