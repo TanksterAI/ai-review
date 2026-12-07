@@ -12,6 +12,7 @@
 // a reason to leave a finding out.
 
 import { fence, sanitize } from "./review.js";
+import { UNKNOWN_RESOLVER } from "./effects.js";
 
 export const DEFAULT_CONTEXT_CHARS = 6000;
 const RAW = 4000; // characters of one body read at all: nothing below runs on more
@@ -241,7 +242,7 @@ export function renderContext(built, { tag, max = DEFAULT_CONTEXT_CHARS }) {
   const replies = (rs) => { for (const r of rs) { if (!add(line(`    reply by ${r.kind} ${r.by}: ${r.text}`))) return false; seen(r.by, r.kind); } return true; };
   // What is said about a spot in the code: a bot's or a maintainer's is a
   // finding; a contributor's (the author's included) is only a comment.
-  const heading = (t) => line(`- ${t.kind === "contributor" ? `comment on code by contributor ${t.by}` : `finding by ${t.kind} ${t.by}`} [${t.state}${t.resolvedBy ? `, resolved by ${t.resolvedBy}` : ""}] at ${where(t)}: ${t.text}`);
+  const heading = (t) => line(`- ${t.kind === "contributor" ? `comment on code by contributor ${t.by}` : `finding by ${t.kind} ${t.by}`} [${t.state}${t.resolvedBy === UNKNOWN_RESOLVER ? ", resolver unreadable" : t.resolvedBy ? `, resolved by ${t.resolvedBy}` : ""}] at ${where(t)}: ${t.text}`);
   const others = built.threads.filter((t) => t.kind !== "ours");
 
   // 1 maintainers' words, 2 open findings (bots, maintainers), 3 replies to
