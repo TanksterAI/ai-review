@@ -1387,12 +1387,12 @@ export class PrState {
   // what is open before the head's review: withheld beats pending.
   // It does everything an ordinary decision does, so a waiting one covers an
   // ordinary request (never the reverse), and it is never a withdrawal.
-  async queueDecide({ reopened = false, force = false, login = null, noticeOnly = false }) {
+  async queueDecide({ reopened = false, force = false, login = null, noticeOnly = false, onlyAt = null }) {
     if (noticeOnly) reopened = false;
     const box = (await this.ctx.storage.get("outbox")) ?? [];
     const covers = (x) => x.type === "decide" && !x.force && Boolean(x.reopened) === reopened && (noticeOnly ? Boolean(x.noticeOnly) : true);
     if (!force && box.some(covers)) return;
-    await this.outbox({ type: "decide", reopened, force, login, ...(noticeOnly ? { noticeOnly } : {}) });
+    await this.outbox({ type: "decide", reopened, force, login, ...(noticeOnly ? { noticeOnly } : {}), ...(onlyAt ? { onlyAt } : {}) });
   }
 
   // Approves the head when (as CodeRabbit's requirements) the latest commit has
@@ -1432,6 +1432,13 @@ export class PrState {
     if (pr?.state !== "open" || pr.draft || !/^[0-9a-f]{40}$/.test(String(head))) return undefined;
     if (!item.reopened && !item.force && !item.noticeOnly && st.lastCompleteReviewed !== head) {
       // A review of this head is still to come (or failed): say so.
+      await this.noticeApproval(fx, key, { pending: head, slug });
+      return undefined;
+    }
+    // A decision an agent's approve asked for holds only for the head it
+    // checked, and only while that head's complete review stands: a push
+    // since then is not approved on its behalf.
+    if (item.onlyAt && (head !== item.onlyAt || st.lastCompleteReviewed !== head)) {
       await this.noticeApproval(fx, key, { pending: head, slug });
       return undefined;
     }
@@ -1762,7 +1769,7 @@ export class PrState {
     // A reopen since the snapshot: decide again, of the same kind (a reopened
     // decision never approves, so an ordinary one must stay ordinary), rather
     // than approve from it.
-    const again = () => this.outbox({ type: "decide", reopened: Boolean(item.reopened), force: Boolean(item.force), login: item.login ?? null, ...(item.noticeOnly ? { noticeOnly: true } : {}) });
+    const again = () => this.outbox({ type: "decide", reopened: Boolean(item.reopened), force: Boolean(item.force), login: item.login ?? null, ...(item.noticeOnly ? { noticeOnly: true } : {}), ...(item.onlyAt ? { onlyAt: item.onlyAt } : {}) });
     if (((await this.ctx.storage.get("reopenSeq")) ?? 0) !== seqAtSnapshot) { await again(); return undefined; }
     // A retarget since the snapshot: the review is of the old base, so decide
     // again (it then finds no complete review of this head and says pending).
@@ -1925,10 +1932,20 @@ export class PrState {
     const open = threads.filter((t) => !t.resolved && !accepted.has(t.id)).length + (await listOpenFindings(this.ctx.storage)).length;
     if (open) { await say(`${open === 1 ? "1 finding is" : `${open} findings are`} still open.`); return undefined; }
     if (typeof fx.ciState !== "function") { await say("the checks on the latest commit could not be read."); return undefined; }
-    const ci = summariseCi(await fx.ciState(key.repo, head), `${slug}[bot]`);
-    if (!ci || ci.truncated) { await say("the checks on the latest commit could not be read in full."); return undefined; }
-    if (ci.failing || ci.pending) { await say(`checks on the latest commit: ${ci.failing} failing, ${ci.pending} still running.`); return undefined; }
-    await this.queueDecide({ force: true, login: item.login });
+    const raw = await fx.ciState(key.repo, head);
+    // Unread, cut short, or none at all is never a pass.
+    if (!raw || raw.missing?.length || raw.truncated || (raw.runs?.length ?? 0) >= 30) { await say("the checks on the latest commit could not be read in full."); return undefined; }
+    const ci = summariseCi(raw, `${slug}[bot]`);
+    const runsGoing = (raw.runs ?? []).filter((r) => r.status && r.status !== "completed").length;
+    const runsBad = (raw.runs ?? []).filter((r) => r.status === "completed" && !["success", "skipped", "neutral"].includes(r.conclusion)).length;
+    if (!ci || !ci.passing) { await say("the latest commit has no passing check yet (CI may not have started)."); return undefined; }
+    // Skipped and neutral are done; cancelled, action required, stale and the like are not a pass.
+    const odd = (raw.checks ?? []).filter((c) => !/tankster ai review/i.test(String(c.name ?? "")) && c.status === "completed" && !["success", "skipped", "neutral", "failure", "timed_out", "startup_failure"].includes(c.conclusion)).length;
+    if (ci.failing || ci.pending || runsGoing || runsBad || odd) {
+      await say(`checks on the latest commit: ${ci.failing + runsBad} failing, ${ci.pending + runsGoing} still running, ${odd} neither passed nor failed (cancelled, action required or the like).`);
+      return undefined;
+    }
+    await this.queueDecide({ force: true, login: item.login, onlyAt: head });
     return undefined;
   }
 

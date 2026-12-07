@@ -402,8 +402,8 @@ test("an agent's approve refuses, and says why, when the work is not finished; i
   const cases = [
     ["no complete review", { state: { lastCompleteReviewed: OLD } }, green, /no complete review/],
     ["an open thread", { threads: [{ id: "PRRT_x", resolved: false }] }, green, /1 finding is still open/],
-    ["a failing check", {}, { checks: [{ name: "test", status: "completed", conclusion: "failure" }], statuses: [], runs: [] }, /1 failing/],
-    ["a running check", {}, { checks: [{ name: "test", status: "in_progress" }], statuses: [], runs: [] }, /1 still running/],
+    ["a failing check", {}, { checks: [{ name: "lint", status: "completed", conclusion: "success" }, { name: "test", status: "completed", conclusion: "failure" }], statuses: [], runs: [] }, /1 failing/],
+    ["a running check", {}, { checks: [{ name: "lint", status: "completed", conclusion: "success" }, { name: "test", status: "in_progress" }], statuses: [], runs: [] }, /1 still running/],
   ];
   for (const [name, over, ci, why] of cases) {
     const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE], ...(over.state ?? {}) } });
@@ -439,4 +439,44 @@ test("an agent's resolve is not taken; a person's approve without the footer wor
   await say(m, "@tankster-ai-review approve");
   await run(m);
   assert.equal(resolved, 1, "a person's approve vouches for the thread, as before");
+});
+
+test("an agent's approve: unreadable, absent, cancelled or queued checks are never a pass; skipped ones are", async () => {
+  const cases = [
+    ["checks unreadable", { checks: [], statuses: [], runs: [], missing: ["checks"] }, /could not be read in full/],
+    ["no checks at all", { checks: [], statuses: [], runs: [] }, /no passing check yet/],
+    ["a cancelled check", { checks: [{ name: "test", status: "completed", conclusion: "success" }, { name: "lint", status: "completed", conclusion: "cancelled" }], statuses: [], runs: [] }, /1 neither passed nor failed/],
+    ["a queued workflow run", { ...green, runs: [{ name: "CI", status: "queued", conclusion: null }] }, /1 still running/],
+    ["a failing status", { ...green, statuses: [{ context: "deploy", state: "failure" }] }, /1 failing/],
+  ];
+  for (const [name, ci, why] of cases) {
+    const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE] } });
+    const said = [];
+    m.fx.comment = async (_r, _p, body) => { said.push(body); };
+    m.fx.ciState = async () => ci;
+    await say(m, `@tankster-ai-review approve${FOOTER}`);
+    await run(m);
+    assert.equal(approved(m.calls).length, 0, name);
+    assert.match(said.join("\n"), why, name);
+  }
+  const ok = await make({ state: { trustedThrough: null, lastDrafters: [LITE] } });
+  ok.fx.comment = async () => {};
+  ok.fx.ciState = async () => ({ checks: [{ name: "test", status: "completed", conclusion: "success" }, { name: "deploy", status: "completed", conclusion: "skipped" }], statuses: [], runs: [] });
+  await say(ok, `@tankster-ai-review approve${FOOTER}`);
+  await run(ok);
+  assert.deepEqual(approved(ok.calls), [["approve", HEAD]], "skipped is done");
+});
+
+test("an agent's approve holds only for the head it checked: a push before the decision is not approved", async () => {
+  const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE] } });
+  m.fx.comment = async () => {};
+  m.fx.ciState = async () => green;
+  await say(m, `@tankster-ai-review approve${FOOTER}`);
+  // Run the command alone, then push before the decision it queued runs.
+  m.obj.ctx.storage.alarm = null;
+  await m.obj.alarm();
+  const NEW = "c".repeat(40);
+  m.fx.pullRequest = async () => ({ state: "open", draft: false, head: { sha: NEW } });
+  await run(m);
+  assert.equal(approved(m.calls).length, 0);
 });
