@@ -911,13 +911,42 @@ test("movedTo: code found again elsewhere has moved, wherever it went; code foun
   assert.deepEqual(names(movedTo(removed, [removed, { ...add("src/z.js", "@@ -1,0 +1,4 @@\n+const total = items.reduce((s, x) => s + x.price, 0);\n+if (total > limit) throw new Error('over the limit');\n+return { total, items: items.map((x) => x.id) };\n+// a comment line long enough to count", "renamed"), previous_filename: "src/y.js" }])), ["src/z.js"]);
   // Reformatted: indentation and spacing changed.
   assert.deepEqual(names(movedTo(removed, [removed, add("src/fmt.js", "@@ -0,0 +1,4 @@\n+    const  total  =  items.reduce((s,  x)  =>  s  +  x.price,  0);\n+    if  (total  >  limit)  throw  new  Error('over  the  limit');\n+    return  {  total,  items:  items.map((x)  =>  x.id)  };\n+    //  a  comment  line  long  enough  to  count")])), ["src/fmt.js"]);
-  // Heavily edited, but a file of the same name appeared: moved.
-  assert.deepEqual(names(movedTo(removed, [removed, add("lib/old.js", "@@ -0,0 +1,1 @@\n+export default function rewritten() {}"), other])), ["lib/old.js"]);
+  // Heavily edited (one line in four kept), but a file of the same name appeared: moved.
+  assert.deepEqual(names(movedTo(removed, [removed, add("lib/old.js", "@@ -0,0 +1,2 @@\n+export default function rewritten() {}\n+if (total > limit) throw new Error('over the limit');"), other])), ["lib/old.js"]);
+  // A file of the same name with nothing in common is not a move (src/app/index.js is not src/legacy/index.js).
+  assert.equal(movedTo(removed, [removed, add("lib/old.js", "@@ -0,0 +1,1 @@\n+export default function rewritten() {}"), other]), null);
+  // Only an added file counts by name: a modified one of the same name with one line in common is not enough.
+  assert.equal(movedTo(removed, [removed, add("lib/old.js", "@@ -1,1 +1,2 @@\n+export default function rewritten() {}\n+if (total > limit) throw new Error('over the limit');", "modified"), other]), null);
+  // A binary file (no patch, no lines added) hides nothing; a text file sent without its patch might.
+  assert.equal(movedTo(removed, [removed, other, { filename: "logo.png", status: "added", additions: 0 }]), null);
+  assert.equal(movedTo(removed, [removed, other, { filename: "big.js", status: "added", additions: 4000 }]), undefined);
+  // Boilerplate: a line two files add (a licence header) never counts.
+  const lic = ["// Copyright Tankster AI Ltd, all rights reserved", "// SPDX-License-Identifier: Apache-2.0", "import { describe, it, expect } from 'vitest';"];
+  const withLic = { filename: "t/old.test.js", status: "removed", patch: "@@ -1,6 +0,0 @@\n" + [...lic, "it('adds', () => expect(add(1, 2)).toBe(3));", "it('subtracts', () => expect(sub(3, 2)).toBe(1));", "it('multiplies', () => expect(mul(2, 3)).toBe(6));"].map((l) => "-" + l).join("\n") };
+  const t1 = add("t/new-a.test.js", "@@ -0,0 +1,4 @@\n" + [...lic, "it('parses', () => expect(parse('1')).toBe(1));"].map((l) => "+" + l).join("\n"));
+  const t2 = add("t/new-b.test.js", "@@ -0,0 +1,4 @@\n" + [...lic, "it('formats', () => expect(fmt(1)).toBe('1'));"].map((l) => "+" + l).join("\n"));
+  assert.equal(movedTo(withLic, [withLic, t1, t2]), null, "half its lines are shared headers: still gone");
+  // Lines that start with -- or ++ (SQL comments) are content: a moved SQL file is found.
+  const sql = ["-- the users of the service, one row each", "-- the email is stored lower-cased and unique", "create table users (id integer primary key, email text unique);"];
+  assert.deepEqual(names(movedTo({ filename: "db/a.sql", status: "removed", patch: "@@ -1,3 +0,0 @@\n" + sql.map((l) => "-" + l).join("\n") }, [{ filename: "db/a.sql", status: "removed" }, add("db/schema/users.sql", "@@ -0,0 +1,3 @@\n" + sql.map((l) => "+" + l).join("\n"))])), ["db/schema/users.sql"]);
+  // 40% of its lines elsewhere is a move (the bar is 30%), most of the code first.
+  const four = ["const alpha = computeAlpha(input);", "const beta = computeBeta(alpha);", "const gamma = computeGamma(beta);", "const delta = computeDelta(gamma);", "const omega = computeOmega(delta);"];
+  const five = { filename: "src/five.js", status: "removed", patch: "@@ -1,5 +0,0 @@\n" + four.map((l) => "-" + l).join("\n") };
+  assert.deepEqual(names(movedTo(five, [five, add("src/one.js", "@@ -0,0 +1,1 @@\n+" + four[0]), add("src/two.js", "@@ -0,0 +1,1 @@\n+" + four[1])])).length, 2);
+  assert.equal(movedTo(five, [five, add("src/one.js", "@@ -0,0 +1,1 @@\n+" + four[0])]), null, "20%: gone");
+  assert.deepEqual(names(movedTo(five, [five, add("src/small.js", "@@ -0,0 +1,1 @@\n+" + four[0]), add("src/big.js", "@@ -0,0 +1,3 @@\n" + four.slice(1, 4).map((l) => "+" + l).join("\n"))])), ["src/big.js", "src/small.js"], "most of the code first");
+  // Too few long lines to tell, while other files changed: not known. Short lines don't count.
+  assert.equal(movedTo({ filename: "a.js", status: "removed", patch: "@@ -1,2 +0,0 @@\n-const a = 1;\n-x();" }, [{ filename: "a.js" }, other]), undefined);
+  // Short lines ("a();") are too common to tell a move: three of them found again are still too few to compare.
+  const shorts = { filename: "s.js", status: "removed", patch: "@@ -1,3 +0,0 @@\n-a();\n-b();\n-c();" };
+  assert.equal(movedTo(shorts, [shorts, add("s2.js", "@@ -0,0 +1,3 @@\n+a();\n+b();\n+c();")]), undefined);
+  // A cut comparison (300 files) may hide where it went.
+  assert.equal(movedTo(removed, [removed, other, ...Array.from({ length: 298 }, (_, k) => add(`f${k}.js`, "@@ -0,0 +1,1 @@\n+x"))]), undefined);
   assert.equal(movedTo(removed, [removed, other]), null, "its lines are nowhere: gone");
   assert.equal(movedTo(removed, [removed]), null, "nothing else in the comparison: gone");
   assert.equal(movedTo({ ...removed, patch: undefined }, [removed, other]), undefined, "no patch to compare: not known");
   assert.equal(movedTo({ ...removed, patch: undefined }, [removed]), null, "no patch, nothing else: gone");
-  assert.equal(movedTo(removed, [removed, { ...other, patch: undefined }]), undefined, "a file sent without its patch may hold it");
+  assert.equal(movedTo(removed, [removed, { ...other, patch: undefined, additions: 3 }]), undefined, "a text file sent without its patch may hold it");
 });
 
 test("a finding on a file GitHub lists as removed, whose code moved to an added file, is judged there, not closed as fixed", async () => {
@@ -988,6 +1017,27 @@ test("a body finding outside the PR's files whose file moved only among files th
   assert.match(away.body, /1 finding on files this pull request no longer changes closed/);
   const into = await run("worker/src/m3.js");
   assert.deepEqual([into.judged, into.open], [1, ["lib/base.js"]], "now in a file this PR changes: judged");
+});
+
+test("not known where a removed file's code went: the finding stays open, unjudged, in the PR's files and outside them", async () => {
+  const NEXT = "f".repeat(40);
+  // The removed file came without its patch while another text file changed: it may have moved there.
+  const since = { status: "ahead", files: [{ filename: "src/old.js", status: "removed", deletions: 40 }, { filename: "src/new.js", status: "added", additions: 40, patch: "@@ -0,0 +1,1 @@\n+export const a = 'somewhere';" }] };
+  const run = async (inPr) => {
+    const models = judging({});
+    const files = inPr ? [...SMALL, { filename: "src/old.js", status: "removed", additions: 0, deletions: 40, patch: "@@ -1 +0,0 @@\n-x" }] : SMALL;
+    const s = setup({ github: threadsGithub({ files, pr: { head: { sha: NEXT }, changed_files: files.length } }), models, job: { full: true }, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+    await keepOpenFindings(s.storage, [{ id: "b2b2b2b2", path: "src/old.js", line: 2, text: "x", sha: HEAD, severe: false }]);
+    const plain = s.github.compare.bind(s.github);
+    s.github.compare = async (r, base, head) => (base === HEAD ? since : plain(r, base, head));
+    await runAll(s);
+    return { judged: models.judged.flat().length, open: (await listOpenFindings(s.storage)).length, body: s.github.summaries.at(-1).body };
+  };
+  const a = await run(true);
+  assert.deepEqual([a.judged, a.open], [0, 1], "in the PR's files: open for a person, never fixed");
+  const b = await run(false);
+  assert.deepEqual([b.judged, b.open], [0, 1], "outside them: open, never closed as gone");
+  assert.doesNotMatch(b.body, /no longer changes closed/);
 });
 
 test("a full review closes body findings on files the pull request no longer changes, and keeps the rest", async () => {

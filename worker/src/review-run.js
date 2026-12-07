@@ -89,6 +89,7 @@ const passes = (n) => `${n} pass${n === 1 ? "" : "es"}`;
 
 const metaKey = (id) => `${RUN_META}${id}`;
 const fileKey = (id, i) => `${RUN}${id}:file:${String(i).padStart(5, "0")}`;
+const prFilesKey = (id) => `${RUN}${id}:prfiles`;
 const pieceKey = (id, i, k) => `${fileKey(id, i)}:p${k}`;
 const batchKey = (id, i) => `${RUN}${id}:batch:${String(i).padStart(4, "0")}`;
 const planKey = (id) => `${RUN}${id}:plan`;
@@ -148,42 +149,43 @@ const MOVED_PATCH_CHARS = 12_000;
 // code lives on: a rename it did not detect, a split into several files, a
 // move into a file that already existed, or a reformat. Lines are compared
 // with whitespace collapsed, against every file that adds lines in the same
-// comparison. A file named as the removed one, anywhere, counts as a move too
-// (heavy edits leave few lines the same).
+// comparison. A line two or more of those files add (a licence header, a
+// common import) is boilerplate and never counts. An added file of the same
+// name with any matching line is a move too (heavy edits leave few the same).
 // Returns the files the code went to, most of it first; null when the code is
-// gone (under 30% of its meaningful lines anywhere, nothing of the same name);
-// undefined when that cannot be told (a patch not sent, a cut comparison).
+// gone; undefined when that cannot be told (a removed file's patch not sent,
+// a changed text file sent without its patch, a cut comparison, or too few
+// lines to compare).
 const MOVED_SHARE = 0.3;
 export function movedTo(removed, files) {
   const norm = (l) => l.slice(1).replace(/\s+/g, " ").trim();
-  const linesOf = (patch, sign) => new Set(String(patch).split("\n")
-    .filter((l) => l.startsWith(sign) && !l.startsWith(sign.repeat(3)))
-    .map(norm).filter((l) => l.length >= 8));
+  // GitHub's per-file patch has no file headers: every - or + line is content.
+  const linesOf = (patch, sign) => new Set(String(patch).split("\n").filter((l) => l.startsWith(sign)).map(norm).filter((l) => l.length >= 8));
   const base = (p) => String(p).split("/").pop();
   const others = files.filter((y) => y !== removed && y.status !== "removed");
-  const named = others.filter((y) => base(y.filename) === base(removed.filename));
-  const unknown = files.length >= 300 || others.some((y) => typeof y.patch !== "string");
-  if (typeof removed.patch !== "string") return named.length ? named : others.length || unknown ? undefined : null;
+  // A file sent without its patch hides nothing when it adds no lines (a binary file, a pure rename).
+  const unknown = files.length >= 300 || others.some((y) => typeof y.patch !== "string" && Number(y.additions) > 0);
+  if (typeof removed.patch !== "string") return others.length ? undefined : null;
   const gone = linesOf(removed.patch, "-");
-  const hits = new Map();
-  let matched = 0;
-  if (gone.size) {
-    const seen = new Set();
-    for (const y of others) {
-      if (typeof y.patch !== "string") continue;
-      const there = linesOf(y.patch, "+");
-      let n = 0;
-      for (const l of gone) if (there.has(l)) { n++; seen.add(l); }
-      if (n) hits.set(y, n);
-    }
-    matched = seen.size;
+  if (gone.size < 3) return others.length ? undefined : null;
+  const added = new Map();
+  const seenIn = new Map();
+  for (const y of others) {
+    if (typeof y.patch !== "string") continue;
+    const there = linesOf(y.patch, "+");
+    added.set(y, there);
+    for (const l of there) seenIn.set(l, (seenIn.get(l) ?? 0) + 1);
   }
-  for (const y of named) if (!hits.has(y)) hits.set(y, 0);
-  const moved = named.length > 0 || (gone.size >= 3 && matched / gone.size >= MOVED_SHARE);
-  if (moved) return [...hits.entries()].sort((a, b) => b[1] - a[1]).map(([y]) => y);
-  // Too little to compare, or files it may be among were not all shown.
-  if ((gone.size < 3 && others.length) || unknown) return undefined;
-  return null;
+  const hits = new Map();
+  const matched = new Set();
+  for (const [y, there] of added) {
+    let n = 0;
+    for (const l of gone) if (there.has(l) && seenIn.get(l) === 1) { n++; matched.add(l); }
+    if (n) hits.set(y, n);
+  }
+  const named = [...hits.keys()].filter((y) => y.status === "added" && base(y.filename) === base(removed.filename));
+  if (named.length || matched.size / gone.size >= MOVED_SHARE) return [...hits.entries()].sort((a, b) => b[1] - a[1]).map(([y]) => y);
+  return unknown ? undefined : null;
 }
 // A commit reviewed at full coverage. Not the single-prompt paths' done: key.
 // The base branch is part of the mark: a retarget leaves the head the same but
@@ -1313,9 +1315,10 @@ async function stageThreads(ctx, run, save) {
       }
     }
     if (judged.length) ctx.deps.log?.({ ev: "threads_judged", repository: run.repo.full, pr: run.pr, threads: judged });
-    th = { items, open: earlier + inBody.length, resolved: 0, unchecked: null, peers, gone: 0,
-      // Kept only while a finding outside them waits on its comparison.
-      ...(prFiles && items.some((x) => x.outside) ? { prFiles: [...prFiles] } : {}) };
+    // The PR's files, for findings outside them: kept apart from the threads
+    // state (rewritten each step), only while one waits on its comparison.
+    if (prFiles && items.some((x) => x.outside)) await ctx.storage.put(prFilesKey(run.id), [...prFiles]);
+    th = { items, open: earlier + inBody.length, resolved: 0, unchecked: null, peers, gone: 0 };
     if (!items.length) return done(th);
     return again(th);
   }
@@ -1323,6 +1326,7 @@ async function stageThreads(ctx, run, save) {
   // The diffs since each finding's commit, a few commits a step.
   const pending = [...new Set(th.items.filter((x) => x.state === "new").map((x) => x.since))];
   if (pending.length) {
+    let prSet = null;
     for (const commit of pending.slice(0, COMPARES_PER_STEP)) {
       let cmp = null;
       try {
@@ -1347,7 +1351,8 @@ async function stageThreads(ctx, run, save) {
           // the file moved since the finding into a file the PR does change:
           // then it is judged where it went. Moved only among files the PR
           // does not change, it is still not this PR's code.
-          const inPr = (y) => th.prFiles?.includes(y.filename);
+          prSet ??= new Set((await ctx.storage.get(prFilesKey(run.id))) ?? []);
+          const inPr = (y) => prSet.has(y.filename);
           const renamed = f && f.status !== "removed" && f.filename !== x.path;
           if (f?.status === "removed") {
             const to = movedTo(f, files);
@@ -1370,9 +1375,10 @@ async function stageThreads(ctx, run, save) {
           if (!to) { x.state = x.kind === "peer" ? "open" : "fixed"; continue; }
           // A secrets file, where it was or where it went, is never shown to a model.
           if (isSecretPath(x.path) || to.some((y) => isSecretPath(y.filename) || typeof y.patch !== "string")) { x.state = "open"; continue; }
-          const text = to.map((y) => `--- ${y.filename}\n${shieldPatch(y.patch)}`).join("\n");
+          const text = to.map((y) => `=== its code moved to: ${y.filename} ===\n${shieldPatch(y.patch)}`).join("\n");
           if (text.length > MOVED_PATCH_CHARS) { x.state = "open"; continue; }
           x.near = text;
+          x.movedTo = to.map((y) => y.filename);
           x.state = "judge";
           continue;
         }
@@ -1402,7 +1408,7 @@ async function stageThreads(ctx, run, save) {
       chars += size;
     }
     const out = await judgeAddressed({
-      items: batch.map((x) => ({ id: x.id, path: x.path, finding: x.body, original: shieldPatch(x.original), since: shieldPatch(x.near), severe: x.severe })),
+      items: batch.map((x) => ({ id: x.id, path: x.movedTo ? `${x.path} (removed; its code moved to ${x.movedTo.join(", ")})` : x.path, finding: x.body, original: shieldPatch(x.original), since: shieldPatch(x.near), severe: x.severe })),
       env: ctx.env, cfg: ctx.cfg, deps: ctx.deps,
     });
     run.spend.neurons += out.neurons ?? 0;
