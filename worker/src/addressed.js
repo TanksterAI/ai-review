@@ -155,7 +155,14 @@ export function addressedNote(body, sha, first = null) {
   const from = first && first !== sha ? String(first).slice(0, 7) : null;
   const note = from ? `${ADDRESSED_MARK} Addressed in commits ${from} to ${last}` : `${ADDRESSED_MARK} Addressed in commit ${last}`;
   const text = String(body ?? "");
-  return text.includes(note) ? text : `${text}\n\n${note}`;
+  if (text.includes(note)) return text;
+  // One note per thread: a thread left open (GitHub refused to resolve it)
+  // gets its note replaced on the next push, never another line.
+  // Only a last line that is exactly an earlier note of ours is replaced:
+  // anything a person wrote, on that line or after it, is kept.
+  const own = /\n\n(?:\u2705|✅) Addressed in commits? [0-9a-f]{7}(?: to [0-9a-f]{7})?\s*$/;
+  const base = own.test(text) ? text.replace(own, "") : text;
+  return `${base}\n\n${note}`;
 }
 
 /**

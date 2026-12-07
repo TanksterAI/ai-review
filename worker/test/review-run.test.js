@@ -754,6 +754,48 @@ test("earlier threads: fixed ones get CodeRabbit's note and are resolved; untouc
   assert.match(s.github.summaries[0].body, /Earlier findings: 2 earlier findings addressed and resolved; 3 still open\./);
 });
 
+test("earlier threads: a thread GitHub refuses to resolve (its file deleted) never stops the review", async () => {
+  // As on tankster-skills#3: the App's thread on a file the pull request deleted.
+  const threads = [ownThread({ id: "PRRT_d", findingId: "dddd4444", commentId: 74, path: "worker/src/gone.js", body: "**Minor (bug): d**\n<sub>Potential issue · finding `dddd4444`</sub>\n\nd" })];
+  const since = () => ({ status: "ahead", files: [{ filename: "worker/src/gone.js", status: "removed" }] });
+  const s = setup({ github: threadsGithub({ files: SMALL, threads, since }), models: judging({}), env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+  let tries = 0;
+  s.github.resolveThread = async () => { tries++; throw new Error("GitHub GraphQL failed: Resource not accessible by integration (at resolveReviewThread)"); };
+  await runAll(s);
+  assert.equal(tries, 1, "a refusal is not retried");
+  assert.equal(s.github.statuses.at(-1).state, "success", "the review finishes");
+  assert.match(s.github.edits.find((e) => e.id === 74).body, /Addressed in commit/, "the note still goes on");
+  assert.match(s.github.summaries.at(-1).body, /1 addressed thread could not be resolved \(GitHub refused the reviewer\)\. It is marked addressed and stays open/);
+});
+
+test("earlier threads: a transient resolve failure is retried, and a lasting one is left open without failing the review", async () => {
+  const threads = [ownThread({ id: "PRRT_d", findingId: "dddd4444", commentId: 74, path: "worker/src/gone.js", body: "**Minor (bug): d**\n<sub>Potential issue · finding `dddd4444`</sub>\n\nd" })];
+  const since = () => ({ status: "ahead", files: [{ filename: "worker/src/gone.js", status: "removed" }] });
+  const once = setup({ github: threadsGithub({ files: SMALL, threads, since }), models: judging({}), env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+  const real = once.github.resolveThread.bind(once.github);
+  let first = true;
+  once.github.resolveThread = async (r, id) => { if (first) { first = false; throw new Error("GitHub 502"); } return real(r, id); };
+  await runAll(once);
+  assert.deepEqual(once.github.resolved, ["PRRT_d"]);
+  assert.equal(once.github.statuses.at(-1).state, "success");
+  const always = setup({ github: threadsGithub({ files: SMALL, threads, since }), models: judging({}), env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+  always.github.resolveThread = async () => { throw new Error("GitHub 502"); };
+  await runAll(always);
+  assert.equal(always.github.statuses.at(-1).state, "success");
+  assert.match(always.github.summaries.at(-1).body, /could not be resolved \(GitHub kept failing\)/);
+});
+
+test("earlier threads: an outage across several threads never stops the review", async () => {
+  const mk = (n) => ownThread({ id: `PRRT_${n}`, findingId: `${n}${n}${n}${n}4444`, commentId: 70 + n, path: `worker/src/gone${n}.js`, body: `**Minor (bug): ${n}**\n<sub>Potential issue · finding \`${n}${n}${n}${n}4444\`</sub>\n\n${n}` });
+  const threads = [1, 2, 3, 4].map(mk);
+  const since = () => ({ status: "ahead", files: [1, 2, 3, 4].map((n) => ({ filename: `worker/src/gone${n}.js`, status: "removed" })) });
+  const s = setup({ github: threadsGithub({ files: SMALL, threads, since }), models: judging({}), env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+  s.github.resolveThread = async () => { throw new Error("GitHub 502"); };
+  await runAll(s);
+  assert.equal(s.github.statuses.at(-1).state, "success");
+  assert.match(s.github.summaries.at(-1).body, /4 addressed threads could not be resolved \(GitHub kept failing\)\. They are marked addressed and stay open/);
+});
+
 test("earlier threads: no secret reaches the model that judges them, and a thread on a secrets file is left to a person", async () => {
   const KEY = "sk-live-0123456789abcdefghijKLMN";
   const threads = [
