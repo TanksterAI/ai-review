@@ -1,8 +1,8 @@
 {
-  "id": "r7b",
-  "chain": "anthropic:claude-sonnet-5-5",
-  "verify_chain": "anthropic:claude-haiku-5-5",
-  "escalate_chain": "anthropic:claude-opus-5-5",
+  "id": "r7a",
+  "chain": "gemini:gemini-3.5-flash-lite,gemini:gemini-3.1-flash-lite,gemini:gemma-4-31b-it,gemini:gemma-4-26b-a4b-it,workers-ai:@cf/zai-org/glm-4.7-flash,workers-ai:@cf/google/gemma-4-26b-a4b-it,workers-ai:@cf/openai/gpt-oss-120b",
+  "verify_chain": "gemini:gemini-3.5-flash-lite,gemini:gemini-3.1-flash-lite,workers-ai:@cf/openai/gpt-oss-120b,workers-ai:@cf/zai-org/glm-4.7-flash",
+  "escalate_chain": "workers-ai:@cf/openai/gpt-oss-120b",
   "repeats": 3,
-  "max_usd": 2
+  "max_usd": 0.25
 }
