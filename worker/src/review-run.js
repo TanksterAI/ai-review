@@ -132,6 +132,17 @@ export const acceptedSet = (storage) => idsUnder(storage, ACCEPTED);
 export async function acceptThreads(storage, ids) {
   for (let i = 0; i < ids.length; i += 128) await storage.put(Object.fromEntries(ids.slice(i, i + 128).map((id) => [`${ACCEPTED}${id}`, true])));
 }
+// The App's threads GitHub would not let it resolve (it needs Contents:
+// write) after a review found them fixed or a writer vouched for them
+// (LEFT_OPEN + thread id, with ACCEPTED). Only this mark lets a thread that
+// is still unresolved on GitHub stop holding back approval: an acceptance
+// recorded while a thread was resolved never does, so a reopen whose webhook
+// was lost still blocks. Cleared with the acceptance, on a reopen or merge.
+export const LEFT_OPEN = "leftopen:";
+export const leftOpenSet = (storage) => idsUnder(storage, LEFT_OPEN);
+export async function leaveOpen(storage, ids) {
+  for (let i = 0; i < ids.length; i += 64) await storage.put(Object.fromEntries(ids.slice(i, i + 64).flatMap((id) => [[`${ACCEPTED}${id}`, true], [`${LEFT_OPEN}${id}`, true]])));
+}
 export async function clearPrefix(storage, prefix) {
   const keys = [...(await storage.list({ prefix })).keys()];
   for (let i = 0; i < keys.length; i += 128) await storage.delete(keys.slice(i, i + 128));
@@ -1177,6 +1188,7 @@ async function stageThreads(ctx, run, save) {
     const threads = await fx.ownThreads(run.repo.full, run.pr, login);
     const reopened = await reopenedSet(ctx.storage);
     const accepted = await acceptedSet(ctx.storage);
+    const leftOpen = await leftOpenSet(ctx.storage);
     // A thread resolved by someone without write access still holds back
     // approval until a review finds it fixed (it is then accepted) or a
     // writer resolves it.
@@ -1202,7 +1214,7 @@ async function stageThreads(ctx, run, save) {
       earlier++;
       // Found fixed by an earlier review, which GitHub would not let the App
       // resolve: accepted, waiting for a person. Not judged again.
-      if (!t.resolved && accepted.has(t.id)) { leftForPerson++; continue; }
+      if (!t.resolved && leftOpen.has(t.id)) { leftForPerson++; continue; }
       if (!t.path || reopened.has(t.id)) continue;
       // The item's id is the thread's own: one finding can have two threads.
       items.push({ kind: stranger ? "accept" : "thread", id: `t:${t.id}`, threadId: t.id, commentId: t.commentId, body: t.body, path: t.path, line: t.originalLine, original: t.diffHunk, since: t.originalCommit, severe: severeFinding(t.body), state: "new" });
@@ -1331,7 +1343,7 @@ async function stageThreads(ctx, run, save) {
         // again would be refused again, and would fail the review.
         ctx.deps.log?.({ ev: "resolve_refused", repository: run.repo.full, pr: run.pr, thread: x.threadId, error: String(e?.message ?? e).slice(0, 160) });
         if (await reopenedNow(x.threadId)) { x.state = "open"; continue; }
-        await acceptThreads(ctx.storage, [x.threadId]);
+        await leaveOpen(ctx.storage, [x.threadId]);
         th.refused = (th.refused ?? 0) + 1;
         x.state = "resolved";
         continue;
@@ -1352,7 +1364,9 @@ async function stageThreads(ctx, run, save) {
         // retried a couple of times in case it is transient, then left open.
         // A refusal (no permission) is final: it is not retried.
         x.fails = isRefusal(e) ? 3 : (x.fails ?? 0) + 1;
-        ctx.deps.log?.({ ev: "peer_apply_failed", peer: x.peer, fails: x.fails, error: String(e?.message ?? e).slice(0, 160) });
+        // A refusal leaves our reply under an open thread: logged apart, so
+        // it can be told from a transient failure.
+        ctx.deps.log?.({ ev: isRefusal(e) ? "peer_resolve_refused" : "peer_apply_failed", peer: x.peer, thread: x.threadId, fails: x.fails, error: String(e?.message ?? e).slice(0, 160) });
         if (x.fails < 3) { await ctx.storage.put(threadsKey(run.id), th); throw e; }
         x.state = "open";
         continue;

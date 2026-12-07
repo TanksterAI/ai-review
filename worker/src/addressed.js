@@ -155,11 +155,14 @@ export function addressedNote(body, sha, first = null) {
   const from = first && first !== sha ? String(first).slice(0, 7) : null;
   const note = from ? `${ADDRESSED_MARK} Addressed in commits ${from} to ${last}` : `${ADDRESSED_MARK} Addressed in commit ${last}`;
   const text = String(body ?? "");
-  if (text.endsWith(note)) return text;
-  // An earlier note of this kind (a commit since) is replaced, not stacked:
-  // one line saying the range up to the latest commit checked.
-  const kept = text.split("\n").filter((l) => !EARLIER_NOTE.test(l)).join("\n").replace(/\n+$/, "");
-  return `${kept}\n\n${note}`;
+  // Earlier notes of this kind (and this one) are replaced, not stacked: one
+  // line saying the range up to the latest commit checked. A body edited on
+  // GitHub's web page can have \r\n line ends.
+  const lines = text.split(/\r?\n/);
+  const kept = lines.filter((l) => !EARLIER_NOTE.test(l));
+  if (kept.length === lines.length) return `${text}\n\n${note}`;
+  const rest = kept.join("\n").replace(/\n{3,}/g, "\n\n").replace(/\s+$/, "");
+  return `${rest}\n\n${note}`;
 }
 const EARLIER_NOTE = new RegExp(`^${ADDRESSED_MARK} Addressed in (?:commit [0-9a-f]{7}|commits [0-9a-f]{7} to [0-9a-f]{7})$`);
 

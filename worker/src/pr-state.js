@@ -17,16 +17,18 @@ import { report } from "./report.js";
 import { capacity, draftChain } from "./providers.js";
 import { findingIdOf, nitpickFinding } from "./addressed.js";
 import { parseHeader } from "./labels.js";
-import { ACCEPTED, MAX_RUN_LIFE_MS, REOPENED, RUN, RUN_META, SUMMARY_BASE, SUMMARY_KEY, SUMMARY_NOTICE, withNotice, acceptThreads, acceptedSet, activeRun, clearOpenFindings, clearPrefix, dropRun, listOpenFindings, reopenMark, startRun, stepRun } from "./review-run.js";
+import { ACCEPTED, LEFT_OPEN, MAX_RUN_LIFE_MS, REOPENED, RUN, RUN_META, SUMMARY_BASE, SUMMARY_KEY, SUMMARY_NOTICE, withNotice, acceptThreads, acceptedSet, activeRun, clearOpenFindings, clearPrefix, dropRun, leaveOpen, leftOpenSet, listOpenFindings, reopenMark, startRun, stepRun } from "./review-run.js";
 
-// Resolves one of the App's threads for a writer's command. GitHub refusing
-// the App the permission (isRefusal) counts as resolved here: the command
-// vouches for the thread, and asking again would be refused again.
+// Resolves one of the App's threads for a writer's command: true, false, or
+// REFUSED when GitHub will not let the App resolve it (isRefusal). The
+// command vouches for a refused thread all the same (leaveOpen), and asking
+// again would be refused again.
+const REFUSED = "refused";
 async function resolveOrRefused(fx, repo, id) {
   try {
     return await fx.resolveThread(repo, id);
   } catch (e) {
-    if (isRefusal(e)) return true;
+    if (isRefusal(e)) return REFUSED;
     throw e;
   }
 }
@@ -529,6 +531,7 @@ export class PrState {
         await this.ctx.storage.delete([SUMMARY_KEY, SUMMARY_BASE, SUMMARY_NOTICE, "reopenSeq"]);
         await clearPrefix(this.ctx.storage, REOPENED);
         await clearPrefix(this.ctx.storage, ACCEPTED);
+        await clearPrefix(this.ctx.storage, LEFT_OPEN);
         await clearOpenFindings(this.ctx.storage);
       }
       await this.ctx.storage.delete(["debounce", "runFailures", "runRetryAt"]);
@@ -644,7 +647,7 @@ export class PrState {
         // them, so the object writes them as one).
         const put = this.ctx.storage.put({ [`${REOPENED}${ev.threadId}`]: n, reopenSeq: n });
         // A reopened thread loses any earlier acceptance.
-        const unaccept = this.ctx.storage.delete(`${ACCEPTED}${ev.threadId}`);
+        const unaccept = this.ctx.storage.delete([`${ACCEPTED}${ev.threadId}`, `${LEFT_OPEN}${ev.threadId}`]);
         // And a writer's earlier forced approval: a resolve after the reopen
         // is an ordinary decision, so it meets the trust gate again.
         const unforce = this.ctx.storage.delete("forcedApproval");
@@ -1563,13 +1566,15 @@ export class PrState {
       // unless a review since found it fixed, or a writer's resolve/approve
       // vouched for it (both recorded in ACCEPTED).
       const accepted = await acceptedSet(this.ctx.storage);
+      const leftOpen = await leftOpenSet(this.ctx.storage);
       const own = (await fx.ownThreads(key.repo, key.pr, slug)).filter((t) => !nitpickFinding(t.body)); // a nitpick never holds back approval (CodeRabbit's rule)
       const byOthers = [];
       for (const t of own) {
-        // Unresolved but accepted: a review found it fixed, or a writer
+        // Unresolved but left open: a review found it fixed, or a writer
         // vouched for it, and GitHub would not let the App resolve it (it
         // needs Contents: write). It waits for a person, without blocking.
-        if (!t.resolved) { if (!accepted.has(t.id)) open.push({ ...t, why: "unresolved" }); }
+        // A mere acceptance does not do this (it may predate a reopen).
+        if (!t.resolved) { if (!leftOpen.has(t.id)) open.push({ ...t, why: "unresolved" }); }
         // Resolved by the App while a person's reopen still stands (its mark
         // goes only when a writer resolves it): a command's race, not a fix.
         // The reviewer never resolves a reopened thread, and a command that
@@ -1895,9 +1900,10 @@ export class PrState {
       // Refused (the App cannot resolve threads without Contents: write): the
       // writer still vouched for it, so it is accepted below, and stays open
       // on GitHub for a person to resolve.
-      if (!t.resolved && !(await resolveOrRefused(fx, key.repo, t.id))) throw new Error("the thread could not be resolved");
+      const r = t.resolved || (await resolveOrRefused(fx, key.repo, t.id));
+      if (!r) throw new Error("the thread could not be resolved");
       // Read again: a reopen can land during GitHub's call.
-      if (!((await reopenMark(this.ctx.storage, t.id)) > (Number.isInteger(item.seq) ? item.seq : Infinity))) await acceptThreads(this.ctx.storage, [t.id]);
+      if (!((await reopenMark(this.ctx.storage, t.id)) > (Number.isInteger(item.seq) ? item.seq : Infinity))) await (r === REFUSED ? leaveOpen : acceptThreads)(this.ctx.storage, [t.id]);
     }
     await this.queueDecide({});
     return undefined;
@@ -1918,13 +1924,19 @@ export class PrState {
     // left open, never resolved by the App on the command's behalf.
     const marks = new Map();
     for (const t of threads) marks.set(t.id, (await reopenMark(this.ctx.storage, t.id)) > seq);
-    const open = threads.filter((t) => !t.resolved && !marks.get(t.id));
+    // Left open (GitHub refused the App, an earlier step of this command
+    // included): vouched for already, so not asked again.
+    const leftOpen = await leftOpenSet(this.ctx.storage);
+    const open = threads.filter((t) => !t.resolved && !marks.get(t.id) && !leftOpen.has(t.id));
     let done = 0;
     for (const t of open.slice(0, RESOLVE_PER_STEP)) {
       // Read again: a reopen can land during an earlier thread's call.
       if ((await reopenMark(this.ctx.storage, t.id)) > seq) { done++; continue; }
-      // A refusal counts as done: the writer vouched for it (accepted below).
-      if (await resolveOrRefused(fx, key.repo, t.id)) done++;
+      // A refusal counts as done: the writer vouched for it, recorded now so
+      // the next step moves on to the threads after it.
+      const r = await resolveOrRefused(fx, key.repo, t.id);
+      if (r === REFUSED) await leaveOpen(this.ctx.storage, [t.id]);
+      if (r) done++;
     }
     // Nothing moved: an attempt that counts, so it cannot spin for ever.
     if (open.length && !done) throw new Error("no thread could be resolved");

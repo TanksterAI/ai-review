@@ -543,7 +543,15 @@ export function createEffects(env, deps = {}) {
       const name = nameOf(repoFull);
       if (!/^[A-Za-z0-9_-]{1,100}$/.test(String(threadId))) throw new Error("not a thread id");
       const token = await app.installationToken([name], THREAD_SCOPE);
-      const data = await graphql(token, RESOLVE_MUTATION, { id: threadId });
+      let data;
+      try {
+        data = await graphql(token, RESOLVE_MUTATION, { id: threadId });
+      } catch (e) {
+        // Only this mutation's refusal is marked final (isRefusal): a refused
+        // read elsewhere is never taken for a resolved thread.
+        if (e?.forbidden) e.refused = true;
+        throw e;
+      }
       return data?.resolveReviewThread?.thread?.isResolved === true;
     },
 
@@ -595,8 +603,8 @@ export function createEffects(env, deps = {}) {
         const where = Array.isArray(e0?.path) ? ` (at ${e0.path.join(".").slice(0, 120)})` : "";
         const err = new Error(`GitHub GraphQL failed: ${String(e0?.message ?? "error").slice(0, 120)}${where}`);
         // GitHub refused the App this field or mutation for want of a
-        // permission: asking again cannot change the answer (isRefusal).
-        if (e0?.type === "FORBIDDEN" || /not accessible by integration/i.test(String(e0?.message ?? ""))) err.refused = true;
+        // permission: asking again cannot change the answer.
+        if (e0?.type === "FORBIDDEN" || /not accessible by integration/i.test(String(e0?.message ?? ""))) err.forbidden = true;
         throw err;
       }
       if (skipped) for (const e of out.errors) skipped.push(e.path);
@@ -611,7 +619,7 @@ const DECISIONS = new Set(["APPROVED", "CHANGES_REQUESTED", "DISMISSED"]);
 // The resolver of a thread GitHub would not show: never a writer (hasLevel
 // refuses a login of this shape without asking GitHub).
 export const UNKNOWN_RESOLVER = "(unreadable)";
-// Whether an error is GitHub refusing the App a permission (graphql above):
+// Whether resolveThread's error is GitHub refusing the App the permission:
 // final, so not retried.
 export const isRefusal = (e) => e?.refused === true;
 // repository.pullRequest.reviewThreads.nodes.<i>.resolvedBy, and nothing else.
