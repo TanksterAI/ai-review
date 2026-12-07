@@ -1158,11 +1158,13 @@ async function stageThreads(ctx, run, save) {
   const fx = ctx.fx;
   // Every step ends with save(run): stepRun counts a step as failed until it
   // is saved, and six in a row give the run up.
-  const again = async (th) => {
+  const again = async (th, waitMs = 0) => {
     await ctx.storage.put(threadsKey(run.id), th);
     await save(run);
-    return ctx.deps.now();
+    return ctx.deps.now() + waitMs;
   };
+  // A transient GitHub failure waits before the next try (30 s, then 60 s).
+  const RETRY_MS = 30_000;
   const done = async (th) => {
     if (th) await ctx.storage.put(threadsKey(run.id), th);
     run.stage = "summary";
@@ -1329,7 +1331,7 @@ async function stageThreads(ctx, run, save) {
         ctx.deps.log?.({ ev: "thread_resolve_failed", fails: x.fails, permanent: refused, error: String(e?.message ?? e).slice(0, 160) });
         // A transient failure goes round again (not thrown: an outage on
         // several threads must not spend the step's tries and stop the run).
-        if (!refused && x.fails < 3) return again(th);
+        if (!refused && x.fails < 3) return again(th, RETRY_MS * x.fails);
         x.state = "open";
         if (refused) th.refused = (th.refused ?? 0) + 1;
         else th.unresolvable = (th.unresolvable ?? 0) + 1;
@@ -1351,7 +1353,7 @@ async function stageThreads(ctx, run, save) {
         // retried a couple of times in case it is transient, then left open.
         x.fails = (x.fails ?? 0) + 1;
         ctx.deps.log?.({ ev: "peer_apply_failed", peer: x.peer, fails: x.fails, error: String(e?.message ?? e).slice(0, 160) });
-        if (!refusedForGood(e) && x.fails < 3) return again(th);
+        if (!refusedForGood(e) && x.fails < 3) return again(th, RETRY_MS * x.fails);
         x.state = "open";
         continue;
       }
