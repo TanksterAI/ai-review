@@ -892,15 +892,38 @@ test("a body finding on a file renamed since it was raised is judged where the f
   const NEXT = "f".repeat(40);
   const files = [{ filename: "c.js", previous_filename: "a.js", status: "renamed", additions: 1, deletions: 1, patch: "@@ -1,3 +1,3 @@\n a\n-b\n+c\n d" }];
   const moved = { id: "c6c6c6c6", path: "b.js", line: 2, text: "bug still here", sha: HEAD, severe: true };
-  const s = setup({ github: threadsGithub({ files, pr: { head: { sha: NEXT }, changed_files: 1 } }), models: fakeModels({ flag: "nothing-here.js" }), job: { full: true } });
+  const key = "c6c6c6c6@b.js:2";
+  const models = judging({ [`b:${key}`]: "open" });
+  const s = setup({ github: threadsGithub({ files, pr: { head: { sha: NEXT }, changed_files: 1 } }), models, job: { full: true }, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
   await keepOpenFindings(s.storage, [moved]);
   const plain = s.github.compare.bind(s.github);
+  // Since the finding: renamed b.js -> c.js, and the flagged line edited.
   s.github.compare = async (r, base, head) => (base === HEAD
-    ? { status: "ahead", files: [{ filename: "c.js", previous_filename: "b.js", status: "renamed", patch: "@@ -1,3 +1,3 @@\n a\n b\n d" }] }
+    ? { status: "ahead", files: [{ filename: "c.js", previous_filename: "b.js", status: "renamed", patch: "@@ -1,3 +1,3 @@\n a\n-b\n+b2\n d" }] }
     : plain(r, base, head));
   await runAll(s);
-  assert.deepEqual((await listOpenFindings(s.storage)).map((f) => f.path), ["b.js"], "still open: the rename is followed, not taken as gone");
+  assert.ok(models.judged.flat().some((x) => x.id === `b:${key}`), "the finding reached the judge");
+  assert.deepEqual((await listOpenFindings(s.storage)).map((f) => f.path), ["b.js"], "still open: the judge did not say fixed");
   assert.doesNotMatch(s.github.summaries.at(-1).body, /no longer changes closed/);
+});
+
+test("outside the PR's files: a finding on a file removed since is closed, one after a force-push stays open, one on a base name the PR renamed is not outside", async () => {
+  const NEXT = "f".repeat(40);
+  const run = async (compare, finding, files = SMALL) => {
+    const s = setup({ github: threadsGithub({ files, pr: { head: { sha: NEXT }, changed_files: files.length } }), models: fakeModels({ flag: "nothing-here.js" }), job: { full: true } });
+    await keepOpenFindings(s.storage, [finding]);
+    const plain = s.github.compare.bind(s.github);
+    s.github.compare = async (r, base, head) => (base === HEAD ? compare : plain(r, base, head));
+    await runAll(s);
+    return (await listOpenFindings(s.storage)).map((f) => f.path);
+  };
+  const pkg = { id: "a4a42e5f", path: "package.json", line: 26, text: "revert zod", sha: HEAD, severe: true };
+  assert.deepEqual(await run({ status: "ahead", files: [{ filename: "package.json", status: "removed" }] }, pkg), [], "removed since: closed");
+  assert.deepEqual(await run({ status: "diverged", files: [] }, pkg), ["package.json"], "force-pushed: left for a person");
+  // The PR renames old.js to m3.js: a finding on old.js is on this PR's file, judged as usual (untouched: open).
+  const renamed = [{ ...SMALL[0], previous_filename: "worker/src/old.js", status: "renamed" }, SMALL[1]];
+  const old = { id: "d7d7d7d7", path: "worker/src/old.js", line: 3, text: "x", sha: HEAD, severe: true };
+  assert.deepEqual(await run({ status: "ahead", files: [] }, old, renamed), ["worker/src/old.js"], "a base name of a renamed file is in the PR");
 });
 
 test("an incremental review, or a file list cut short, closes no body finding for a file it did not see", async () => {
