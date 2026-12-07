@@ -231,3 +231,12 @@ test("addressedNote names a range when the fix came in more than one commit, as 
   assert.equal(addressedNote("body", head, head), "body\n\n✅ Addressed in commit 04130ba");
   assert.equal(addressedNote("body", head, null), "body\n\n✅ Addressed in commit 04130ba");
 });
+
+test("addressedNote replaces its own earlier note on a thread left open, never adds another", async () => {
+  const { addressedNote, ADDRESSED_MARK } = await import("../src/addressed.js");
+  const once = addressedNote("finding", "a".repeat(40));
+  const twice = addressedNote(once, "b".repeat(40), "a".repeat(40));
+  assert.equal(twice.split(ADDRESSED_MARK).length - 1, 1);
+  assert.match(twice, /Addressed in commits aaaaaaa to bbbbbbb$/);
+  assert.equal(addressedNote(once, "a".repeat(40)), once, "the same note is left as it is");
+});

@@ -1325,10 +1325,14 @@ async function stageThreads(ctx, run, save) {
         if (!ok) throw new Error("the thread did not resolve");
       } catch (e) {
         x.fails = (x.fails ?? 0) + 1;
-        ctx.deps.log?.({ ev: "thread_resolve_failed", fails: x.fails, permanent: refusedForGood(e), error: String(e?.message ?? e).slice(0, 160) });
-        if (!refusedForGood(e) && x.fails < 3) { await ctx.storage.put(threadsKey(run.id), th); throw e; }
+        const refused = refusedForGood(e);
+        ctx.deps.log?.({ ev: "thread_resolve_failed", fails: x.fails, permanent: refused, error: String(e?.message ?? e).slice(0, 160) });
+        // A transient failure goes round again (not thrown: an outage on
+        // several threads must not spend the step's tries and stop the run).
+        if (!refused && x.fails < 3) return again(th);
         x.state = "open";
-        th.unresolvable = (th.unresolvable ?? 0) + 1;
+        if (refused) th.refused = (th.refused ?? 0) + 1;
+        else th.unresolvable = (th.unresolvable ?? 0) + 1;
         continue;
       }
     } else if (x.kind === "peer") {
@@ -1347,7 +1351,7 @@ async function stageThreads(ctx, run, save) {
         // retried a couple of times in case it is transient, then left open.
         x.fails = (x.fails ?? 0) + 1;
         ctx.deps.log?.({ ev: "peer_apply_failed", peer: x.peer, fails: x.fails, error: String(e?.message ?? e).slice(0, 160) });
-        if (!refusedForGood(e) && x.fails < 3) { await ctx.storage.put(threadsKey(run.id), th); throw e; }
+        if (!refusedForGood(e) && x.fails < 3) return again(th);
         x.state = "open";
         continue;
       }
@@ -1415,7 +1419,12 @@ export function summaryText({ headSha, summary, about, shown, actionable = shown
     const stillOpen = Math.max(0, threads.open - threads.resolved);
     if (stillOpen) parts.push(`${stillOpen} still open`);
     if (parts.length) lines.push(`Earlier findings: ${parts.join("; ")}.`, "");
-    if (threads.unresolvable) lines.push(`${plural(threads.unresolvable, "addressed thread")} could not be resolved: GitHub refused the reviewer. ${threads.unresolvable === 1 ? "It is" : "They are"} marked addressed and stay open for a person to resolve.`, "");
+    const stuck = (threads.refused ?? 0) + (threads.unresolvable ?? 0);
+    if (stuck) {
+      const why = threads.refused && threads.unresolvable ? "GitHub refused some and kept failing on the rest"
+        : threads.refused ? "GitHub refused the reviewer" : "GitHub kept failing";
+      lines.push(`${plural(stuck, "addressed thread")} could not be resolved (${why}). ${stuck === 1 ? "It is" : "They are"} marked addressed and ${stuck === 1 ? "stays" : "stay"} open for a person to resolve.`, "");
+    }
     if (threads.unchecked) lines.push(`Some open threads could not be checked this time (${threads.unchecked}); they stay open.`, "");
   }
   if (about) lines.push(about);

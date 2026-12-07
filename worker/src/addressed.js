@@ -155,7 +155,13 @@ export function addressedNote(body, sha, first = null) {
   const from = first && first !== sha ? String(first).slice(0, 7) : null;
   const note = from ? `${ADDRESSED_MARK} Addressed in commits ${from} to ${last}` : `${ADDRESSED_MARK} Addressed in commit ${last}`;
   const text = String(body ?? "");
-  return text.includes(note) ? text : `${text}\n\n${note}`;
+  if (text.includes(note)) return text;
+  // One note per thread: a thread left open (GitHub refused to resolve it)
+  // gets its note replaced on the next push, never another line.
+  const mark = `\n\n${ADDRESSED_MARK} Addressed in commit`;
+  const at = text.lastIndexOf(mark);
+  const base = at >= 0 && !text.slice(at + 2).includes("\n") ? text.slice(0, at) : text;
+  return `${base}\n\n${note}`;
 }
 
 /**
