@@ -191,7 +191,7 @@ export async function runBench(env, input, deps = {}) {
   // applyVerdicts also lists the grounding drops; those are reported above.
   const refused = hidden.filter((h) => h.status !== "dropped");
   out.verified = { calls: verified.calls, hidden: refused.length, off: !!verified.off };
-  out.hidden = refused.map((h) => gone("verification", h, h.reason, h.status));
+  out.hidden = refused.map((h) => gone("verification", h, h.checkerNote ? `${h.reason}: ${h.checkerNote}` : h.reason, h.status));
   out.usage.verification = { usd: verified.usd, neurons: verified.neurons, ...(verified.late ? { partial: true } : {}) };
   return res(200, out);
 }

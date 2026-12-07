@@ -2040,6 +2040,23 @@ test("a notice-only decision taken again (a reopen during its snapshot) stays no
   assert.match(summaries.at(-1), /\*\*Automatic approval withheld\*\*/);
 });
 
+test("an agent's forced decision taken again (a reopen during its snapshot) keeps the head it was pinned to", async () => {
+  // Without onlyAt, the re-queued forced decision would approve whatever head
+  // it finds next, reviewed or not.
+  const m = await make({ threads: [thread("t1", true)] });
+  const rd = m.fx.reviewDecision;
+  let bumps = 0;
+  m.fx.reviewDecision = async (...a) => { if (bumps < 3) { bumps++; await m.storage.put("reopenSeq", bumps); } return rd(...a); };
+  await m.obj.outbox({ type: "decide", force: true, login: "rishitank", onlyAt: HEAD });
+  m.obj.ctx.storage.alarm = null;
+  await m.obj.alarm();
+  const again = ((await m.storage.get("outbox")) ?? []).filter((x) => x.type === "decide");
+  assert.equal(again.length, 1);
+  assert.equal(again[0].force, true);
+  assert.equal(again[0].onlyAt, HEAD, "queued again pinned to the same head");
+  assert.equal(approvals(m.calls).length, 0, "nothing approved while reopens keep arriving");
+});
+
 test("a notice-only decision overtaken by a reopen before approving is queued again as notice-only", async () => {
   // Nothing open, the head reviewed: it goes on as an ordinary decision, and
   // a reopen between the snapshot and the approval queues it again, flag kept.

@@ -133,8 +133,31 @@ const BEARER = /\b(Bearer\s{1,5})[A-Za-z0-9._~+/-]{20,}=*/gi;
 const BASIC_HEADER = /(\bAuthorization["'`]?\s{0,5}[:=,]\s{0,5}["'`]?Basic\s{1,5})[A-Za-z0-9+/_-]{8,}={0,2}/gi;
 
 /** The text with the common forms of a credential blanked out (a safety net, not a guarantee). */
-export function redact(text) {
-  let t = String(text ?? "");
+// A JSON Web Key's private members (RFC 7518: d, p, q, dp, dq, qi for RSA
+// and EC, k for a symmetric key) are base64url, which neither the key-line
+// rules nor ASSIGNED catch. Any of those names given a base64 value is
+// blanked, in JSON, escaped JSON, YAML, JS or Python (quoted or bare, ":" or
+// "="): 32 characters or more anywhere, 16 or more when the text also names
+// a key type (kty), so "d": "2026-12-06" stays. One pass, no nested
+// quantifiers, and only spaces and tabs between the parts: linear on any
+// input.
+const JWK_KTY = /["']?\bkty["']?[ \t]*[:=]/i;
+const jwkMember = (min) => new RegExp(`(^|[^A-Za-z0-9_])((?:\\\\)?["']?)(d|p|q|dp|dq|qi|k)\\2([ \\t]*[:=][ \\t]*)((?:\\\\)?["']?)[A-Za-z0-9_+/-]{${min},}={0,2}`, "g");
+const JWK_LONG = jwkMember(32);
+const JWK_SHORT = jwkMember(16);
+// Without kty in view, a value counts as key material only if it mixes upper
+// case, lower case and digits, as random base64 does and code rarely does
+// (computeDistanceBetweenPoints, a file path or SQL keep their text).
+const keyLike = (v) => /[A-Z]/.test(v) && /[a-z]/.test(v) && /\d/.test(v);
+const redactJwk = (text, jwk = false) => (jwk || JWK_KTY.test(text)
+  ? text.replace(JWK_SHORT, "$1$2$3$2$4$5[redacted]")
+  : text.replace(JWK_LONG, (m, a, q, name, sep, vq) => {
+    const v = m.slice(a.length + q.length + name.length + q.length + sep.length + vq.length);
+    return keyLike(v) ? `${a}${q}${name}${q}${sep}${vq}[redacted]` : m;
+  }));
+
+export function redact(text, { jwk = false } = {}) {
+  let t = redactJwk(String(text ?? ""), jwk);
   // A blanked block keeps its line breaks, so the line numbers shown after it stay true.
   for (const re of REDACT) t = t.replace(re, (m) => `[redacted]${"\n".repeat(m.split("\n").length - 1)}`);
   return redactUrlPasswords(redactJwts(t)
@@ -236,23 +259,28 @@ export function shieldPatch(patch) {
   const lines = String(patch ?? "").split("\n");
   const out = [];
   let inKey = false;
+  // A patch that names a JWK key type anywhere has its JWK members blanked
+  // on every line: shieldPatch reads a line at a time, and a key's members
+  // can sit in another hunk than its kty.
+  const jwk = lines.some((l) => JWK_KTY.test(l));
+  const redactLine = (text) => redact(text, { jwk });
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const hunk = HUNK.exec(line);
-    if (hunk) { inKey = false; out.push(hunk[1] + redact(hunk[2])); continue; }
+    if (hunk) { inKey = false; out.push(hunk[1] + redactLine(hunk[2])); continue; }
     if (line.startsWith("\\")) { out.push(line); continue; }
     const prefix = /^[-+ ]/.test(line) ? line[0] : "";
     const body = prefix ? line.slice(1) : line;
-    if (KEY_END.test(body)) { inKey = false; out.push(prefix + redact(body)); continue; }
+    if (KEY_END.test(body)) { inKey = false; out.push(prefix + redactLine(body)); continue; }
     if (KEY_BEGIN.test(body)) {
       for (let j = i + 1; j < lines.length && !HUNK.test(lines[j]); j++) {
         if (KEY_END.test(lines[j])) { inKey = true; break; }
       }
-      out.push(prefix + redact(body));
+      out.push(prefix + redactLine(body));
       continue;
     }
     const isKey = ENCODED_PEM.test(body) || keyBodyLine(body) || longKeyRun(body) || (inKey && shortKeyLine(body));
-    out.push(prefix + (isKey ? "[redacted]" : redact(body)));
+    out.push(prefix + (isKey ? "[redacted]" : redactLine(body)));
   }
   return out.join("\n");
 }

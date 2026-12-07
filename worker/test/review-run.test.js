@@ -492,6 +492,33 @@ test("a commit already reviewed at 100% is not reviewed again, and its status is
   assert.match(again.github.statuses[0].description, /already reviewed at 100%/);
 });
 
+test("a run given up after posting does not leave its commit marked done: the next review runs in full", async () => {
+  const s = setup();
+  s.github.ownThreads = async () => { throw new Error("GitHub 502"); };
+  await runAll(s);
+  assert.equal(s.done.at(-1).gaveUp, true);
+  assert.equal(s.github.statuses.at(-1).state, "error");
+  assert.match(s.github.statuses.at(-1).description, /threads step kept failing\. Comment "review" to run it again/);
+  assert.equal([...s.env.LEDGER.map.keys()].some((k) => k.startsWith("donefull:")), false, "the done mark is gone");
+  // The next review of the same commit is not taken as a duplicate.
+  const again = setup();
+  again.env.LEDGER.map = s.env.LEDGER.map;
+  again.ctx.env.LEDGER = s.env.LEDGER;
+  await runAll(again);
+  assert.equal(again.done.at(-1).gaveUp, false);
+  assert.doesNotMatch(again.github.statuses.at(-1).description, /already reviewed at 100%/);
+  assert.equal(again.github.statuses.at(-1).state, "success");
+});
+
+test("a run given up still ends, with its status, when removing the done mark fails", async () => {
+  const s = setup();
+  s.github.ownThreads = async () => { throw new Error("GitHub 502"); };
+  s.env.LEDGER.delete = async () => { throw new Error("KV 500"); };
+  await runAll(s);
+  assert.equal(s.done.at(-1).gaveUp, true, "the run ended");
+  assert.equal(s.github.statuses.at(-1).state, "error");
+});
+
 test("files GitHub sent without a patch are fetched only while they fit the pull request's limit", async () => {
   const big = (i) => Array.from({ length: 2000 }, (_, k) => `const big${i}_${k} = ${k};`).join("\n");
   const files = Array.from({ length: 6 }, (_, i) => file(`data/big${i}.js`, undefined, { sha: String(i + 1).repeat(40) }));
@@ -754,6 +781,48 @@ test("earlier threads: fixed ones get CodeRabbit's note and are resolved; untouc
   assert.match(s.github.summaries[0].body, /Earlier findings: 2 earlier findings addressed and resolved; 3 still open\./);
 });
 
+test("earlier threads: a thread GitHub refuses to resolve (its file deleted) never stops the review", async () => {
+  // As on tankster-skills#3: the App's thread on a file the pull request deleted.
+  const threads = [ownThread({ id: "PRRT_d", findingId: "dddd4444", commentId: 74, path: "worker/src/gone.js", body: "**Minor (bug): d**\n<sub>Potential issue · finding `dddd4444`</sub>\n\nd" })];
+  const since = () => ({ status: "ahead", files: [{ filename: "worker/src/gone.js", status: "removed" }] });
+  const s = setup({ github: threadsGithub({ files: SMALL, threads, since }), models: judging({}), env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+  let tries = 0;
+  s.github.resolveThread = async () => { tries++; throw new Error("GitHub GraphQL failed: Resource not accessible by integration (at resolveReviewThread)"); };
+  await runAll(s);
+  assert.equal(tries, 1, "a refusal is not retried");
+  assert.equal(s.github.statuses.at(-1).state, "success", "the review finishes");
+  assert.match(s.github.edits.find((e) => e.id === 74).body, /Addressed in commit/, "the note still goes on");
+  assert.match(s.github.summaries.at(-1).body, /1 addressed thread could not be resolved \(GitHub refused the reviewer\)\. It is marked addressed and stays open/);
+});
+
+test("earlier threads: a transient resolve failure is retried, and a lasting one is left open without failing the review", async () => {
+  const threads = [ownThread({ id: "PRRT_d", findingId: "dddd4444", commentId: 74, path: "worker/src/gone.js", body: "**Minor (bug): d**\n<sub>Potential issue · finding `dddd4444`</sub>\n\nd" })];
+  const since = () => ({ status: "ahead", files: [{ filename: "worker/src/gone.js", status: "removed" }] });
+  const once = setup({ github: threadsGithub({ files: SMALL, threads, since }), models: judging({}), env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+  const real = once.github.resolveThread.bind(once.github);
+  let first = true;
+  once.github.resolveThread = async (r, id) => { if (first) { first = false; throw new Error("GitHub 502"); } return real(r, id); };
+  await runAll(once);
+  assert.deepEqual(once.github.resolved, ["PRRT_d"]);
+  assert.equal(once.github.statuses.at(-1).state, "success");
+  const always = setup({ github: threadsGithub({ files: SMALL, threads, since }), models: judging({}), env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+  always.github.resolveThread = async () => { throw new Error("GitHub 502"); };
+  await runAll(always);
+  assert.equal(always.github.statuses.at(-1).state, "success");
+  assert.match(always.github.summaries.at(-1).body, /could not be resolved \(GitHub kept failing\)/);
+});
+
+test("earlier threads: an outage across several threads never stops the review", async () => {
+  const mk = (n) => ownThread({ id: `PRRT_${n}`, findingId: `${n}${n}${n}${n}4444`, commentId: 70 + n, path: `worker/src/gone${n}.js`, body: `**Minor (bug): ${n}**\n<sub>Potential issue · finding \`${n}${n}${n}${n}4444\`</sub>\n\n${n}` });
+  const threads = [1, 2, 3, 4].map(mk);
+  const since = () => ({ status: "ahead", files: [1, 2, 3, 4].map((n) => ({ filename: `worker/src/gone${n}.js`, status: "removed" })) });
+  const s = setup({ github: threadsGithub({ files: SMALL, threads, since }), models: judging({}), env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+  s.github.resolveThread = async () => { throw new Error("GitHub 502"); };
+  await runAll(s);
+  assert.equal(s.github.statuses.at(-1).state, "success");
+  assert.match(s.github.summaries.at(-1).body, /4 addressed threads could not be resolved \(GitHub kept failing\)\. They are marked addressed and stay open/);
+});
+
 test("earlier threads: no secret reaches the model that judges them, and a thread on a secrets file is left to a person", async () => {
   const KEY = "sk-live-0123456789abcdefghijKLMN";
   const threads = [
@@ -827,6 +896,77 @@ test("findings with no thread (outside the diff) are kept as open findings, and 
     : { status: "diverged", merge_base_commit: { sha: MERGE_BASE }, files: [] });
   await runAll(later);
   assert.deepEqual(await listOpenFindings(later.storage), []);
+});
+
+test("a full review closes body findings on files the pull request no longer changes, and keeps the rest", async () => {
+  // A merge from main once brought package.json into the diff; it has left.
+  const NEXT = "f".repeat(40);
+  const gone = { id: "a4a42e5f", path: "package.json", line: 26, text: "revert zod", sha: HEAD, severe: true };
+  const kept = { id: "b5b5b5b5", path: "worker/src/m3.js", line: 3, text: "still here", sha: HEAD, severe: true };
+  const s = setup({ github: threadsGithub({ files: SMALL, pr: { head: { sha: NEXT }, changed_files: SMALL.length } }), models: fakeModels({ flag: "nothing-here.js" }), job: { full: true } });
+  await keepOpenFindings(s.storage, [gone, kept]);
+  const plain = s.github.compare.bind(s.github);
+  // Since the findings' commit, a straight line of commits that touched neither file.
+  s.github.compare = async (r, base, head) => (base === HEAD ? { status: "ahead", files: [] } : plain(r, base, head));
+  await runAll(s);
+  const open = await listOpenFindings(s.storage);
+  assert.deepEqual(open.map((f) => f.path), ["worker/src/m3.js"], "only the finding on a file still in the PR stays");
+  assert.match(s.github.summaries.at(-1).body, /1 finding on files this pull request no longer changes closed/);
+});
+
+test("a body finding on a file renamed since it was raised is judged where the file went, not closed", async () => {
+  // a.js in the base, b.js when flagged, c.js now: the PR's list names a.js and c.js only.
+  const NEXT = "f".repeat(40);
+  const files = [{ filename: "c.js", previous_filename: "a.js", status: "renamed", additions: 1, deletions: 1, patch: "@@ -1,3 +1,3 @@\n a\n-b\n+c\n d" }];
+  const moved = { id: "c6c6c6c6", path: "b.js", line: 2, text: "bug still here", sha: HEAD, severe: true };
+  const key = "c6c6c6c6@b.js:2";
+  const models = judging({ [`b:${key}`]: "open" });
+  const s = setup({ github: threadsGithub({ files, pr: { head: { sha: NEXT }, changed_files: 1 } }), models, job: { full: true }, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+  await keepOpenFindings(s.storage, [moved]);
+  const plain = s.github.compare.bind(s.github);
+  // Since the finding: renamed b.js -> c.js, and the flagged line edited.
+  s.github.compare = async (r, base, head) => (base === HEAD
+    ? { status: "ahead", files: [{ filename: "c.js", previous_filename: "b.js", status: "renamed", patch: "@@ -1,3 +1,3 @@\n a\n-b\n+b2\n d" }] }
+    : plain(r, base, head));
+  await runAll(s);
+  assert.ok(models.judged.flat().some((x) => x.id === `b:${key}`), "the finding reached the judge");
+  assert.deepEqual((await listOpenFindings(s.storage)).map((f) => f.path), ["b.js"], "still open: the judge did not say fixed");
+  assert.doesNotMatch(s.github.summaries.at(-1).body, /no longer changes closed/);
+});
+
+test("outside the PR's files: a finding on a file removed since is closed, one after a force-push stays open, one on a base name the PR renamed is not outside", async () => {
+  const NEXT = "f".repeat(40);
+  const run = async (compare, finding, files = SMALL) => {
+    const s = setup({ github: threadsGithub({ files, pr: { head: { sha: NEXT }, changed_files: files.length } }), models: fakeModels({ flag: "nothing-here.js" }), job: { full: true } });
+    await keepOpenFindings(s.storage, [finding]);
+    const plain = s.github.compare.bind(s.github);
+    s.github.compare = async (r, base, head) => (base === HEAD ? compare : plain(r, base, head));
+    await runAll(s);
+    return (await listOpenFindings(s.storage)).map((f) => f.path);
+  };
+  const pkg = { id: "a4a42e5f", path: "package.json", line: 26, text: "revert zod", sha: HEAD, severe: true };
+  assert.deepEqual(await run({ status: "ahead", files: [{ filename: "package.json", status: "removed" }] }, pkg), [], "removed since: closed");
+  assert.deepEqual(await run({ status: "diverged", files: [] }, pkg), ["package.json"], "force-pushed: left for a person");
+  // The PR renames old.js to m3.js: a finding on old.js is on this PR's file, judged as usual (untouched: open).
+  const renamed = [{ ...SMALL[0], previous_filename: "worker/src/old.js", status: "renamed" }, SMALL[1]];
+  const old = { id: "d7d7d7d7", path: "worker/src/old.js", line: 3, text: "x", sha: HEAD, severe: true };
+  assert.deepEqual(await run({ status: "ahead", files: [] }, old, renamed), ["worker/src/old.js"], "a base name of a renamed file is in the PR");
+});
+
+test("an incremental review, or a file list cut short, closes no body finding for a file it did not see", async () => {
+  const NEXT = "f".repeat(40);
+  const gone = { id: "a4a42e5f", path: "package.json", line: 26, text: "revert zod", sha: HEAD, severe: true };
+  // Incremental: the comparison lists only the new commits' files.
+  const inc = setup({ github: threadsGithub({ files: SMALL, pr: { head: { sha: NEXT }, changed_files: SMALL.length } }), models: fakeModels({ flag: "nothing-here.js" }), job: { since: HEAD } });
+  inc.github.compare = async () => ({ status: "ahead", files: SMALL.slice(0, 1) });
+  await keepOpenFindings(inc.storage, [gone]);
+  await runAll(inc);
+  assert.deepEqual((await listOpenFindings(inc.storage)).map((f) => f.path), ["package.json"]);
+  // Full, but GitHub says the PR changes more files than were listed.
+  const cut = setup({ github: threadsGithub({ files: SMALL, pr: { head: { sha: NEXT }, changed_files: SMALL.length + 5 } }), models: fakeModels({ flag: "nothing-here.js" }), job: { full: true } });
+  await keepOpenFindings(cut.storage, [gone]);
+  await runAll(cut);
+  assert.deepEqual((await listOpenFindings(cut.storage)).map((f) => f.path), ["package.json"]);
 });
 
 test("findings GitHub would not place inline (its 422 fallback) are kept as open findings, with those off the diff", async () => {

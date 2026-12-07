@@ -226,3 +226,79 @@ test("runBench prepares files through benchPrepare, so the visibility test cover
   assert.match(body, /const prepared = benchPrepare\(input\.files, cfg\);/);
   assert.doesNotMatch(body, /prepareFiles\(/, "no second way of preparing files inside runBench");
 });
+
+test("stageLosses: a real bug the drafter found is counted where it was lost, with the checker's reason", async () => {
+  const { stageLosses, totals, summarise } = await import("../src/bench-suite.js");
+  const defects = [{ path: "a.js", from: 10, to: 10 }, { path: "a.js", from: 40, to: 40 }, { path: "b.js", from: 5, to: 5 }, { path: "c.js", from: 1, to: 1 }];
+  const body = {
+    shown: [{ path: "a.js", line: 10 }],
+    hidden: [{ path: "a.js", line: 40, status: "refuted", reason: "the null check upstream covers it" }],
+    dropped: [{ path: "b.js", line: 5 }],
+  };
+  const l = stageLosses(defects, body);
+  assert.deepEqual({ d: l.draftedFound, g: l.lostGrounding, c: l.lostChecker }, { d: 3, g: 1, c: 1 });
+  assert.equal(l.refusedReal.length, 1);
+  assert.match(l.refusedReal[0].reason, /null check/);
+  // A refusal of a bug another shown finding already caught is not a loss.
+  assert.equal(stageLosses(defects, { shown: [{ path: "a.js", line: 10 }], hidden: [{ path: "a.js", line: 11, reason: "x" }] }).refusedReal, undefined);
+  const r = { id: "k1", rep: 0, split: "tune", ok: true, defects: 4, found: 1, shown: 1, tp: 1, fp: 0, ...l };
+  const t = totals([r]);
+  assert.deepEqual([t.draftedFound, t.lostGrounding, t.lostChecker], [3, 1, 1]);
+  const s = summarise([r], 1, 1);
+  assert.equal(s.splits.tune.lostChecker, 1);
+  assert.equal(s.refusedReal[0].case, "k1");
+});
+
+test("the checker's refusals stay out of the public /healthz", async () => {
+  const store = new Map();
+  const e = { LEDGER: { async get(k) { return store.get(k) ?? null; }, async put(k, v) { store.set(k, v); }, async delete(k) { store.delete(k); } } };
+  await e.LEDGER.put("bench:last", JSON.stringify({ id: "r9", at: "x", recall: 0.5, lostChecker: 2, refusedReal: [{ case: "k1", path: "src/secret.js", line: 3, reason: "the checker said so" }], splits: { tune: { lostChecker: 2 } } }));
+  const h = await lastBench(e);
+  assert.ok(h, "the summary is read");
+  assert.equal(h.lostChecker, 2, "counts are shown");
+  assert.ok(!JSON.stringify(h).includes("secret.js") && !JSON.stringify(h).includes("checker said"), "paths and reasons are not");
+});
+
+test("through benchTick: a real bug the evidence check drops is counted as lost there", async () => {
+  // The drafter points at the defect's line, but quotes code that is not in the change.
+  const bad = { ...finding(3), evidence: "this text appears nowhere in the patch" };
+  const out = await run(env(aiWith([bad])), '{"id":"r1","verify":false}', suite(1));
+  assert.equal(out.summary.found, 0);
+  assert.equal(out.summary.draftedFound, 1, "the drafter did find it");
+  assert.equal(out.summary.lostGrounding, 1, "the evidence check dropped it");
+  assert.equal(out.summary.lostChecker, 0, "the checker was off");
+  const kept = await run(env(aiWith([finding(3)])), '{"id":"r1","verify":false}', suite(1));
+  assert.deepEqual([kept.summary.found, kept.summary.draftedFound, kept.summary.lostGrounding], [1, 1, 0]);
+});
+
+test("through benchTick with the checker on: a real bug it refutes is counted as lost to the checker, with its reason", async () => {
+  const refute = async (url, init) => {
+    const text = JSON.parse(init.body).messages[0].content;
+    const ids = [...text.matchAll(/"id":\s*"([^"]+)"/g)].map((m) => m[1]);
+    const verdicts = ids.map((id) => ({ id, verdict: "refuted", severity: "major", suggestion_ok: true, prompt_ok: true, reason: "the caller already guards the divisor" }));
+    return { ok: true, status: 200, headers: { get: () => null }, async json() { return { content: [{ type: "text", text: JSON.stringify({ verdicts }) }], stop_reason: "end_turn", usage: { input_tokens: 4000, output_tokens: 100 } }; } };
+  };
+  const e = env(aiWith([finding(3)]), { VERIFY: undefined, ANTHROPIC_API_KEY: "sk", VERIFY_CHAIN: "anthropic:claude-haiku-5-5" });
+  const out = await benchTick(e, { effects: repoFiles('{"id":"r1"}', suite(1)), now: () => NOW, sleep: (ms) => (ms >= 60_000 ? new Promise(() => {}) : Promise.resolve()), fetch: refute });
+  assert.ok(out.summary, JSON.stringify(out));
+  assert.equal(out.summary.found, 0);
+  assert.deepEqual([out.summary.draftedFound, out.summary.lostGrounding, out.summary.lostChecker], [1, 0, 1]);
+  assert.match(out.summary.refusedReal[0].reason, /guards the divisor/);
+  assert.equal(out.summary.refusedReal[0].case, "c0");
+});
+
+test("through benchTick: a major real bug the first checker confirms and the second refutes keeps the second checker's reason", async () => {
+  const split = async (url, init) => {
+    const req = JSON.parse(init.body);
+    const text = req.messages[0].content;
+    const ids = [...text.matchAll(/"id":\s*"([^"]+)"/g)].map((m) => m[1]);
+    const second = String(req.model).includes("opus");
+    const verdicts = ids.map((id) => ({ id, verdict: second ? "refuted" : "confirmed", severity: "major", suggestion_ok: true, prompt_ok: true, reason: second ? "the loop never reaches zero" : "real" }));
+    return { ok: true, status: 200, headers: { get: () => null }, async json() { return { content: [{ type: "text", text: JSON.stringify({ verdicts }) }], stop_reason: "end_turn", usage: { input_tokens: 4000, output_tokens: 100 } }; } };
+  };
+  const e = env(aiWith([finding(3)]), { VERIFY: undefined, ANTHROPIC_API_KEY: "sk", VERIFY_CHAIN: "anthropic:claude-haiku-5-5", ESCALATE_CHAIN: "anthropic:claude-opus-5-5" });
+  const out = await benchTick(e, { effects: repoFiles('{"id":"r1"}', suite(1)), now: () => NOW, sleep: (ms) => (ms >= 60_000 ? new Promise(() => {}) : Promise.resolve()), fetch: split });
+  assert.ok(out.summary, JSON.stringify(out));
+  assert.equal(out.summary.lostChecker, 1);
+  assert.match(out.summary.refusedReal[0].reason, /refuted it: the loop never reaches zero/);
+});
