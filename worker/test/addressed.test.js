@@ -19,9 +19,9 @@ const SINCE = [
   " more();",
 ].join("\n");
 
-test("the judge is told that removing a file whose code moved is not a fix", () => {
+test("the judge is told that removing a file whose code may have moved is not a fix", () => {
   const { system } = addressedPrompt({ tag: "t1", items: [] });
-  assert.match(system, /removing the old file is not a fix\. Judge the moved code/);
+  assert.match(system, /removing the old file is not a fix\. fixed only if the problem is in none of them/);
 });
 
 test("the finding id is read from our own comment's label line only", () => {

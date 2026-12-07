@@ -144,40 +144,36 @@ const COMMITS_SHOWN = 20;
 const APPLIES_PER_STEP = 10;
 const JUDGE_CHARS = 50_000;
 // A moved file's new patch shown whole to the judge: past this, a person decides.
-const MOVED_PATCH_CHARS = 12_000;
-// Where a removed file's code went, when GitHub listed it as removed. A wrong
-// "gone" closes a still-real finding as fixed; a wrong "moved" only sends it
-// to the judge, and it stays open if the judge cannot settle it. So "gone"
-// needs proof: none of its meaningful lines (8 characters or more, whitespace
-// collapsed) appears anywhere the comparison adds lines, and every changed
-// text file was shown. Any one line found is a move (a flagged function moved
-// out of a large deleted file is one), to every file holding any, most first.
-// Shared lines (a licence header) can make a deleted file look moved: that
-// fails safe, to the judge.
+const MOVED_PATCH_CHARS = 30_000;
+// Where a removed file's code may have gone, when GitHub listed it as
+// removed. A wrong "gone" closes a still-real finding as fixed, and no line
+// match can prove code gone (a formatter run, renamed variables or a JS-to-TS
+// move change every line). So "gone" needs the one proof there is: nothing
+// else in the comparison adds any text. Otherwise every file that adds text is
+// where it may have gone, all of them sent to the judge (those holding its
+// lines first, most first); the caller leaves it open for a person when they
+// are too long to show whole.
 // Returns the files, null when gone, undefined when it cannot be told (the
 // removed file's patch not sent, a changed text file without its patch, or a
-// comparison cut at 300 files: what was not shown may hold it).
+// comparison cut at 300 files).
 export function movedTo(removed, files) {
   const norm = (l) => l.slice(1).replace(/\s+/g, " ").trim();
   // GitHub's per-file patch has no file headers: every - or + line is content.
   const linesOf = (patch, sign) => new Set(String(patch).split("\n").filter((l) => l.startsWith(sign)).map(norm).filter((l) => l.length >= 8));
   const others = files.filter((y) => y !== removed && y.status !== "removed");
   // A file sent without its patch hides nothing when it adds no lines (a binary file, a pure rename).
-  const unknown = files.length >= 300 || others.some((y) => typeof y.patch !== "string" && Number(y.additions) > 0);
-  if (unknown) return undefined;
-  if (typeof removed.patch !== "string") return others.some((y) => typeof y.patch === "string") ? undefined : null;
+  if (files.length >= 300 || others.some((y) => typeof y.patch !== "string" && Number(y.additions) > 0)) return undefined;
+  const adds = others.filter((y) => typeof y.patch === "string" && y.patch.split("\n").some((l) => l.startsWith("+") && l.slice(1).trim()));
+  if (!adds.length) return null;
+  if (typeof removed.patch !== "string") return undefined;
   const gone = linesOf(removed.patch, "-");
-  // Nothing meaningful to have moved (only braces and short lines): gone.
-  if (!gone.size) return null;
-  const hits = new Map();
-  for (const y of others) {
-    if (typeof y.patch !== "string") continue;
+  const hits = new Map(adds.map((y) => {
     const there = linesOf(y.patch, "+");
     let n = 0;
     for (const l of gone) if (there.has(l)) n++;
-    if (n) hits.set(y, n);
-  }
-  return hits.size ? [...hits.entries()].sort((a, b) => b[1] - a[1]).map(([y]) => y) : null;
+    return [y, n];
+  }));
+  return [...hits.entries()].sort((a, b) => b[1] - a[1] || a[0].patch.length - b[0].patch.length).map(([y]) => y);
 }
 // A commit reviewed at full coverage. Not the single-prompt paths' done: key.
 // The base branch is part of the mark: a retarget leaves the head the same but
@@ -1367,7 +1363,7 @@ async function stageThreads(ctx, run, save) {
           if (!to) { x.state = x.kind === "peer" ? "open" : "fixed"; continue; }
           // A secrets file, where it was or where it went, is never shown to a model.
           if (isSecretPath(x.path) || to.some((y) => isSecretPath(y.filename))) { x.state = "open"; continue; }
-          const text = to.map((y) => `=== its code moved to: ${y.filename} ===\n${shieldPatch(y.patch)}`).join("\n");
+          const text = to.map((y) => `=== its code may be in: ${y.filename} ===\n${shieldPatch(y.patch)}`).join("\n");
           if (text.length > MOVED_PATCH_CHARS) { x.state = "open"; continue; }
           x.near = text;
           x.movedTo = to.map((y) => y.filename);
@@ -1400,7 +1396,7 @@ async function stageThreads(ctx, run, save) {
       chars += size;
     }
     const out = await judgeAddressed({
-      items: batch.map((x) => ({ id: x.id, path: x.movedTo ? `${x.path} (removed; its code moved to ${x.movedTo.join(", ")})` : x.path, finding: x.body, original: shieldPatch(x.original), since: shieldPatch(x.near), severe: x.severe })),
+      items: batch.map((x) => ({ id: x.id, path: x.movedTo ? `${x.path} (removed; its code may be in ${x.movedTo.join(", ")})` : x.path, finding: x.body, original: shieldPatch(x.original), since: shieldPatch(x.near), severe: x.severe })),
       env: ctx.env, cfg: ctx.cfg, deps: ctx.deps,
     });
     run.spend.neurons += out.neurons ?? 0;
