@@ -1452,6 +1452,9 @@ export class PrState {
     // new one is queued. Every reopen bumps reopenSeq together with its mark
     // and the lost acceptance; a snapshot taken across a bump is taken again.
     let open, inBody, decision, seqAtSnapshot, settled = false;
+    // The App's threads found addressed but left open on GitHub (it cannot
+    // resolve them without Contents: write): said in the notice.
+    let leftWaiting = 0;
     // Resolver checks stopped at the first outsider: open is a lower bound.
     let atLeast = false;
     // Out of requests before the snapshot was whole: held, and taken again at
@@ -1568,6 +1571,7 @@ export class PrState {
       const accepted = await acceptedSet(this.ctx.storage);
       const leftOpen = await leftOpenSet(this.ctx.storage);
       const own = (await fx.ownThreads(key.repo, key.pr, slug)).filter((t) => !nitpickFinding(t.body)); // a nitpick never holds back approval (CodeRabbit's rule)
+      leftWaiting = own.filter((t) => !t.resolved && leftOpen.has(t.id)).length;
       const byOthers = [];
       for (const t of own) {
         // Unresolved but left open: a review found it fixed, or a writer
@@ -1683,7 +1687,7 @@ export class PrState {
           // Best effort: a failed summary edit must not end the batch (the
           // dismissals stand); the next batch or the final notice writes it.
           try {
-            await this.noticeApproval(fx, key, { withheld: head, open, inBody, atLeast, slug });
+            await this.noticeApproval(fx, key, { withheld: head, open, inBody, atLeast, slug, leftWaiting });
           } catch (e) {
             console.log(JSON.stringify({ svc: "ai-review", ev: "notice_failed", pr: key.pr, error: String(e?.message ?? e).slice(0, 200) }));
           }
@@ -1708,7 +1712,7 @@ export class PrState {
       // decision is queued instead: with threads open it only writes the notice.
       if (open.length || inBody.length) {
         try {
-          await this.noticeApproval(fx, key, { withheld: head, open, inBody, atLeast, slug });
+          await this.noticeApproval(fx, key, { withheld: head, open, inBody, atLeast, slug, leftWaiting });
         } catch (e) {
           console.log(JSON.stringify({ svc: "ai-review", ev: "notice_failed", pr: key.pr, error: String(e?.message ?? e).slice(0, 200) }));
           await this.queueDecide({ noticeOnly: true });
@@ -1717,7 +1721,7 @@ export class PrState {
       return undefined;
     }
     if (open.length || inBody.length) {
-      await this.noticeApproval(fx, key, { withheld: head, open, inBody, atLeast, slug });
+      await this.noticeApproval(fx, key, { withheld: head, open, inBody, atLeast, slug, leftWaiting });
       return undefined;
     }
     // Queued for the notice alone, and nothing is open: on a head still to be
@@ -1744,7 +1748,7 @@ export class PrState {
       // writer's call: kept through later ordinary decisions at this head.
       if (item.force) await this.ctx.storage.put("forcedApproval", head);
       await this.ctx.storage.delete("withdrawn");
-      await this.noticeApproval(fx, key, { approved: head });
+      await this.noticeApproval(fx, key, { approved: head, leftWaiting, slug });
       return undefined;
     }
     // A dismissal it recorded does not stand, as the latest review or in the list.
@@ -1783,7 +1787,7 @@ export class PrState {
     // one keeps it, so a dismissal still listed is never read as current.
     if (ok !== false) {
       await this.ctx.storage.delete("withdrawn");
-      await this.noticeApproval(fx, key, { approved: head });
+      await this.noticeApproval(fx, key, { approved: head, leftWaiting, slug });
     }
     console.log(JSON.stringify({ svc: "ai-review", ev: ok === false ? "approval_refused" : "approved", pr: key.pr, forced: Boolean(item.force) }));
     return undefined;
@@ -1844,7 +1848,7 @@ export class PrState {
     return undefined;
   }
 
-  async noticeApproval(fx, key, { pending, withheld, approved, untrusted, drafters = [], why = "drafter", open = [], inBody = [], atLeast = false, slug = DEFAULT_SLUG }) {
+  async noticeApproval(fx, key, { pending, withheld, approved, untrusted, drafters = [], why = "drafter", open = [], inBody = [], atLeast = false, slug = DEFAULT_SLUG, leftWaiting = 0 }) {
     if (typeof fx.upsertSummary !== "function") return;
     const base = await this.ctx.storage.get(SUMMARY_BASE);
     if (typeof base !== "string") return;
@@ -1877,6 +1881,10 @@ export class PrState {
       lines.push(`Address them and push, resolve the threads on the pull request, or post \`@${slug} approve\` as a new top-level comment to resolve them and request approval.`, "", `Commit: \`${String(withheld).slice(0, 12)}\`.`);
       notice = lines.join("\n");
     }
+    if ((approved || withheld) && leftWaiting > 0) {
+      const which = leftWaiting === 1 ? "1 of its review threads is" : `${leftWaiting} of its review threads are`;
+      notice += `\n\n${which} addressed (or vouched for) but still open: GitHub does not let the reviewer resolve threads without the Contents: write permission. Resolve ${leftWaiting === 1 ? "it" : "them"} by hand; ${leftWaiting === 1 ? "it does" : "they do"} not hold back approval.`;
+    }
     if ((await this.ctx.storage.get(SUMMARY_NOTICE)) === notice) return;
     const id = await fx.upsertSummary(key.repo, key.pr, (await this.ctx.storage.get(SUMMARY_KEY)) ?? null, withNotice(base, notice));
     if (Number.isSafeInteger(id)) await this.ctx.storage.put(SUMMARY_KEY, id);
@@ -1900,7 +1908,8 @@ export class PrState {
       // Refused (the App cannot resolve threads without Contents: write): the
       // writer still vouched for it, so it is accepted below, and stays open
       // on GitHub for a person to resolve.
-      const r = t.resolved || (await resolveOrRefused(fx, key.repo, t.id));
+      // Already left open (a retry of this command): not asked again.
+      const r = t.resolved || ((await leftOpenSet(this.ctx.storage)).has(t.id) ? REFUSED : await resolveOrRefused(fx, key.repo, t.id));
       if (!r) throw new Error("the thread could not be resolved");
       // Read again: a reopen can land during GitHub's call.
       if (!((await reopenMark(this.ctx.storage, t.id)) > (Number.isInteger(item.seq) ? item.seq : Infinity))) await (r === REFUSED ? leaveOpen : acceptThreads)(this.ctx.storage, [t.id]);

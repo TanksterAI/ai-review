@@ -1346,6 +1346,9 @@ async function stageThreads(ctx, run, save) {
         await leaveOpen(ctx.storage, [x.threadId]);
         th.refused = (th.refused ?? 0) + 1;
         x.state = "resolved";
+        // Kept now: a later thread's failure retries the step, and this one
+        // must not be edited or asked again.
+        await ctx.storage.put(threadsKey(run.id), th);
         continue;
       }
     } else if (x.kind === "peer") {
