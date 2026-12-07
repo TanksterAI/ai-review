@@ -22,15 +22,19 @@ test("through benchTick: a request with refute puts the refutation pass in the d
     return { ai, seen };
   };
   const on = recording();
-  const outOn = await run(env(on.ai), '{"id":"r8","verify":false,"refute":true}', suite(1));
+  const eOn = env(on.ai);
+  const outOn = await run(eOn, '{"id":"r8","verify":false,"refute":true}', suite(1));
   assert.ok(on.seen.length > 0, "the drafter was called");
   assert.ok(on.seen.every((p) => p.includes("try to defeat it")), "every draft prompt has the refutation pass");
   assert.equal(outOn.summary.refute, true);
+  assert.equal((await lastBench(eOn)).refute, true, "and on /healthz");
   const off = recording();
-  const outOff = await run(env(off.ai), '{"id":"r9","verify":false}', suite(1));
+  const eOff = env(off.ai);
+  const outOff = await run(eOff, '{"id":"r9","verify":false}', suite(1));
   assert.ok(off.seen.length > 0);
   assert.ok(off.seen.every((p) => !p.includes("try to defeat it")));
   assert.equal(outOff.summary.refute, undefined);
+  assert.equal((await lastBench(eOff)).refute, undefined);
 });
 
 test("parseRequest: refute is a boolean, kept only when true; anything else refuses the request", () => {
