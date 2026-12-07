@@ -235,6 +235,34 @@ test("blips that outlast the stall allowance wait for the quota reset rather tha
   assert.notEqual(s.done.at(-1)?.gaveUp, true, "not given up");
 });
 
+test("a lasting blip beside a per-minute quota does not restart the retry ramp at every reset", async () => {
+  // One drafter 503s for hours; the other is held by a per-minute 429 that resets each minute.
+  let calls = 0;
+  const models = fakeModels({
+    gemini: {
+      "gemini-3.5-flash-lite": () => { calls++; return reply(503, { error: { code: 503, status: "UNAVAILABLE", message: "overloaded" } }); },
+      "gemma-4-31b-it": () => reply(429, { error: { details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "60s" }] } }),
+    },
+    anthropic: (body, asked) => {
+      if (body.output_config?.format) return reply(200, { content: [{ type: "text", text: JSON.stringify({ verdicts: asked.map((f) => ({ id: f.id, verdict: "confirmed", severity: f.severity, suggestion_ok: false, prompt_ok: false, reason: "r" })) }) }], stop_reason: "end_turn", usage: { input_tokens: 10, output_tokens: 10 } });
+      return reply(402, { error: { type: "billing_error", message: "Your credit balance is too low" } });
+    },
+  });
+  const s = setup({ models });
+  const start = s.getNow();
+  await startRun(s.storage, s.job, start);
+  let at = null;
+  for (let i = 0; i < 5000; i++) {
+    at = await stepRun(s.ctx, s.job.id);
+    if (at === null || at - start > 6 * 60 * 60_000) break;
+    if (at > s.getNow()) s.setNow(at);
+  }
+  // Once the allowance is spent each batch waits for each reset: one try a
+  // minute per batch (5 here), not a fresh ramp after every reset (about 3,100).
+  assert.ok(calls <= 6 * 60 * 5 + 100, `six hours of tries: ${calls}`);
+  assert.notEqual(s.done.at(-1)?.gaveUp, true, "not given up");
+});
+
 test("only when every drafter is out does a batch wait, and the status says so; it finishes after the reset", async () => {
   let out = true;
   const models = fakeModels({

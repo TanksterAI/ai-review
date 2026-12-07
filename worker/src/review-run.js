@@ -926,7 +926,13 @@ async function stageDraft(ctx, run, save) {
           b.stalls = 0;
           if ((b.draftTries = (b.draftTries ?? 0) + 1) >= MAX_TRIES) { b.status = "failed"; b.reason = d.outcomes.at(-1)?.reason ?? "no model could review it"; }
         }
-      } else if (wait) { b.waitUntil = wait; b.stallWait = false; b.stalls = 0; }
+      } else if (wait) {
+        b.waitUntil = wait;
+        b.stallWait = false;
+        // A blip still going keeps its count: resetting it here would restart
+        // the retry ramp at every per-minute quota reset.
+        if (!blip) b.stalls = 0;
+      }
       else if ((b.draftTries = (b.draftTries ?? 0) + 1) >= MAX_TRIES) { b.status = "failed"; b.reason = d.outcomes.at(-1)?.reason ?? "no model could review it"; }
     }
     await ctx.storage.put(batchKey(run.id, i), b);
