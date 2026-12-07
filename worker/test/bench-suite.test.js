@@ -270,3 +270,19 @@ test("through benchTick: a real bug the evidence check drops is counted as lost 
   const kept = await run(env(aiWith([finding(3)])), '{"id":"r1","verify":false}', suite(1));
   assert.deepEqual([kept.summary.found, kept.summary.draftedFound, kept.summary.lostGrounding], [1, 1, 0]);
 });
+
+test("through benchTick with the checker on: a real bug it refutes is counted as lost to the checker, with its reason", async () => {
+  const refute = async (url, init) => {
+    const text = JSON.parse(init.body).messages[0].content;
+    const ids = [...text.matchAll(/"id":\s*"([^"]+)"/g)].map((m) => m[1]);
+    const verdicts = ids.map((id) => ({ id, verdict: "refuted", severity: "major", suggestion_ok: true, prompt_ok: true, reason: "the caller already guards the divisor" }));
+    return { ok: true, status: 200, headers: { get: () => null }, async json() { return { content: [{ type: "text", text: JSON.stringify({ verdicts }) }], stop_reason: "end_turn", usage: { input_tokens: 4000, output_tokens: 100 } }; } };
+  };
+  const e = env(aiWith([finding(3)]), { VERIFY: undefined, ANTHROPIC_API_KEY: "sk", VERIFY_CHAIN: "anthropic:claude-haiku-5-5" });
+  const out = await benchTick(e, { effects: repoFiles('{"id":"r1"}', suite(1)), now: () => NOW, sleep: (ms) => (ms >= 60_000 ? new Promise(() => {}) : Promise.resolve()), fetch: refute });
+  assert.ok(out.summary, JSON.stringify(out));
+  assert.equal(out.summary.found, 0);
+  assert.deepEqual([out.summary.draftedFound, out.summary.lostGrounding, out.summary.lostChecker], [1, 0, 1]);
+  assert.match(out.summary.refusedReal[0].reason, /guards the divisor/);
+  assert.equal(out.summary.refusedReal[0].case, "c0");
+});

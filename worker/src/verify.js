@@ -142,6 +142,10 @@ export function readVerdicts(text, ids) {
       suggestionOk: x.suggestion_ok === true,
       promptOk: x.prompt_ok === true,
     };
+    // The checker's own reason, model text from untrusted input: kept for the
+    // benchmark's private record, never posted.
+    const note = String(x.reason ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
+    if (note) v.note = note;
     const before = out.get(id);
     const same = before && before.verdict === v.verdict && before.severity === v.severity && before.suggestionOk === v.suggestionOk && before.promptOk === v.promptOk;
     out.set(id, before && !same ? UNSURE : v);
@@ -346,8 +350,9 @@ export async function verifyFindings({ classified, prepared, title = "", body = 
       if (weak) flags.weak = true;
       const said = first.found.get(f.id) ?? UNSURE;
       const base = { by: [v.id], severity: worst(f.severity, said.severity), suggestionOk: said.suggestionOk, promptOk: said.promptOk, ...(weak ? { weak: true } : {}) };
-      if (said.verdict === "refuted") verdicts.set(f.id, { ...base, status: "refuted", why: `refuted by ${modelOf(v.id)}` });
-      else if (said.verdict !== "confirmed") verdicts.set(f.id, { ...base, status: "unconfirmed", why: `${modelOf(v.id)} could not confirm it` });
+      const note = said.note ? { note: said.note } : {};
+      if (said.verdict === "refuted") verdicts.set(f.id, { ...base, ...note, status: "refuted", why: `refuted by ${modelOf(v.id)}` });
+      else if (said.verdict !== "confirmed") verdicts.set(f.id, { ...base, ...note, status: "unconfirmed", why: `${modelOf(v.id)} could not confirm it` });
       else if (SEVERE.has(f.severity) || SEVERE.has(said.severity)) severe.push({ f, v, said, weak, key: f.path && prepared.fileText?.has(f.path) ? f.path : "" });
       else verdicts.set(f.id, { ...base, status: "confirmed", why: `confirmed by ${modelOf(v.id)}` });
     }
@@ -401,7 +406,7 @@ export function applyVerdicts(classified, dropped, verdicts) {
   for (const group of ["inline", "general"]) {
     for (const f of classified[group]) {
       const v = verdicts.get(f.id) ?? { status: "unconfirmed", by: [], why: "no verdict" };
-      const base = { ...f, status: v.status, verifiedBy: v.by, weak: Boolean(v.weak), reason: v.why };
+      const base = { ...f, status: v.status, verifiedBy: v.by, weak: Boolean(v.weak), reason: v.why, ...(v.note ? { checkerNote: v.note } : {}) };
       if (v.status !== "confirmed") { hidden.push(base); continue; }
       shown[group].push({
         ...base,
