@@ -456,6 +456,15 @@ test("ownThreads never returns a partial list: past its page limit it fails", as
   assert.equal(app.log.calls.length, 20);
 });
 
+test("repoProperty: the property's value, null when unset; the read has a deadline", async () => {
+  const app = fakeApp(() => [{ property_name: "team", value: "x" }, { property_name: "sentry_status", value: "exempt" }]);
+  const fx = createEffects({}, { app });
+  assert.equal(await fx.repoProperty("TanksterAI/x", "sentry_status"), "exempt");
+  assert.equal(await fx.repoProperty("TanksterAI/x", "missing"), null);
+  assert.equal(app.log.calls[0].path, "/repos/TanksterAI/x/properties/values");
+  assert.equal(app.log.calls[0].timeoutMs, READ_TIMEOUT_MS);
+});
+
 test("the context reads (file list, file text, code search) each have a deadline, and the other reads keep none of their own", async () => {
   const app = fakeApp((m, path) => (path.includes("/git/blobs/") ? { content: btoa("hi\n"), size: 3 } : path.includes("/search/") ? { items: [] } : { tree: [] }));
   const fx = createEffects({}, { app });

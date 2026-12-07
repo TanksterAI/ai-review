@@ -56,6 +56,7 @@ test("Sentry build tooling is not an SDK; devDependencies count (Workers bundle 
   assert.equal(run(["wrangler.toml", "package.json"], { "package.json": JSON.stringify({ devDependencies: { "@sentry/cloudflare": "9" } }) }).state, "covered");
   assert.equal(run(["requirements.txt"], { "requirements.txt": "httpx\n# TODO add sentry-sdk\n" }).state, "missing");
   assert.equal(run(["requirements.txt"], { "requirements.txt": "sentry-sdk[fastapi]>=2  # errors\n" }).state, "covered");
+  assert.equal(run(["requirements.txt"], { "requirements.txt": "git+https://github.com/getsentry/sentry-python@2.0#egg=sentry-sdk\n" }).state, "covered", "a VCS requirement");
 });
 
 test("every Python and Cargo form: requirements folders, Pipfile, setup files, extras, inline tables, workspace keys", () => {

@@ -68,7 +68,7 @@ export function classify({ found, kit, texts, status, truncated = false }) {
       } else {
         // Comments are not dependencies ("# TODO add sentry-sdk").
         const code = text.split("\n").map((l) => l.replace(/(^|\s)#.*$/, "$1")).join("\n");
-        if (/(?:^|[\s"'(,\[])sentry[-_]sdk\b/im.test(code)) sdk = true;
+        if (/(?:^|[\s"'(,\[=])sentry[-_]sdk\b/im.test(code)) sdk = true;
         runtimes.add("Python");
       }
     }

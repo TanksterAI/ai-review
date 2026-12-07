@@ -1516,7 +1516,8 @@ export function conversationLineOf(c) {
 // Advisory and best-effort: a read that fails says "not checked", and never
 // stops the review or changes its status.
 async function stageSentry(ctx, run, save) {
-  if (ctx.env.SENTRY_COVERAGE !== "off" && run.headSha && run.sentry === undefined) {
+  // run.sentry and the next stage are saved together, so a retry reads again only when neither was saved.
+  if (ctx.env.SENTRY_COVERAGE !== "off" && run.headSha) {
     try {
       run.sentry = await checkCoverage(ctx.fx, run.repo.full, run.headSha);
     } catch (e) {
