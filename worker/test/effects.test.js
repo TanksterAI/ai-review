@@ -585,5 +585,8 @@ test("a GraphQL permission refusal is marked refused (final); other GraphQL erro
   assert.match(other.message, /GraphQL failed: Something went wrong/);
   assert.equal(isRefusal(other), false);
   assert.equal(isRefusal(new Error("x")), false);
+  // A refused read is not marked final: only the resolve mutation's refusal is.
+  answer.current = { errors: [{ type: "FORBIDDEN", path: ["repository"], message: "Resource not accessible by integration" }] };
+  assert.equal(isRefusal(await fx.ownThreads("TanksterAI/x", 3, "tankster-ai-review").catch((e) => e)), false);
   assert.equal(isRefusal(undefined), false);
 });

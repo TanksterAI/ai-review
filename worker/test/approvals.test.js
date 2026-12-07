@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { PrState, helpText, parseCommand } from "../src/pr-state.js";
 import { MARKER } from "../src/effects.js";
 import { doCtx, memoryStorage } from "./helpers.js";
-import { acceptThreads, acceptedSet, keepOpenFindings, listOpenFindings, reopenMark, reopenedSet } from "../src/review-run.js";
+import { acceptThreads, acceptedSet, keepOpenFindings, leaveOpen, leftOpenSet, listOpenFindings, reopenMark, reopenedSet } from "../src/review-run.js";
 
 const NOW = Date.UTC(2026, 10, 19, 21, 0, 0);
 const repo = { full: "TanksterAI/browser-relay", name: "browser-relay", ownerId: "259206056" };
@@ -1502,6 +1502,7 @@ test("resolve and approve still vouch for and approve when GitHub refuses the Ap
     await drain(m.obj);
     assert.deepEqual(m.calls.filter((c) => c[0] === "resolveThread").map((c) => c[1]), ["t1", "t2"]);
     assert.deepEqual([...(await acceptedSet(m.storage))].sort(), ["t1", "t2"]);
+    assert.deepEqual([...(await leftOpenSet(m.storage))].sort(), ["t1", "t2"]);
     assert.equal(approvals(m.calls).length, 1, cmd);
   }
   // As a reply in one thread: that thread is accepted.
@@ -1510,16 +1511,42 @@ test("resolve and approve still vouch for and approve when GitHub refuses the Ap
   await one.obj.onEvent({ delivery: "d1", ev: { kind: "command", where: "thread", repo, pr: 39, sender: { login: "rishitank", bot: false }, commentId: 999, inReplyTo: 101, text: "@tankster-ai-review resolve" } });
   await drain(one.obj);
   assert.ok((await acceptedSet(one.storage)).has("t1"));
+  assert.ok((await leftOpenSet(one.storage)).has("t1"));
 });
 
-test("an unresolved thread blocks approval unless it was accepted (found fixed, or vouched for)", async () => {
+test("approve with more refused threads than one step resolves: each is asked once, then all are vouched for and approved", async () => {
+  const threads = Array.from({ length: 45 }, (_, i) => thread(`t${i}`, false));
+  const m = await make({ threads });
+  m.fx.resolveThread = async (_r, id) => { m.calls.push(["resolveThread", id]); throw refused(); };
+  await m.obj.onEvent({ delivery: "d1", ev: { kind: "command", where: "conversation", repo, pr: 39, sender: { login: "rishitank", bot: false }, text: "@tankster-ai-review approve" } });
+  for (let i = 0; i < 20 && ((await m.storage.get("outbox")) ?? []).length; i++) {
+    m.storage.alarm = null;
+    m.setNow(NOW + (i + 1) * 5000);
+    await m.obj.alarm();
+  }
+  const asked = m.calls.filter((c) => c[0] === "resolveThread").map((c) => c[1]);
+  assert.equal(asked.length, 45);
+  assert.equal(new Set(asked).size, 45, "no thread asked twice");
+  assert.equal((await leftOpenSet(m.storage)).size, 45);
+  assert.equal(approvals(m.calls).length, 1);
+});
+
+test("an unresolved thread blocks approval unless it was left open (the App could not resolve it); an acceptance alone never does", async () => {
   const open = await make({ threads: [thread("t1", false)] });
   await decide(open);
   assert.equal(approvals(open.calls).length, 0);
-  const accepted = await make({ threads: [thread("t1", false)] });
-  await acceptThreads(accepted.storage, ["t1"]);
-  await decide(accepted);
-  assert.equal(approvals(accepted.calls).length, 1);
+  // Accepted while resolved, then reopened with the webhook lost: still open.
+  const stale = await make({ threads: [thread("t1", false)] });
+  await acceptThreads(stale.storage, ["t1"]);
+  await decide(stale);
+  assert.equal(approvals(stale.calls).length, 0);
+  const left = await make({ threads: [thread("t1", false)] });
+  await leaveOpen(left.storage, ["t1"]);
+  await decide(left);
+  assert.equal(approvals(left.calls).length, 1);
+  // A reopen (once resolved by a person) clears the mark with the acceptance.
+  await left.obj.onEvent({ delivery: "d9", ev: { kind: "thread", repo, pr: 39, threadId: "t1", action: "unresolved", sender: { login: "rishitank", bot: false } } });
+  assert.equal((await leftOpenSet(left.storage)).size, 0);
 });
 
 test("a merged pull request forgets its open findings, reopened threads and summary comment", async () => {

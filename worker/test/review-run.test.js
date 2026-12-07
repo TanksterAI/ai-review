@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { acceptThreads, DRAFT_PARALLEL, STALLS_AT_ONCE, STALLS_PER_TRY, STEP_SUBREQUESTS, stallBackoffMs, dropRun, summaryText, activeRun, keepOpenFindings, listOpenFindings, mergeResults, rotatedChain, startRun, stepRun } from "../src/review-run.js";
+import { acceptThreads, leaveOpen, DRAFT_PARALLEL, STALLS_AT_ONCE, STALLS_PER_TRY, STEP_SUBREQUESTS, stallBackoffMs, dropRun, summaryText, activeRun, keepOpenFindings, listOpenFindings, mergeResults, rotatedChain, startRun, stepRun } from "../src/review-run.js";
 import { config } from "../src/config.js";
 import { parseFindingsBlock } from "../src/review.js";
 import { askedFindings, memoryKv, memoryStorage, testSleep } from "./helpers.js";
@@ -1455,20 +1455,49 @@ test("a thread GitHub will not let the App resolve is accepted and left for a pe
   assert.equal(github.statuses.at(-1).state, "success");
   assert.match(github.edits[0].body, /\n\n✅ Addressed in commit aaaaaaa$/, "the note still goes on");
   assert.equal(await s.storage.get("accepted:PRRT_d"), true, "accepted: it no longer holds back approval");
+  assert.equal(await s.storage.get("leftopen:PRRT_d"), true, "and marked as left open on GitHub");
   assert.match(github.summaries[0].body, /Earlier findings: 1 earlier finding addressed, left for a person to resolve \(GitHub did not let the App resolve its thread\)\./);
   assert.doesNotMatch(github.summaries[0].body, /still open/);
   assert.ok(logs.some((e) => e.ev === "resolve_refused" && e.thread === "PRRT_d"));
 });
 
-test("an accepted thread the App could not resolve is not judged, edited or resolved again by a later review", async () => {
+test("a thread left open (the App could not resolve it) is not judged, edited or resolved again by a later review", async () => {
   const github = threadsGithub({ files: SMALL, threads: [ownThread()], since: () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }] }) });
   const models = judging({ "t:PRRT_a": "fixed" });
   const s = setup({ github, models, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
-  await acceptThreads(s.storage, ["PRRT_a"]);
+  await leaveOpen(s.storage, ["PRRT_a"]);
   await runAll(s);
   assert.deepEqual(models.judged, []);
   assert.deepEqual([github.edits, github.resolved], [[], []]);
   assert.match(github.summaries[0].body, /1 earlier finding addressed, left for a person to resolve/);
+});
+
+test("an acceptance alone (recorded while the thread was resolved) does not skip an unresolved thread: it is judged again", async () => {
+  const github = threadsGithub({ files: SMALL, threads: [ownThread()], since: () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }] }) });
+  const models = judging({ "t:PRRT_a": "present" });
+  const s = setup({ github, models, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+  await acceptThreads(s.storage, ["PRRT_a"]);
+  await runAll(s);
+  assert.deepEqual(models.judged.map((l) => l.map((x) => x.id)), [["t:PRRT_a"]]);
+  assert.match(github.summaries[0].body, /1 still open/);
+});
+
+test("summary counts: resolved, left open and still open in one review", async () => {
+  const body = (id) => `**Minor (bug): ${id}**\n<sub>Potential issue · finding \`${id}\`</sub>\n\n${id}`;
+  const threads = [
+    ownThread({ id: "PRRT_ok", findingId: "aaaa0001", commentId: 81, body: body("aaaa0001") }),
+    ownThread({ id: "PRRT_no", findingId: "aaaa0002", commentId: 82, body: body("aaaa0002") }),
+    ownThread({ id: "PRRT_st", findingId: "aaaa0003", commentId: 83, body: body("aaaa0003") }),
+    ownThread({ id: "PRRT_lo", findingId: "aaaa0004", commentId: 84, body: body("aaaa0004") }),
+  ];
+  const github = threadsGithub({ files: SMALL, threads, since: () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }] }) });
+  const resolve = github.resolveThread;
+  github.resolveThread = async (r, id) => { if (id === "PRRT_no") throw refusal(); return resolve(r, id); };
+  const s = setup({ github, models: judging({ "t:PRRT_ok": "fixed", "t:PRRT_no": "fixed", "t:PRRT_st": "present" }), env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+  await leaveOpen(s.storage, ["PRRT_lo"]);
+  await runAll(s);
+  assert.deepEqual(github.resolved, ["PRRT_ok"]);
+  assert.match(github.summaries[0].body, /Earlier findings: 1 earlier finding addressed and resolved; 2 earlier findings addressed, left for a person to resolve \(GitHub did not let the App resolve their threads\); 1 still open\./);
 });
 
 test("any other failure to resolve is still retried, and the thread is resolved once GitHub answers", async () => {

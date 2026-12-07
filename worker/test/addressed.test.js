@@ -244,4 +244,10 @@ test("addressedNote replaces its earlier note on a later commit instead of stack
   // Text that only looks like a note, inside the finding, is kept.
   const quoted = `${body}\n\nSays "✅ Addressed in commit abc1234" in a sentence.`;
   assert.match(addressedNote(quoted, "1111111" + "0".repeat(33)), /in a sentence\.\n\n✅ Addressed in commit 1111111$/);
+  // Edited on GitHub's web page (\r\n), and the same note again: one note, no blank runs.
+  const crlf = `${body.replace(/\n/g, "\r\n")}\r\n\r\n✅ Addressed in commits c207f9c to 4a75191`;
+  assert.equal(addressedNote(crlf, "c6f12a0" + "0".repeat(33), first), `${body}\n\n✅ Addressed in commits c207f9c to c6f12a0`);
+  const done = `${body}\n\n✅ Addressed in commits c207f9c to 4a75191\n\n✅ Addressed in commits c207f9c to c6f12a0`;
+  assert.equal(addressedNote(done, "c6f12a0" + "0".repeat(33), first), `${body}\n\n✅ Addressed in commits c207f9c to c6f12a0`);
+  assert.equal(addressedNote(addressedNote(body, "c6f12a0" + "0".repeat(33)), "c6f12a0" + "0".repeat(33)), `${body}\n\n✅ Addressed in commit c6f12a0`);
 });
