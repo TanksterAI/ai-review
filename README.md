@@ -307,6 +307,17 @@ Deploy only what is on `main`.
 
 When the Worker secret `SENTRY_DSN` is set, an uncaught failure in the request handler or in a Durable Object alarm is sent to the `ai-review` project in the `tankster-ai` Sentry organisation. This Worker reads other people's diffs, so what leaves is built by hand in `worker/src/report.js` (no SDK, no dependency): the error's name (built-in names only), a fixed label (`fetch` or `alarm`) and stack frames (function, file inside this repository, line, column). Never the message, a request, a header, a diff, a token or a repository name. At most ten events a minute per isolate, two seconds to send, and a failure to report is swallowed. With no DSN nothing is sent. Add the DSN as a Worker secret in the Cloudflare dashboard, like the other secrets. `worker/test/report.test.js` pins all of this with canaries.
 
+## Sentry coverage of reviewed repositories
+
+Each review says whether the repository it reviews reports to Sentry (issue #19), so a new repository is checked from its first pull request with nothing installed in it. The step runs after the threads and before the summary, at the reviewed commit:
+
+- **What runs:** read from the manifests in the commit's tree, at most three folders deep, leaving out `node_modules`, vendored code, fixtures and examples. `wrangler.*` is a Cloudflare Worker; a `Dockerfile` or compose file is a Docker service; `package.json` with react, next, vue, svelte or astro is a browser frontend, and with hono, express, fastify or koa a Node service; `pyproject.toml` or `requirements*.txt` is Python; `Cargo.toml` is Rust.
+- **Covered:** a `@sentry/*` dependency, `sentry-sdk` in Python, `sentry` in Cargo, or the vendored Tankster kit (`shared/observability.ts`, `tankster_observability.py`).
+- **Exempt:** the org custom property `sentry_status` set to `exempt` (it is `unclassified` when unset).
+- **Reads:** one tree, up to six manifests by blob, and the repository's properties. Nothing is stored, and nothing is shown to a model.
+
+A repository that runs something with no Sentry gets an advisory line in the summary, naming what runs and how to exempt it. Covered and exempt get one short line; a repository with nothing that runs gets none. Advisory means it never changes the status or the approval. A read that fails, a tree GitHub cut short, or a manifest it could not read or parse says "not checked": a blind spot is never reported as a gap or as a pass. `SENTRY_COVERAGE=off` turns the step off.
+
 ## Verified findings
 
 No model text reaches a review unless it has passed a deterministic grounding check and an independent model's attempt to refute it (TAN-299). That covers the comments, their suggestions and agent prompts, the body, and the findings record. Each finding passes four layers, in order:

@@ -278,6 +278,15 @@ export function createEffects(env, deps = {}) {
       return Array.isArray(out?.items) ? out.items : [];
     },
 
+    // A repository custom property's value (an org property such as
+    // sentry_status), or null when it is unset. Needs only metadata:read.
+    async repoProperty(repoFull, property) {
+      const name = nameOf(repoFull);
+      const out = await app.call("GET", `/repos/${ORG}/${name}/properties/values`, { token: await app.installationToken([name], READ_SCOPE) });
+      const hit = Array.isArray(out) ? out.find((p) => p?.property_name === property) : null;
+      return typeof hit?.value === "string" ? hit.value : null;
+    },
+
     // A text file on the repository's default branch (at most 1 MB, as the
     // contents API sends it), or null when it is not there or not a file.
     async file(repoFull, path) {
