@@ -158,7 +158,7 @@ export function buildContext({ conv = null, ci = null, lessons = [], ourLogin })
 }
 
 // This App's own status is the review being run now: not news to itself.
-function summariseCi(ci, ourLogin) {
+export function summariseCi(ci, ourLogin) {
   if (!ci) return null;
   const ours = (name) => /tankster ai review/i.test(String(name ?? "")) || bare(name) === bare(ourLogin);
   const failed = (c) => ["failure", "timed_out", "startup_failure"].includes(c);
