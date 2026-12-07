@@ -1315,7 +1315,22 @@ async function stageThreads(ctx, run, save) {
     if (x.kind === "thread") {
       await fx.editReviewComment(run.repo.full, x.commentId, addressedNote(x.body, run.headSha, x.first));
       if (await reopenedNow(x.threadId)) { x.state = "open"; continue; }
-      await fx.resolveThread(run.repo.full, x.threadId);
+      // GitHub can refuse to resolve a thread ("Resource not accessible by
+      // integration", seen on threads whose file the pull request deleted).
+      // That must not stop the review: the note is posted, the thread stays
+      // open for a person to resolve, and the summary says so.
+      let ok = false;
+      try {
+        ok = await fx.resolveThread(run.repo.full, x.threadId);
+        if (!ok) throw new Error("the thread did not resolve");
+      } catch (e) {
+        x.fails = (x.fails ?? 0) + 1;
+        ctx.deps.log?.({ ev: "thread_resolve_failed", fails: x.fails, permanent: refusedForGood(e), error: String(e?.message ?? e).slice(0, 160) });
+        if (!refusedForGood(e) && x.fails < 3) { await ctx.storage.put(threadsKey(run.id), th); throw e; }
+        x.state = "open";
+        th.unresolvable = (th.unresolvable ?? 0) + 1;
+        continue;
+      }
     } else if (x.kind === "peer") {
       // Another bot's thread: a reply saying why, then resolved. Never two
       // replies: the reply is remembered before the thread is resolved.
@@ -1332,7 +1347,7 @@ async function stageThreads(ctx, run, save) {
         // retried a couple of times in case it is transient, then left open.
         x.fails = (x.fails ?? 0) + 1;
         ctx.deps.log?.({ ev: "peer_apply_failed", peer: x.peer, fails: x.fails, error: String(e?.message ?? e).slice(0, 160) });
-        if (x.fails < 3) { await ctx.storage.put(threadsKey(run.id), th); throw e; }
+        if (!refusedForGood(e) && x.fails < 3) { await ctx.storage.put(threadsKey(run.id), th); throw e; }
         x.state = "open";
         continue;
       }
@@ -1354,6 +1369,12 @@ async function stageThreads(ctx, run, save) {
   }
   if (fixed.length > APPLIES_PER_STEP) return again(th);
   return done(th);
+}
+
+// A refusal that retrying will not change: GitHub denies the App that
+// thread, or the thread is gone.
+export function refusedForGood(e) {
+  return /Resource not accessible by integration|NOT_FOUND|Could not resolve to a node/i.test(String(e?.message ?? e));
 }
 
 // The reply under another bot's thread when a later commit fixed what it said.
@@ -1394,6 +1415,7 @@ export function summaryText({ headSha, summary, about, shown, actionable = shown
     const stillOpen = Math.max(0, threads.open - threads.resolved);
     if (stillOpen) parts.push(`${stillOpen} still open`);
     if (parts.length) lines.push(`Earlier findings: ${parts.join("; ")}.`, "");
+    if (threads.unresolvable) lines.push(`${plural(threads.unresolvable, "addressed thread")} could not be resolved: GitHub refused the reviewer. ${threads.unresolvable === 1 ? "It is" : "They are"} marked addressed and stay open for a person to resolve.`, "");
     if (threads.unchecked) lines.push(`Some open threads could not be checked this time (${threads.unchecked}); they stay open.`, "");
   }
   if (about) lines.push(about);
