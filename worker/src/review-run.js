@@ -251,7 +251,7 @@ export async function stepRun(ctx, id) {
   // still counts. A step that succeeds starts the count again.
   const failedBefore = run.tries ?? 0;
   if (failedBefore >= MAX_TRIES * 2) {
-    return finish(ctx, run, (r) => storage.put(metaKey(id), r), { state: "error", description: `The review stopped: its ${run.stage} step kept failing.`, gaveUp: true });
+    return finish(ctx, run, (r) => storage.put(metaKey(id), r), { state: "error", description: `The review stopped: its ${run.stage} step kept failing. Comment "review" to run it again.`, gaveUp: true });
   }
   await storage.put(metaKey(id), { ...run, tries: failedBefore + 1 });
   run.tries = 0;
@@ -276,7 +276,7 @@ export async function stepRun(ctx, id) {
     run.tries = failedBefore + 1;
     deps.log?.({ ev: "run_step_failed", stage: run.stage, tries: run.tries, error: String(e?.message ?? e).slice(0, 200) });
     try {
-      if (run.tries >= MAX_TRIES * 2) return await finish(counted, run, save, { state: "error", description: `The review stopped: its ${run.stage} step kept failing.`, gaveUp: true });
+      if (run.tries >= MAX_TRIES * 2) return await finish(counted, run, save, { state: "error", description: `The review stopped: its ${run.stage} step kept failing. Comment "review" to run it again.`, gaveUp: true });
       await save(run);
     } catch (e2) {
       if (!(e2 instanceof Gone)) throw e2;
@@ -294,6 +294,7 @@ export function countSubrequests(ctx, budget) {
   const LEDGER = kv && {
     async get(...a) { budget.left--; return kv.get(...a); },
     async put(...a) { budget.left--; return kv.put(...a); },
+    async delete(...a) { budget.left--; return kv.delete(...a); },
   };
   const fetch = (...a) => { budget.left--; return ctx.deps.fetch(...a); };
   // Workers AI goes through its binding: a subrequest too.
@@ -336,6 +337,10 @@ export async function draftersOfRun(storage, run) {
 }
 
 async function finish(ctx, run, save, { state, description, posted = false, gaveUp = false, reviewedSha = null }) {
+  // A run given up after its post step has already marked the commit done:
+  // the next review would find the mark and skip as a duplicate, so the
+  // threads and summary it never finished would stay unfinished. The mark goes.
+  if (gaveUp && run.headSha && ctx.env.LEDGER) await ctx.env.LEDGER.delete(doneKeyOf(run));
   if (state) await status(ctx, run, state, description);
   // Before the run is marked done (a done run is not picked up again): any
   // follow-up the gate needs, such as resetting a held success, is handed over.

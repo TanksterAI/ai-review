@@ -492,6 +492,24 @@ test("a commit already reviewed at 100% is not reviewed again, and its status is
   assert.match(again.github.statuses[0].description, /already reviewed at 100%/);
 });
 
+test("a run given up after posting does not leave its commit marked done: the next review runs in full", async () => {
+  const s = setup();
+  s.github.ownThreads = async () => { throw new Error("GitHub 502"); };
+  await runAll(s);
+  assert.equal(s.done.at(-1).gaveUp, true);
+  assert.equal(s.github.statuses.at(-1).state, "error");
+  assert.match(s.github.statuses.at(-1).description, /threads step kept failing\. Comment "review" to run it again/);
+  assert.equal([...s.env.LEDGER.map.keys()].some((k) => k.startsWith("donefull:")), false, "the done mark is gone");
+  // The next review of the same commit is not taken as a duplicate.
+  const again = setup();
+  again.env.LEDGER.map = s.env.LEDGER.map;
+  again.ctx.env.LEDGER = s.env.LEDGER;
+  await runAll(again);
+  assert.equal(again.done.at(-1).gaveUp, false);
+  assert.doesNotMatch(again.github.statuses.at(-1).description, /already reviewed at 100%/);
+  assert.equal(again.github.statuses.at(-1).state, "success");
+});
+
 test("files GitHub sent without a patch are fetched only while they fit the pull request's limit", async () => {
   const big = (i) => Array.from({ length: 2000 }, (_, k) => `const big${i}_${k} = ${k};`).join("\n");
   const files = Array.from({ length: 6 }, (_, i) => file(`data/big${i}.js`, undefined, { sha: String(i + 1).repeat(40) }));
