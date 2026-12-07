@@ -135,18 +135,18 @@ const BASIC_HEADER = /(\bAuthorization["'`]?\s{0,5}[:=,]\s{0,5}["'`]?Basic\s{1,5
 /** The text with the common forms of a credential blanked out (a safety net, not a guarantee). */
 // A JSON Web Key's private members (RFC 7518: d, p, q, dp, dq, qi for RSA
 // and EC, k for a symmetric key) are base64url, which neither the key-line
-// rules nor ASSIGNED catch. They are blanked wherever the text also names a
-// key type ("kty"), quoted (JSON) or bare (YAML). Only values of 16
-// base64url characters or more, so "d": "2026-12-06" stays.
-const JWK_KTY = /["']?\bkty["']?\s*[:=]/;
-const JWK_QUOTED = /(["'])(d|p|q|dp|dq|qi|k)\1(\s*:\s*)(["'])[A-Za-z0-9_-]{16,}={0,2}\4/g;
-const JWK_BARE = /^(\s*-?\s*)(d|p|q|dp|dq|qi|k)(\s*:\s*)(["']?)[A-Za-z0-9_-]{16,}={0,2}\4\s*$/gm;
-const redactJwk = (text, jwk = false) => (jwk || JWK_KTY.test(text)
-  ? text.replace(JWK_QUOTED, "$1$2$1$3$4[redacted]$4").replace(JWK_BARE, "$1$2$3$4[redacted]$4")
-  : text);
+// rules nor ASSIGNED catch. Any of those names given a base64 value is
+// blanked, in JSON, escaped JSON, YAML, JS or Python (quoted or bare, ":" or
+// "="): 32 characters or more anywhere, 16 or more when the text also names
+// a key type (kty), so "d": "2026-12-06" stays. One pass, no nested
+// quantifiers, and only spaces and tabs between the parts: linear on any
+// input.
+const JWK_KTY = /["']?\bkty["']?[ \t]*[:=]/i;
+const jwkMember = (min) => new RegExp(`(^|[^A-Za-z0-9_])((?:\\\\)?["']?)(d|p|q|dp|dq|qi|k)\\2([ \\t]*[:=][ \\t]*)((?:\\\\)?["']?)[A-Za-z0-9_+/-]{${min},}={0,2}`, "g");
+const JWK_LONG = jwkMember(32);
+const JWK_SHORT = jwkMember(16);
+const redactJwk = (text, jwk = false) => text.replace(jwk || JWK_KTY.test(text) ? JWK_SHORT : JWK_LONG, "$1$2$3$2$4$5[redacted]");
 
-// opts.jwk: the text is part of a larger whole (a file's diff) that names a
-// key type, so JWK members are blanked though this piece does not say kty.
 export function redact(text, { jwk = false } = {}) {
   let t = redactJwk(String(text ?? ""), jwk);
   // A blanked block keeps its line breaks, so the line numbers shown after it stay true.
@@ -258,20 +258,20 @@ export function shieldPatch(patch) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const hunk = HUNK.exec(line);
-    if (hunk) { inKey = false; out.push(hunk[1] + redactLine(hunk[2], i)); continue; }
+    if (hunk) { inKey = false; out.push(hunk[1] + redactLine(hunk[2])); continue; }
     if (line.startsWith("\\")) { out.push(line); continue; }
     const prefix = /^[-+ ]/.test(line) ? line[0] : "";
     const body = prefix ? line.slice(1) : line;
-    if (KEY_END.test(body)) { inKey = false; out.push(prefix + redactLine(body, i)); continue; }
+    if (KEY_END.test(body)) { inKey = false; out.push(prefix + redactLine(body)); continue; }
     if (KEY_BEGIN.test(body)) {
       for (let j = i + 1; j < lines.length && !HUNK.test(lines[j]); j++) {
         if (KEY_END.test(lines[j])) { inKey = true; break; }
       }
-      out.push(prefix + redactLine(body, i));
+      out.push(prefix + redactLine(body));
       continue;
     }
     const isKey = ENCODED_PEM.test(body) || keyBodyLine(body) || longKeyRun(body) || (inKey && shortKeyLine(body));
-    out.push(prefix + (isKey ? "[redacted]" : redactLine(body, i)));
+    out.push(prefix + (isKey ? "[redacted]" : redactLine(body)));
   }
   return out.join("\n");
 }
