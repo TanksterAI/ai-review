@@ -1570,8 +1570,10 @@ export class PrState {
       // vouched for it (both recorded in ACCEPTED).
       const accepted = await acceptedSet(this.ctx.storage);
       const leftOpen = await leftOpenSet(this.ctx.storage);
-      const own = (await fx.ownThreads(key.repo, key.pr, slug)).filter((t) => !nitpickFinding(t.body)); // a nitpick never holds back approval (CodeRabbit's rule)
-      leftWaiting = own.filter((t) => !t.resolved && leftOpen.has(t.id)).length;
+      const all = await fx.ownThreads(key.repo, key.pr, slug);
+      // Every thread left open is a person's to resolve, nitpicks included.
+      leftWaiting = all.filter((t) => !t.resolved && leftOpen.has(t.id)).length;
+      const own = all.filter((t) => !nitpickFinding(t.body)); // a nitpick never holds back approval (CodeRabbit's rule)
       const byOthers = [];
       for (const t of own) {
         // Unresolved but left open: a review found it fixed, or a writer
