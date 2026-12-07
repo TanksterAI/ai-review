@@ -155,39 +155,15 @@ export function addressedNote(body, sha, first = null) {
   const from = first && first !== sha ? String(first).slice(0, 7) : null;
   const note = from ? `${ADDRESSED_MARK} Addressed in commits ${from} to ${last}` : `${ADDRESSED_MARK} Addressed in commit ${last}`;
   const text = String(body ?? "");
-  // Earlier notes of this kind (and this one) are replaced, not stacked: one
-  // line saying the range up to the latest commit checked. A body edited on
-  // GitHub's web page can have \r\n line ends.
-  // Only the notes at the very end (where they are appended) are replaced:
-  // a note-shaped line inside the finding, in a code block say, is kept.
-  const lines = text.split(/\r?\n/);
-  let end = lines.length;
-  let notes = 0;
-  while (end > 0 && (lines[end - 1].trim() === "" || EARLIER_NOTE.test(lines[end - 1]))) {
-    if (lines[end - 1].trim() !== "") notes++;
-    end--;
-  }
-  // Inside a code block left open at the end (a comment edited by hand), the
-  // trailing lines are the block's text, not notes: kept, and the note added.
-  // The same call again leaves it as it is.
-  if (!notes || fenceOpenAfter(lines.slice(0, end))) return text.endsWith(`\n\n${note}`) ? text : `${text}\n\n${note}`;
-  return `${lines.slice(0, end).join("\n")}\n\n${note}`;
+  if (text.includes(note)) return text;
+  // One note per thread: a thread left open (GitHub refused to resolve it)
+  // gets its note replaced on the next push, never another line.
+  // Only a last line that is exactly an earlier note of ours is replaced:
+  // anything a person wrote, on that line or after it, is kept.
+  const own = /\n\n(?:\u2705|✅) Addressed in commits? [0-9a-f]{7}(?: to [0-9a-f]{7})?\s*$/;
+  const base = own.test(text) ? text.replace(own, "") : text;
+  return `${base}\n\n${note}`;
 }
-// Whether these lines leave a fenced code block open (CommonMark: a fence
-// closes only with the same character, at least as long, and nothing after).
-function fenceOpenAfter(lines) {
-  let open = null;
-  for (const l of lines) {
-    // [^\n]*, not .*: an info string may hold U+2028 or U+2029.
-    const m = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/.exec(l);
-    if (!m) continue;
-    const [ch, len, rest] = [m[1][0], m[1].length, m[2]];
-    if (!open) { if (!(ch === "`" && rest.includes("`"))) open = { ch, len }; }
-    else if (ch === open.ch && len >= open.len && rest.trim() === "") open = null;
-  }
-  return open !== null;
-}
-const EARLIER_NOTE = new RegExp(`^${ADDRESSED_MARK} Addressed in (?:commit [0-9a-f]{7}|commits [0-9a-f]{7} to [0-9a-f]{7})$`);
 
 /**
  * Asks the first model of ADDRESSED_CHAIN that can answer; items marked

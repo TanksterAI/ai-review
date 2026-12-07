@@ -45,7 +45,6 @@ import { groundFindings } from "./grounding.js";
 import { applyVerdicts, verifyFindings } from "./verify.js";
 import { SEVERITIES, buildPrompt, classifyFindings, codeSpan, placeComments, priority, renderReview, titleLine } from "./review.js";
 import { ADDRESSED_MARK, addressedNote, findingIdOf, judgeAddressed, nearHunks, nitpickFinding, severeFinding } from "./addressed.js";
-import { isRefusal } from "./effects.js";
 import { DEFAULT_SLUG } from "./webhook.js";
 import { createMemory, searchTerms } from "./memory.js";
 import { buildContext, cleanBody, renderContext } from "./conversation.js";
@@ -131,17 +130,6 @@ export const reopenedSet = (storage) => idsUnder(storage, REOPENED);
 export const acceptedSet = (storage) => idsUnder(storage, ACCEPTED);
 export async function acceptThreads(storage, ids) {
   for (let i = 0; i < ids.length; i += 128) await storage.put(Object.fromEntries(ids.slice(i, i + 128).map((id) => [`${ACCEPTED}${id}`, true])));
-}
-// The App's threads GitHub would not let it resolve (it needs Contents:
-// write) after a review found them fixed or a writer vouched for them
-// (LEFT_OPEN + thread id, with ACCEPTED). Only this mark lets a thread that
-// is still unresolved on GitHub stop holding back approval: an acceptance
-// recorded while a thread was resolved never does, so a reopen whose webhook
-// was lost still blocks. Cleared with the acceptance, on a reopen or merge.
-export const LEFT_OPEN = "leftopen:";
-export const leftOpenSet = (storage) => idsUnder(storage, LEFT_OPEN);
-export async function leaveOpen(storage, ids) {
-  for (let i = 0; i < ids.length; i += 64) await storage.put(Object.fromEntries(ids.slice(i, i + 64).flatMap((id) => [[`${ACCEPTED}${id}`, true], [`${LEFT_OPEN}${id}`, true]])));
 }
 export async function clearPrefix(storage, prefix) {
   const keys = [...(await storage.list({ prefix })).keys()];
@@ -263,7 +251,7 @@ export async function stepRun(ctx, id) {
   // still counts. A step that succeeds starts the count again.
   const failedBefore = run.tries ?? 0;
   if (failedBefore >= MAX_TRIES * 2) {
-    return finish(ctx, run, (r) => storage.put(metaKey(id), r), { state: "error", description: `The review stopped: its ${run.stage} step kept failing.`, gaveUp: true });
+    return finish(ctx, run, (r) => storage.put(metaKey(id), r), { state: "error", description: `The review stopped: its ${run.stage} step kept failing. Comment "review" to run it again.`, gaveUp: true });
   }
   await storage.put(metaKey(id), { ...run, tries: failedBefore + 1 });
   run.tries = 0;
@@ -288,7 +276,7 @@ export async function stepRun(ctx, id) {
     run.tries = failedBefore + 1;
     deps.log?.({ ev: "run_step_failed", stage: run.stage, tries: run.tries, error: String(e?.message ?? e).slice(0, 200) });
     try {
-      if (run.tries >= MAX_TRIES * 2) return await finish(counted, run, save, { state: "error", description: `The review stopped: its ${run.stage} step kept failing.`, gaveUp: true });
+      if (run.tries >= MAX_TRIES * 2) return await finish(counted, run, save, { state: "error", description: `The review stopped: its ${run.stage} step kept failing. Comment "review" to run it again.`, gaveUp: true });
       await save(run);
     } catch (e2) {
       if (!(e2 instanceof Gone)) throw e2;
@@ -306,6 +294,7 @@ export function countSubrequests(ctx, budget) {
   const LEDGER = kv && {
     async get(...a) { budget.left--; return kv.get(...a); },
     async put(...a) { budget.left--; return kv.put(...a); },
+    async delete(...a) { budget.left--; return kv.delete(...a); },
   };
   const fetch = (...a) => { budget.left--; return ctx.deps.fetch(...a); };
   // Workers AI goes through its binding: a subrequest too.
@@ -348,6 +337,19 @@ export async function draftersOfRun(storage, run) {
 }
 
 async function finish(ctx, run, save, { state, description, posted = false, gaveUp = false, reviewedSha = null }) {
+  // A run given up after its post step has already marked the commit done:
+  // the next review would find the mark and skip as a duplicate, so the
+  // threads and summary it never finished would stay unfinished. The mark goes.
+  // A KV failure here must not stop the run from ending: a run that cannot
+  // finish posts no status and holds every other job on the PR. Logged; the
+  // mark then lasts until its expiry, and a `full review` still runs in full.
+  if (gaveUp && run.headSha && ctx.env.LEDGER) {
+    try {
+      await ctx.env.LEDGER.delete(doneKeyOf(run));
+    } catch (e) {
+      ctx.deps.log?.({ ev: "done_mark_kept", error: String(e?.message ?? e).slice(0, 160) });
+    }
+  }
   if (state) await status(ctx, run, state, description);
   // Before the run is marked done (a done run is not picked up again): any
   // follow-up the gate needs, such as resetting a held success, is handed over.
@@ -1142,6 +1144,21 @@ async function stagePost(ctx, run, save) {
 // A finding's occurrence: its id where it was reported. One finding id can be
 // reported at two places, and fixing one must not clear the other.
 export const occurrenceKey = (x) => `${x.id}@${x.path ?? ""}:${Number.isInteger(x.line) ? x.line : ""}`;
+// The paths a run's pull request changes, when the run listed every file of
+// the whole PR (not an incremental comparison, not cut at GitHub's limit);
+// otherwise null: what is missing from a partial list is not known to be gone.
+export async function filesOfWholeRun(storage, run) {
+  if (run.since || !Number.isInteger(run.files) || run.files <= 0) return null;
+  if (!(Number(run.changedFiles) > 0) || run.files < Number(run.changedFiles)) return null;
+  const names = new Set();
+  for (let i = 0; i < run.files; i++) {
+    const f = await storage.get(fileKey(run.id, i));
+    if (!f?.filename) return null;
+    names.add(f.filename);
+    if (f.previous_filename) names.add(f.previous_filename);
+  }
+  return names;
+}
 export async function keepOpenFindings(storage, items) {
   for (const x of items) {
     if (!x.id) continue;
@@ -1170,11 +1187,13 @@ async function stageThreads(ctx, run, save) {
   const fx = ctx.fx;
   // Every step ends with save(run): stepRun counts a step as failed until it
   // is saved, and six in a row give the run up.
-  const again = async (th) => {
+  const again = async (th, waitMs = 0) => {
     await ctx.storage.put(threadsKey(run.id), th);
     await save(run);
-    return ctx.deps.now();
+    return ctx.deps.now() + waitMs;
   };
+  // A transient GitHub failure waits before the next try (30 s, then 60 s).
+  const RETRY_MS = 30_000;
   const done = async (th) => {
     if (th) await ctx.storage.put(threadsKey(run.id), th);
     run.stage = "summary";
@@ -1188,7 +1207,6 @@ async function stageThreads(ctx, run, save) {
     const threads = await fx.ownThreads(run.repo.full, run.pr, login);
     const reopened = await reopenedSet(ctx.storage);
     const accepted = await acceptedSet(ctx.storage);
-    const leftOpen = await leftOpenSet(ctx.storage);
     // A thread resolved by someone without write access still holds back
     // approval until a review finds it fixed (it is then accepted) or a
     // writer resolves it.
@@ -1200,7 +1218,6 @@ async function stageThreads(ctx, run, save) {
     };
     const items = [];
     let earlier = 0;
-    let leftForPerson = 0;
     // The resolved threads this review looked at, and how it judged each
     // resolver: the other half of the approval decision's approval_withheld
     // line, so a disagreement between the two can be seen in the logs.
@@ -1212,18 +1229,23 @@ async function stageThreads(ctx, run, save) {
       if (t.resolved && judged.length < 10) judged.push({ thread: t.commentId ?? null, resolvedBy: t.resolvedBy ?? null, accepted: accepted.has(t.id), writer: writers.has(t.resolvedBy) ? writers.get(t.resolvedBy) : null, stranger });
       if (t.resolved && !stranger) continue;
       earlier++;
-      // Found fixed by an earlier review, which GitHub would not let the App
-      // resolve: accepted, waiting for a person. Not judged again.
-      if (!t.resolved && leftOpen.has(t.id)) { leftForPerson++; continue; }
       if (!t.path || reopened.has(t.id)) continue;
       // The item's id is the thread's own: one finding can have two threads.
       items.push({ kind: stranger ? "accept" : "thread", id: `t:${t.id}`, threadId: t.id, commentId: t.commentId, body: t.body, path: t.path, line: t.originalLine, original: t.diffHunk, since: t.originalCommit, severe: severeFinding(t.body), state: "new" });
     }
     const inBody = (await listOpenFindings(ctx.storage)).filter((f) => f.sha && f.sha !== run.headSha);
+    // A review that read the whole pull request, and every file of it, knows
+    // which files the PR still changes against its base. A body finding on a
+    // file no longer among them (a merge from the base brought that change,
+    // or the branch dropped it) points at code that is not this PR's: closed.
+    // Only marked here: a file renamed since the finding is not in the list
+    // under the name it was flagged at, yet may still hold the problem. The
+    // comparison since the finding's commit, below, decides.
+    const prFiles = await filesOfWholeRun(ctx.storage, run);
     for (const f of inBody) {
       if (!f.path) continue;
       const key = f.key ?? occurrenceKey(f);
-      items.push({ kind: "body", id: `b:${key}`, findingKey: key, path: f.path, line: f.line, body: f.text, original: "", since: f.sha, severe: Boolean(f.severe), state: "new" });
+      items.push({ kind: "body", id: `b:${key}`, findingKey: key, path: f.path, line: f.line, body: f.text, original: "", since: f.sha, severe: Boolean(f.severe), state: "new", ...(prFiles && !prFiles.has(f.path) ? { outside: true } : {}) });
     }
     // Other bots' open threads (CodeRabbit's, by default) that a later commit
     // may have fixed: judged like our own, resolved only on two models' say.
@@ -1248,7 +1270,7 @@ async function stageThreads(ctx, run, save) {
       }
     }
     if (judged.length) ctx.deps.log?.({ ev: "threads_judged", repository: run.repo.full, pr: run.pr, threads: judged });
-    th = { items, open: earlier + inBody.length, resolved: 0, unchecked: null, peers, ...(leftForPerson ? { refused: leftForPerson } : {}) };
+    th = { items, open: earlier + inBody.length, resolved: 0, unchecked: null, peers, gone: 0 };
     if (!items.length) return done(th);
     return again(th);
   }
@@ -1275,6 +1297,15 @@ async function stageThreads(ctx, run, save) {
         x.first = first;
         if (!straight) { x.state = "open"; continue; }
         const f = files.find((y) => y.filename === x.path || y.previous_filename === x.path);
+        if (x.outside) {
+          // The PR no longer changes this file against its base. Gone, unless
+          // the file moved since the finding: then it is judged where it went.
+          const moved = f && f.status !== "removed" && f.filename !== x.path;
+          if (!moved) {
+            x.state = !f && files.length >= 300 ? "open" : f?.status === "removed" ? "fixed" : "gone";
+            continue;
+          }
+        }
         if (!f) { x.state = files.length >= 300 ? "open" : "untouched"; continue; }
         // A removed file may only have moved with the problem intact: another reviewer's thread needs the models to say so.
         if (f.status === "removed") { x.state = x.kind === "peer" ? "open" : "fixed"; continue; }
@@ -1322,6 +1353,14 @@ async function stageThreads(ctx, run, save) {
 
   // Resolve what was fixed, a few a step: the note first, then the thread,
   // so a thread is never resolved without saying why.
+  // Findings on files the PR no longer changes: closed, counted apart from
+  // those a change addressed.
+  for (const x of th.items.filter((y) => y.state === "gone")) {
+    await dropOpenFinding(ctx.storage, x.findingKey);
+    th.gone = (th.gone ?? 0) + 1;
+    th.open = Math.max(0, th.open - 1);
+    x.state = "closed";
+  }
   const fixed = th.items.filter((x) => x.state === "fixed");
   // Read again for each thread, and again after each GitHub call: a thread
   // reopened by hand while this review ran (a webhook can land while a call
@@ -1329,34 +1368,27 @@ async function stageThreads(ctx, run, save) {
   const reopenedNow = async (id) => (await reopenMark(ctx.storage, id)) !== undefined;
   for (const x of fixed.slice(0, APPLIES_PER_STEP)) {
     if (await reopenedNow(x.threadId)) { x.state = "open"; continue; }
-    // Left open since this record was made (a writer's command was refused):
-    // final, so not edited or asked again.
-    if (x.kind === "thread" && (await ctx.storage.get(`${LEFT_OPEN}${x.threadId}`)) === true) {
-      th.refused = (th.refused ?? 0) + 1;
-      x.state = "resolved";
-      await ctx.storage.put(threadsKey(run.id), th);
-      continue;
-    }
     if (x.kind === "thread") {
       await fx.editReviewComment(run.repo.full, x.commentId, addressedNote(x.body, run.headSha, x.first));
       if (await reopenedNow(x.threadId)) { x.state = "open"; continue; }
+      // GitHub can refuse to resolve a thread ("Resource not accessible by
+      // integration", seen on threads whose file the pull request deleted).
+      // That must not stop the review: the note is posted, the thread stays
+      // open for a person to resolve, and the summary says so.
+      let ok = false;
       try {
-        await fx.resolveThread(run.repo.full, x.threadId);
+        ok = await fx.resolveThread(run.repo.full, x.threadId);
+        if (!ok) throw new Error("the thread did not resolve");
       } catch (e) {
-        if (!isRefusal(e)) throw e;
-        // GitHub will not let the App resolve threads (it needs Contents:
-        // write). The note says the finding is addressed, so the thread is
-        // accepted, as one an outsider resolved would be: it no longer holds
-        // back approval, and it stays open for a person to resolve. Asking
-        // again would be refused again, and would fail the review.
-        ctx.deps.log?.({ ev: "resolve_refused", repository: run.repo.full, pr: run.pr, thread: x.threadId, error: String(e?.message ?? e).slice(0, 160) });
-        if (await reopenedNow(x.threadId)) { x.state = "open"; continue; }
-        await leaveOpen(ctx.storage, [x.threadId]);
-        th.refused = (th.refused ?? 0) + 1;
-        x.state = "resolved";
-        // Kept now: a later thread's failure retries the step, and this one
-        // must not be edited or asked again.
-        await ctx.storage.put(threadsKey(run.id), th);
+        x.fails = (x.fails ?? 0) + 1;
+        const refused = refusedForGood(e);
+        ctx.deps.log?.({ ev: "thread_resolve_failed", fails: x.fails, permanent: refused, error: String(e?.message ?? e).slice(0, 160) });
+        // A transient failure goes round again (not thrown: an outage on
+        // several threads must not spend the step's tries and stop the run).
+        if (!refused && x.fails < 3) return again(th, RETRY_MS * x.fails);
+        x.state = "open";
+        if (refused) th.refused = (th.refused ?? 0) + 1;
+        else th.unresolvable = (th.unresolvable ?? 0) + 1;
         continue;
       }
     } else if (x.kind === "peer") {
@@ -1373,12 +1405,9 @@ async function stageThreads(ctx, run, save) {
       } catch (e) {
         // One bad thread (deleted comment, no permission) must not stop the review:
         // retried a couple of times in case it is transient, then left open.
-        // A refusal (no permission) is final: it is not retried.
-        x.fails = isRefusal(e) ? 3 : (x.fails ?? 0) + 1;
-        // A refusal leaves our reply under an open thread: logged apart, so
-        // it can be told from a transient failure.
-        ctx.deps.log?.({ ev: isRefusal(e) ? "peer_resolve_refused" : "peer_apply_failed", peer: x.peer, thread: x.threadId, fails: x.fails, error: String(e?.message ?? e).slice(0, 160) });
-        if (x.fails < 3) { await ctx.storage.put(threadsKey(run.id), th); throw e; }
+        x.fails = (x.fails ?? 0) + 1;
+        ctx.deps.log?.({ ev: "peer_apply_failed", peer: x.peer, fails: x.fails, error: String(e?.message ?? e).slice(0, 160) });
+        if (!refusedForGood(e) && x.fails < 3) return again(th, RETRY_MS * x.fails);
         x.state = "open";
         continue;
       }
@@ -1400,6 +1429,12 @@ async function stageThreads(ctx, run, save) {
   }
   if (fixed.length > APPLIES_PER_STEP) return again(th);
   return done(th);
+}
+
+// A refusal that retrying will not change: GitHub denies the App that
+// thread, or the thread is gone.
+export function refusedForGood(e) {
+  return /Resource not accessible by integration|NOT_FOUND|Could not resolve to a node/i.test(String(e?.message ?? e));
 }
 
 // The reply under another bot's thread when a later commit fixed what it said.
@@ -1436,11 +1471,17 @@ export function summaryText({ headSha, summary, about, shown, actionable = shown
   if (threads) {
     const parts = [];
     if (threads.resolved) parts.push(`${plural(threads.resolved, "earlier finding")} addressed and resolved`);
-    if (threads.refused) parts.push(`${plural(threads.refused, "earlier finding")} addressed, left for a person to resolve (GitHub did not let the App resolve ${threads.refused === 1 ? "its thread" : "their threads"})`);
+    if (threads.gone) parts.push(`${plural(threads.gone, "finding")} on files this pull request no longer changes closed`);
     if (threads.peersResolved) parts.push(`${plural(threads.peersResolved, "thread")} of other reviewers addressed and resolved`);
-    const stillOpen = Math.max(0, threads.open - threads.resolved - (threads.refused ?? 0));
+    const stillOpen = Math.max(0, threads.open - threads.resolved);
     if (stillOpen) parts.push(`${stillOpen} still open`);
     if (parts.length) lines.push(`Earlier findings: ${parts.join("; ")}.`, "");
+    const stuck = (threads.refused ?? 0) + (threads.unresolvable ?? 0);
+    if (stuck) {
+      const why = threads.refused && threads.unresolvable ? "GitHub refused some and kept failing on the rest"
+        : threads.refused ? "GitHub refused the reviewer" : "GitHub kept failing";
+      lines.push(`${plural(stuck, "addressed thread")} could not be resolved (${why}). ${stuck === 1 ? "It is" : "They are"} marked addressed and ${stuck === 1 ? "stays" : "stay"} open for a person to resolve.`, "");
+    }
     if (threads.unchecked) lines.push(`Some open threads could not be checked this time (${threads.unchecked}); they stay open.`, "");
   }
   if (about) lines.push(about);
