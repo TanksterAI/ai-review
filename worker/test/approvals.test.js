@@ -1545,7 +1545,7 @@ test("the approval notice says which threads were left open for a person to reso
 });
 
 test("the notice counts a nitpick thread left open too", async () => {
-  const nit = { ...thread("n1", false), body: "**Nitpick (style): x**\n<sub>Nitpick · finding `abcd1234`</sub>\n\nx" };
+  const nit = { ...thread("n1", false), body: "**Trivial (maintainability): Name it better**\n<sub>Nitpick · finding `aaaaaaaa`</sub>\n\nx" };
   const m = await make({ threads: [nit] });
   const summaries = [];
   m.fx.upsertSummary = async (_r, _p, _id, body) => { summaries.push(body); return 9; };

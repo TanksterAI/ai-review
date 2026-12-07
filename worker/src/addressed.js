@@ -183,7 +183,7 @@ function fenceOpenAfter(lines) {
     if (!m) continue;
     const [ch, len, rest] = [m[1][0], m[1].length, m[2]];
     if (!open) { if (!(ch === "`" && rest.includes("`"))) open = { ch, len }; }
-    else if (ch === open.ch && len >= open.len && rest.trim() === "") open = null;
+    else if (ch === open.ch && len >= open.len && /^[ \t]*$/.test(rest)) open = null;
   }
   return open !== null;
 }

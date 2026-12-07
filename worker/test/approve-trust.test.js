@@ -437,6 +437,17 @@ test("an agent's approve treats a thread left open (GitHub refused the App) as d
   }
 });
 
+test("an agent's approve is not held back by an open nitpick thread", async () => {
+  const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE] } });
+  const said = [];
+  m.fx.comment = async (_r, _p, body) => { said.push(body); };
+  m.fx.ciState = async () => green;
+  m.fx.ownThreads = async () => [{ id: "PRRT_n", resolved: false, body: "**Trivial (maintainability): Name it better**\n<sub>Nitpick · finding `aaaaaaaa`</sub>\n\nx" }];
+  await say(m, `@tankster-ai-review approve${FOOTER}`);
+  await run(m);
+  assert.equal(approved(m.calls).length, 1, said.join("\n"));
+});
+
 test("an agent's resolve is not taken; a person's approve without the footer works as before", async () => {
   const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE] } });
   const said = [];

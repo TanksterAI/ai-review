@@ -1469,6 +1469,15 @@ async function stageThreads(ctx, run, save) {
     x.state = "resolved";
   }
   if (fixed.length > APPLIES_PER_STEP) return again(th);
+  // A thread still open here may have been left open by a writer's command
+  // since (GitHub refused it): the summary reports it as decide treats it.
+  for (const x of th.items) {
+    if (x.kind !== "thread" || x.state !== "open") continue;
+    if (await reopenedNow(x.threadId)) continue;
+    if ((await ctx.storage.get(`${LEFT_OPEN}${x.threadId}`)) !== true) continue;
+    x.state = "resolved";
+    th.refused = (th.refused ?? 0) + 1;
+  }
   return done(th);
 }
 

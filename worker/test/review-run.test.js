@@ -1673,6 +1673,17 @@ test("a thread left open while the review ran (a writer's command was refused) i
   assert.match(github.summaries[0].body, /1 earlier finding addressed, left for a person to resolve/);
 });
 
+test("a thread judged still present but left open by a writer's command meanwhile is reported as left open", async () => {
+  const github = threadsGithub({ files: SMALL, threads: [ownThread()], since: () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }] }) });
+  const s = setup({ github, models: judging({ "t:PRRT_a": "present" }), env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+  const fetch = s.ctx.deps.fetch;
+  s.ctx.deps.fetch = async (...a) => { const r = await fetch(...a); if (fetch.judged.length) await leaveOpen(s.storage, ["PRRT_a"]); return r; };
+  await runAll(s);
+  assert.deepEqual([github.edits, github.resolved], [[], []]);
+  assert.match(github.summaries[0].body, /1 earlier finding addressed, left for a person to resolve/);
+  assert.doesNotMatch(github.summaries[0].body, /still open/);
+});
+
 test("any other failure to resolve is still retried, and the thread is resolved once GitHub answers", async () => {
   const github = threadsGithub({ files: SMALL, threads: [ownThread()], since: () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }] }) });
   const resolve = github.resolveThread;
