@@ -142,6 +142,35 @@ const COMPARES_PER_STEP = 6;
 const COMMITS_SHOWN = 20;
 const APPLIES_PER_STEP = 10;
 const JUDGE_CHARS = 50_000;
+// A moved file's new patch shown whole to the judge: past this, a person decides.
+const MOVED_PATCH_CHARS = 12_000;
+// Where a removed file went, when GitHub listed it as removed and its code as
+// a new file (a rename it did not detect): the added file holding at least
+// half of the removed file's meaningful lines. null: nothing took them, the
+// file is gone. undefined: not known (the removed file's patch was not sent,
+// or the comparison was cut at 300 files, while files were added).
+export function movedTo(removed, files) {
+  const added = files.filter((y) => y.status === "added");
+  const linesOf = (patch, sign) => new Set(String(patch).split("\n")
+    .filter((l) => l.startsWith(sign) && !l.startsWith(sign.repeat(3)))
+    .map((l) => l.slice(1).trim()).filter((l) => l.length >= 8));
+  if (typeof removed.patch !== "string") return added.length || files.length >= 300 ? undefined : null;
+  const gone = linesOf(removed.patch, "-");
+  if (gone.size < 3) return added.length || files.length >= 300 ? undefined : null;
+  let best = null;
+  let bestShare = 0;
+  for (const a of added) {
+    if (typeof a.patch !== "string") continue;
+    const there = linesOf(a.patch, "+");
+    let n = 0;
+    for (const l of gone) if (there.has(l)) n++;
+    const share = n / gone.size;
+    if (share > bestShare) { best = a; bestShare = share; }
+  }
+  if (bestShare >= 0.5) return best;
+  // Added files GitHub sent without a patch, or a cut comparison: it may be among them.
+  return added.some((a) => typeof a.patch !== "string") || files.length >= 300 ? undefined : null;
+}
 // A commit reviewed at full coverage. Not the single-prompt paths' done: key.
 // The base branch is part of the mark: a retarget leaves the head the same but
 // the diff (and so what was reviewed) different.
@@ -1301,14 +1330,29 @@ async function stageThreads(ctx, run, save) {
           // The PR no longer changes this file against its base. Gone, unless
           // the file moved since the finding: then it is judged where it went.
           const moved = f && f.status !== "removed" && f.filename !== x.path;
-          if (!moved) {
-            x.state = !f && files.length >= 300 ? "open" : f?.status === "removed" ? "fixed" : "gone";
+          // A removed file is decided below, as for any finding: it may have moved.
+          if (!moved && f?.status !== "removed") {
+            x.state = !f && files.length >= 300 ? "open" : "gone";
             continue;
           }
         }
         if (!f) { x.state = files.length >= 300 ? "open" : "untouched"; continue; }
-        // A removed file may only have moved with the problem intact: another reviewer's thread needs the models to say so.
-        if (f.status === "removed") { x.state = x.kind === "peer" ? "open" : "fixed"; continue; }
+        // A removed file may only have moved with the problem intact. GitHub
+        // misses a rename when the file changed enough: the old path is then
+        // "removed" and the new one "added". Its lines found again in an added
+        // file make it a move, judged where the code went; only a file really
+        // gone is fixed. Another reviewer's thread always needs the models.
+        if (f.status === "removed") {
+          const to = movedTo(f, files);
+          if (to === undefined) { x.state = "open"; continue; }
+          if (!to) { x.state = x.kind === "peer" ? "open" : "fixed"; continue; }
+          if (isSecretPath(to.filename) || typeof to.patch !== "string") { x.state = "open"; continue; }
+          const text = shieldPatch(to.patch);
+          if (text.length > MOVED_PATCH_CHARS) { x.state = "open"; continue; }
+          x.near = text;
+          x.state = "judge";
+          continue;
+        }
         if (typeof f.patch !== "string") { x.state = "open"; continue; }
         // A thread on a secrets file is never shown to a model: a person decides.
         if (isSecretPath(x.path) || isSecretPath(f.filename)) { x.state = "open"; continue; }

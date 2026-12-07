@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DRAFT_PARALLEL, STALLS_AT_ONCE, STALLS_PER_TRY, STEP_SUBREQUESTS, stallBackoffMs, dropRun, summaryText, activeRun, keepOpenFindings, listOpenFindings, mergeResults, rotatedChain, startRun, stepRun } from "../src/review-run.js";
+import { movedTo, DRAFT_PARALLEL, STALLS_AT_ONCE, STALLS_PER_TRY, STEP_SUBREQUESTS, stallBackoffMs, dropRun, summaryText, activeRun, keepOpenFindings, listOpenFindings, mergeResults, rotatedChain, startRun, stepRun } from "../src/review-run.js";
 import { config } from "../src/config.js";
 import { parseFindingsBlock } from "../src/review.js";
 import { askedFindings, memoryKv, memoryStorage, testSleep } from "./helpers.js";
@@ -896,6 +896,45 @@ test("findings with no thread (outside the diff) are kept as open findings, and 
     : { status: "diverged", merge_base_commit: { sha: MERGE_BASE }, files: [] });
   await runAll(later);
   assert.deepEqual(await listOpenFindings(later.storage), []);
+});
+
+test("movedTo: a removed file whose lines reappear in an added file has moved; one whose lines don't is gone", () => {
+  const removed = { filename: "src/old.js", status: "removed", patch: "@@ -1,4 +0,0 @@\n-const total = items.reduce((s, x) => s + x.price, 0);\n-if (total > limit) throw new Error('over the limit');\n-return { total, items: items.map((x) => x.id) };\n-// a comment line long enough to count" };
+  const added = { filename: "src/new/place.js", status: "added", patch: "@@ -0,0 +1,5 @@\n+// moved here\n+const total = items.reduce((s, x) => s + x.price, 0);\n+if (total > limit) throw new Error('over the limit');\n+return { total, items: items.map((x) => x.id) };\n+// a comment line long enough to count" };
+  const other = { filename: "src/unrelated.js", status: "added", patch: "@@ -0,0 +1,3 @@\n+export const one = 1111111;\n+export const two = 2222222;\n+export const three = 333333;" };
+  assert.equal(movedTo(removed, [removed, added, other])?.filename, "src/new/place.js");
+  assert.equal(movedTo(removed, [removed, other]), null, "its lines are nowhere: gone");
+  assert.equal(movedTo(removed, [removed]), null, "nothing added: gone");
+  assert.equal(movedTo({ ...removed, patch: undefined }, [removed, added]), undefined, "no patch to compare, and files were added: not known");
+  assert.equal(movedTo({ ...removed, patch: undefined }, [removed]), null, "no patch, nothing added: gone");
+  assert.equal(movedTo(removed, [removed, { ...added, patch: undefined }]), undefined, "an added file sent without its patch may hold it");
+});
+
+test("a finding on a file GitHub lists as removed, whose code moved to an added file, is judged there, not closed as fixed", async () => {
+  const NEXT = "f".repeat(40);
+  // Not severe: one model's "fixed" settles it (a severe one needs a second provider's too).
+  const finding = { id: "e8e8e8e8", path: "src/old.js", line: 2, text: "over-limit check is wrong", sha: HEAD, severe: false };
+  const key = "e8e8e8e8@src/old.js:2";
+  const run = async (verdict) => {
+    const models = judging({ [`b:${key}`]: verdict });
+    const s = setup({ github: threadsGithub({ files: SMALL, pr: { head: { sha: NEXT } } }), models, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+    await keepOpenFindings(s.storage, [finding]);
+    const plain = s.github.compare.bind(s.github);
+    s.github.compare = async (r, base, head) => (base === HEAD
+      ? { status: "ahead", files: [
+        { filename: "src/old.js", status: "removed", patch: "@@ -1,4 +0,0 @@\n-const total = items.reduce((s, x) => s + x.price, 0);\n-if (total > limit) throw new Error('over the limit');\n-return { total, items: items.map((x) => x.id) };\n-// a comment line long enough to count" },
+        { filename: "src/new/place.js", status: "added", patch: "@@ -0,0 +1,5 @@\n+// moved here\n+const total = items.reduce((s, x) => s + x.price, 0);\n+if (total > limit) throw new Error('over the limit');\n+return { total, items: items.map((x) => x.id) };\n+// a comment line long enough to count" },
+      ] }
+      : plain(r, base, head));
+    await runAll(s);
+    return { judged: models.judged.flat().filter((x) => x.id === `b:${key}`), open: (await listOpenFindings(s.storage)).map((f) => f.path) };
+  };
+  const kept = await run("open");
+  assert.equal(kept.judged.length, 1, "judged against where the code went");
+  assert.match(kept.judged[0].since, /over the limit/, "the judge sees the moved code");
+  assert.deepEqual(kept.open, ["src/old.js"], "the problem moved with it: still open");
+  const fixed = await run("fixed");
+  assert.deepEqual(fixed.open, [], "the judge says fixed: closed");
 });
 
 test("a full review closes body findings on files the pull request no longer changes, and keeps the rest", async () => {
