@@ -157,6 +157,7 @@ const MOVED_PATCH_CHARS = 12_000;
 // a changed text file sent without its patch, a cut comparison, or too few
 // lines to compare).
 const MOVED_SHARE = 0.3;
+const COPY_SHARE = 0.8;
 export function movedTo(removed, files) {
   const norm = (l) => l.slice(1).replace(/\s+/g, " ").trim();
   // GitHub's per-file patch has no file headers: every - or + line is content.
@@ -165,9 +166,16 @@ export function movedTo(removed, files) {
   const others = files.filter((y) => y !== removed && y.status !== "removed");
   // A file sent without its patch hides nothing when it adds no lines (a binary file, a pure rename).
   const unknown = files.length >= 300 || others.some((y) => typeof y.patch !== "string" && Number(y.additions) > 0);
-  if (typeof removed.patch !== "string") return others.length ? undefined : null;
+  // Only files that could hold text matter (a binary file adds no lines).
+  const textual = others.filter((y) => typeof y.patch === "string" || Number(y.additions) > 0);
+  if (typeof removed.patch !== "string") return textual.length ? undefined : null;
   const gone = linesOf(removed.patch, "-");
-  if (gone.size < 3) return others.length ? undefined : null;
+  if (gone.size < 3) {
+    // Too few lines to measure a share: gone only if no line of it, however short, appears anywhere.
+    const any = new Set(String(removed.patch).split("\n").filter((l) => l.startsWith("-")).map(norm).filter(Boolean));
+    const somewhere = others.some((y) => typeof y.patch === "string" && [...linesOf(y.patch, "+")].concat(String(y.patch).split("\n").filter((l) => l.startsWith("+")).map(norm)).some((l) => any.has(l)));
+    return somewhere || unknown ? undefined : null;
+  }
   const added = new Map();
   const seenIn = new Map();
   for (const y of others) {
@@ -178,13 +186,22 @@ export function movedTo(removed, files) {
   }
   const hits = new Map();
   const matched = new Set();
+  // A file holding nearly all of it, shared lines included, is a copy: a
+  // file copied to two places has every line in two files, none unique.
+  const copies = [];
   for (const [y, there] of added) {
     let n = 0;
-    for (const l of gone) if (there.has(l) && seenIn.get(l) === 1) { n++; matched.add(l); }
-    if (n) hits.set(y, n);
+    let all = 0;
+    for (const l of gone) {
+      if (!there.has(l)) continue;
+      all++;
+      if (seenIn.get(l) === 1) { n++; matched.add(l); }
+    }
+    if (all / gone.size >= COPY_SHARE) copies.push(y);
+    if (n || all / gone.size >= COPY_SHARE) hits.set(y, Math.max(n, all));
   }
   const named = [...hits.keys()].filter((y) => y.status === "added" && base(y.filename) === base(removed.filename));
-  if (named.length || matched.size / gone.size >= MOVED_SHARE) return [...hits.entries()].sort((a, b) => b[1] - a[1]).map(([y]) => y);
+  if (copies.length || named.length || matched.size / gone.size >= MOVED_SHARE) return [...hits.entries()].sort((a, b) => b[1] - a[1]).map(([y]) => y);
   return unknown ? undefined : null;
 }
 // A commit reviewed at full coverage. Not the single-prompt paths' done: key.
@@ -1374,7 +1391,7 @@ async function stageThreads(ctx, run, save) {
           if (to === undefined) { x.state = "open"; continue; }
           if (!to) { x.state = x.kind === "peer" ? "open" : "fixed"; continue; }
           // A secrets file, where it was or where it went, is never shown to a model.
-          if (isSecretPath(x.path) || to.some((y) => isSecretPath(y.filename) || typeof y.patch !== "string")) { x.state = "open"; continue; }
+          if (isSecretPath(x.path) || to.some((y) => isSecretPath(y.filename))) { x.state = "open"; continue; }
           const text = to.map((y) => `=== its code moved to: ${y.filename} ===\n${shieldPatch(y.patch)}`).join("\n");
           if (text.length > MOVED_PATCH_CHARS) { x.state = "open"; continue; }
           x.near = text;

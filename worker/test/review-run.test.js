@@ -926,6 +926,9 @@ test("movedTo: code found again elsewhere has moved, wherever it went; code foun
   const t1 = add("t/new-a.test.js", "@@ -0,0 +1,4 @@\n" + [...lic, "it('parses', () => expect(parse('1')).toBe(1));"].map((l) => "+" + l).join("\n"));
   const t2 = add("t/new-b.test.js", "@@ -0,0 +1,4 @@\n" + [...lic, "it('formats', () => expect(fmt(1)).toBe('1'));"].map((l) => "+" + l).join("\n"));
   assert.equal(movedTo(withLic, [withLic, t1, t2]), null, "half its lines are shared headers: still gone");
+  // Copied whole to two places: every line is in two files, none unique, yet the code lives on.
+  const c1 = add("src/a/place.js", "@@ -0,0 +1,4 @@\n+const total = items.reduce((s, x) => s + x.price, 0);\n+if (total > limit) throw new Error('over the limit');\n+return { total, items: items.map((x) => x.id) };\n+// a comment line long enough to count"), c2 = add("src/b/place.js", "@@ -0,0 +1,4 @@\n+const total = items.reduce((s, x) => s + x.price, 0);\n+if (total > limit) throw new Error('over the limit');\n+return { total, items: items.map((x) => x.id) };\n+// a comment line long enough to count");
+  assert.deepEqual(names(movedTo(removed, [removed, c1, c2])).sort(), ["src/a/place.js", "src/b/place.js"]);
   // Lines that start with -- or ++ (SQL comments) are content: a moved SQL file is found.
   const sql = ["-- the users of the service, one row each", "-- the email is stored lower-cased and unique", "create table users (id integer primary key, email text unique);"];
   assert.deepEqual(names(movedTo({ filename: "db/a.sql", status: "removed", patch: "@@ -1,3 +0,0 @@\n" + sql.map((l) => "-" + l).join("\n") }, [{ filename: "db/a.sql", status: "removed" }, add("db/schema/users.sql", "@@ -0,0 +1,3 @@\n" + sql.map((l) => "+" + l).join("\n"))])), ["db/schema/users.sql"]);
@@ -936,7 +939,10 @@ test("movedTo: code found again elsewhere has moved, wherever it went; code foun
   assert.equal(movedTo(five, [five, add("src/one.js", "@@ -0,0 +1,1 @@\n+" + four[0])]), null, "20%: gone");
   assert.deepEqual(names(movedTo(five, [five, add("src/small.js", "@@ -0,0 +1,1 @@\n+" + four[0]), add("src/big.js", "@@ -0,0 +1,3 @@\n" + four.slice(1, 4).map((l) => "+" + l).join("\n"))])), ["src/big.js", "src/small.js"], "most of the code first");
   // Too few long lines to tell, while other files changed: not known. Short lines don't count.
-  assert.equal(movedTo({ filename: "a.js", status: "removed", patch: "@@ -1,2 +0,0 @@\n-const a = 1;\n-x();" }, [{ filename: "a.js" }, other]), undefined);
+  assert.equal(movedTo({ filename: "a.js", status: "removed", patch: "@@ -1,2 +0,0 @@\n-const a = 1;\n-x();" }, [{ filename: "a.js" }, other, add("b.js", "@@ -0,0 +1,1 @@\n+x();")]), undefined, "a short file whose line appears elsewhere: not known");
+  assert.equal(movedTo({ filename: "a.js", status: "removed", patch: "@@ -1,2 +0,0 @@\n-const a = 1;\n-x();" }, [{ filename: "a.js" }, other]), null, "a short file whose lines are nowhere: gone, not open for good");
+  // A patchless removed file, with only a binary file besides: nothing could hold its code.
+  assert.equal(movedTo({ ...removed, patch: undefined }, [removed, { filename: "logo.png", status: "added", additions: 0 }]), null);
   // Short lines ("a();") are too common to tell a move: three of them found again are still too few to compare.
   const shorts = { filename: "s.js", status: "removed", patch: "@@ -1,3 +0,0 @@\n-a();\n-b();\n-c();" };
   assert.equal(movedTo(shorts, [shorts, add("s2.js", "@@ -0,0 +1,3 @@\n+a();\n+b();\n+c();")]), undefined);
@@ -973,6 +979,7 @@ test("a finding on a file GitHub lists as removed, whose code moved to an added 
   const kept = await run("open");
   assert.equal(kept.judged.length, 1, "judged against where the code went");
   assert.match(kept.judged[0].since, /over the limit/, "the judge sees the moved code");
+  assert.equal(kept.judged[0].path, "src/old.js (removed; its code moved to src/new/place.js)", "the judge is told the code moved, and where");
   assert.deepEqual(kept.open, ["src/old.js"], "the problem moved with it: still open");
   const fixed = await run("fixed");
   assert.deepEqual(fixed.open, [], "the judge says fixed: closed");
