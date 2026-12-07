@@ -1025,8 +1025,10 @@ async function next(ctx, run, save, batches, at, nextStage) {
   // run is not out of quota, so the gate stays pending until something is reviewed.
   const stalled = left.some((b) => b.stallWait && b.waitUntil > now);
   const at_ = new Date(run.waitUntil).toISOString().slice(11, 16);
-  // The pass lasts OUTAGE_PASS_MS from the first neutral wait (Rishi, 7 Dec):
-  // a short outage blocks no one, a long one stops reading as a passed check.
+  // The pass lasts OUTAGE_PASS_MS from the run's first neutral wait (Rishi,
+  // 7 Dec: "after an hour of nothing reviewed, the check blocks merges"): a short
+  // outage blocks no one, a long one stops reading as a passed check. The hour
+  // counts from that first wait, not afresh for each outage in the run.
   const quiet = done.size === 0 && !stalled;
   if (quiet) run.neutralSince ??= now;
   const overdue = quiet && now - run.neutralSince >= OUTAGE_PASS_MS;
@@ -1041,6 +1043,9 @@ async function next(ctx, run, save, batches, at, nextStage) {
   // Wake when the pass runs out, so the status turns pending on time even when
   // the provider resets hours later (the message above keeps the reset time).
   if (neutral) run.waitUntil = Math.min(run.waitUntil, run.neutralSince + OUTAGE_PASS_MS);
+  // A pass still held (the pending write failed) is tried again within a
+  // minute, not left standing until the provider resets.
+  else if (run.heldSuccess && run.statusOk !== false) run.waitUntil = Math.min(run.waitUntil, now + 60_000);
   await save(run);
   return run.waitUntil;
 }

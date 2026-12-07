@@ -386,10 +386,16 @@ test("the outage pass lasts an hour: then the status is pending until a model ha
   assert.equal(last.state, "pending", "after an hour with nothing reviewed it blocks merges");
   assert.match(last.description, /^Review delayed: nothing reviewed for over an hour; waiting for a model provider to reset at \d\d:\d\d UTC; 0 of 18 files reviewed so far\.$/);
   assert.ok(at > s.getNow(), "and sleeps until the reset");
-  // A later step in the same outage stays pending.
-  s.setNow(s.getNow() + 30 * 60_000);
-  await stepRun(s.ctx, s.job.id);
-  assert.equal(s.github.statuses.at(-1).state, "pending");
+  // The reset comes and the providers are still out: still pending, no new pass.
+  const writes = s.github.statuses.length;
+  s.setNow(at);
+  s.env.LEDGER.map.clear();
+  for (let i = 0; i < 20; i++) {
+    at = await stepRun(s.ctx, s.job.id);
+    if (at > s.getNow()) break;
+  }
+  assert.ok(s.github.statuses.length > writes, "a status was written after the reset");
+  assert.equal(s.github.statuses.at(-1).state, "pending", "no fresh hour of passing in the same run");
   // The providers reset; the review finishes and passes.
   out = false;
   s.setNow(at);
@@ -400,6 +406,30 @@ test("the outage pass lasts an hour: then the status is pending until a model ha
   }
   assert.equal(s.github.posted.length, 1);
   assert.equal(s.github.statuses.at(-1).state, "success");
+});
+
+test("if the pending write at the hour fails, it is tried again within a minute, not at the reset", async () => {
+  const models = fakeModels({
+    gemini: { "gemini-3.5-flash-lite": () => geminiDay, "gemma-4-31b-it": () => geminiDay },
+    anthropic: () => reply(402, { error: { type: "billing_error", message: "Your credit balance is too low" } }),
+  });
+  const s = setup({ models });
+  await startRun(s.storage, s.job, s.getNow());
+  let at = null;
+  for (let i = 0; i < 20; i++) {
+    at = await stepRun(s.ctx, s.job.id);
+    if (at > s.getNow()) break;
+  }
+  assert.equal(s.github.statuses.at(-1).state, "success");
+  s.setNow(at);
+  const write = s.github.setStatus;
+  s.github.setStatus = async () => { throw new Error("github down"); };
+  at = await stepRun(s.ctx, s.job.id);
+  assert.ok(at - s.getNow() <= 60_000, `retried within a minute: ${(at - s.getNow()) / 60_000} min`);
+  s.github.setStatus = write;
+  s.setNow(at);
+  await stepRun(s.ctx, s.job.id);
+  assert.equal(s.github.statuses.at(-1).state, "pending", "the retry lands the pending status");
 });
 
 test("a file GitHub sent without its patch is diffed by the Worker and reviewed; its findings stay in the body", async () => {
