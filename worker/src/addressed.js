@@ -169,9 +169,21 @@ export function addressedNote(body, sha, first = null) {
   }
   // Inside a code block left open at the end (a comment edited by hand), the
   // trailing lines are the block's text, not notes: kept, and the note added.
-  const fences = lines.slice(0, end).filter((l) => /^\s*(```|~~~)/.test(l)).length;
-  if (!notes || fences % 2 === 1) return `${text}\n\n${note}`;
+  if (!notes || fenceOpenAfter(lines.slice(0, end))) return `${text}\n\n${note}`;
   return `${lines.slice(0, end).join("\n")}\n\n${note}`;
+}
+// Whether these lines leave a fenced code block open (CommonMark: a fence
+// closes only with the same character, at least as long, and nothing after).
+function fenceOpenAfter(lines) {
+  let open = null;
+  for (const l of lines) {
+    const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(l);
+    if (!m) continue;
+    const [ch, len, rest] = [m[1][0], m[1].length, m[2]];
+    if (!open) { if (!(ch === "`" && rest.includes("`"))) open = { ch, len }; }
+    else if (ch === open.ch && len >= open.len && rest.trim() === "") open = null;
+  }
+  return open !== null;
 }
 const EARLIER_NOTE = new RegExp(`^${ADDRESSED_MARK} Addressed in (?:commit [0-9a-f]{7}|commits [0-9a-f]{7} to [0-9a-f]{7})$`);
 
