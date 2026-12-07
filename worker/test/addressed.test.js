@@ -231,3 +231,17 @@ test("addressedNote names a range when the fix came in more than one commit, as 
   assert.equal(addressedNote("body", head, head), "body\n\n✅ Addressed in commit 04130ba");
   assert.equal(addressedNote("body", head, null), "body\n\n✅ Addressed in commit 04130ba");
 });
+
+test("addressedNote replaces its earlier note on a later commit instead of stacking another (ai-review#62)", () => {
+  const body = "**Major**\n\nText.";
+  const first = "c207f9c" + "0".repeat(33);
+  const one = addressedNote(body, "4a75191" + "0".repeat(33), first);
+  const two = addressedNote(one, "9b5798d" + "0".repeat(33), first);
+  assert.equal(two, "**Major**\n\nText.\n\n✅ Addressed in commits c207f9c to 9b5798d");
+  // A body that already stacked several (as GitHub shows on tankster-skills#3) is cleaned up.
+  const stacked = `${body}\n\n✅ Addressed in commits c207f9c to 4a75191\n\n✅ Addressed in commits c207f9c to 9b5798d`;
+  assert.equal(addressedNote(stacked, "c6f12a0" + "0".repeat(33), first), `${body}\n\n✅ Addressed in commits c207f9c to c6f12a0`);
+  // Text that only looks like a note, inside the finding, is kept.
+  const quoted = `${body}\n\nSays "✅ Addressed in commit abc1234" in a sentence.`;
+  assert.match(addressedNote(quoted, "1111111" + "0".repeat(33)), /in a sentence\.\n\n✅ Addressed in commit 1111111$/);
+});

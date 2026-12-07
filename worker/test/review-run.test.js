@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DRAFT_PARALLEL, STALLS_AT_ONCE, STALLS_PER_TRY, STEP_SUBREQUESTS, stallBackoffMs, dropRun, summaryText, activeRun, keepOpenFindings, listOpenFindings, mergeResults, rotatedChain, startRun, stepRun } from "../src/review-run.js";
+import { acceptThreads, DRAFT_PARALLEL, STALLS_AT_ONCE, STALLS_PER_TRY, STEP_SUBREQUESTS, stallBackoffMs, dropRun, summaryText, activeRun, keepOpenFindings, listOpenFindings, mergeResults, rotatedChain, startRun, stepRun } from "../src/review-run.js";
 import { config } from "../src/config.js";
 import { parseFindingsBlock } from "../src/review.js";
 import { askedFindings, memoryKv, memoryStorage, testSleep } from "./helpers.js";
@@ -1433,6 +1433,65 @@ test("peers: one thread that cannot be answered never stops the review, and is l
   await runAll(s);
   assert.equal(s.done[0].gaveUp, false);
   assert.deepEqual(s.github.resolved, []);
+});
+
+// GitHub refuses resolveReviewThread to an App whose Contents permission is
+// read only (TanksterAI/ai-review#62): graphql marks the error refused.
+const refusal = () => Object.assign(new Error("GitHub GraphQL failed: Resource not accessible by integration (at resolveReviewThread)"), { refused: true });
+
+test("a thread GitHub will not let the App resolve is accepted and left for a person; the review still passes", async () => {
+  // As on TanksterAI/tankster-skills#3: the finding's file was deleted.
+  const threads = [ownThread({ id: "PRRT_d", findingId: "dddd4444", commentId: 74, path: "worker/src/gone.js", body: "**Minor (bug): d**\n<sub>Potential issue · finding `dddd4444`</sub>\n\nd" })];
+  const since = () => ({ status: "ahead", files: [{ filename: "worker/src/gone.js", status: "removed" }] });
+  const github = threadsGithub({ files: SMALL, threads, since });
+  let tries = 0;
+  github.resolveThread = async (_r, id) => { github.calls.push(`resolve:${id}`); tries++; throw refusal(); };
+  const s = setup({ github, models: judging({}), env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+  const logs = [];
+  s.ctx.deps.log = (e) => logs.push(e);
+  await runAll(s);
+  assert.equal(s.done[0].gaveUp, false, "the review is not given up");
+  assert.equal(tries, 1, "a refusal is final: not asked again");
+  assert.equal(github.statuses.at(-1).state, "success");
+  assert.match(github.edits[0].body, /\n\n✅ Addressed in commit aaaaaaa$/, "the note still goes on");
+  assert.equal(await s.storage.get("accepted:PRRT_d"), true, "accepted: it no longer holds back approval");
+  assert.match(github.summaries[0].body, /Earlier findings: 1 earlier finding addressed, left for a person to resolve \(GitHub did not let the App resolve its thread\)\./);
+  assert.doesNotMatch(github.summaries[0].body, /still open/);
+  assert.ok(logs.some((e) => e.ev === "resolve_refused" && e.thread === "PRRT_d"));
+});
+
+test("an accepted thread the App could not resolve is not judged, edited or resolved again by a later review", async () => {
+  const github = threadsGithub({ files: SMALL, threads: [ownThread()], since: () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }] }) });
+  const models = judging({ "t:PRRT_a": "fixed" });
+  const s = setup({ github, models, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+  await acceptThreads(s.storage, ["PRRT_a"]);
+  await runAll(s);
+  assert.deepEqual(models.judged, []);
+  assert.deepEqual([github.edits, github.resolved], [[], []]);
+  assert.match(github.summaries[0].body, /1 earlier finding addressed, left for a person to resolve/);
+});
+
+test("any other failure to resolve is still retried, and the thread is resolved once GitHub answers", async () => {
+  const github = threadsGithub({ files: SMALL, threads: [ownThread()], since: () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }] }) });
+  const resolve = github.resolveThread;
+  let fail = true;
+  github.resolveThread = async (r, id) => { if (fail) { fail = false; throw new Error("GitHub GraphQL failed: Something went wrong"); } return resolve(r, id); };
+  const s = setup({ github, models: judging({ "t:PRRT_a": "fixed" }), env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+  await runAll(s);
+  assert.deepEqual(github.resolved, ["PRRT_a"]);
+  assert.equal(await s.storage.get("accepted:PRRT_a"), undefined);
+  assert.match(github.summaries[0].body, /1 earlier finding addressed and resolved\./);
+});
+
+test("peers: a refused resolve is not retried, the thread is left open, and the review finishes", async () => {
+  const s = peerSetup(twoOpinions(() => "fixed"));
+  let tries = 0;
+  s.github.resolveThread = async () => { tries++; throw refusal(); };
+  await runAll(s);
+  assert.equal(tries, 1);
+  assert.equal(s.done[0].gaveUp, false);
+  assert.equal(s.github.replies.length, 1, "the reply went out once");
+  assert.doesNotMatch(s.github.summaries[0].body, /other reviewers addressed and resolved/);
 });
 
 test("PEER_RESOLVE: trimmed, case-insensitive, no repeats, never our own App, off anywhere means none", async () => {

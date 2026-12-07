@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { READ_TIMEOUT_MS, commentIdOf, createEffects, MARKER, UNKNOWN_RESOLVER } from "../src/effects.js";
+import { READ_TIMEOUT_MS, commentIdOf, createEffects, isRefusal, MARKER, UNKNOWN_RESOLVER } from "../src/effects.js";
 
 function fakeApp(respond = () => ({})) {
   const log = { tokens: [], calls: [] };
@@ -568,4 +568,22 @@ test("installationTokenAll refuses anything but read permissions", async () => {
   const { createGithubApp } = await import("../src/github-app.js");
   const app = createGithubApp({ appId: 1, privateKeyPem: "x", fetcher: async () => { throw new Error("no network"); } });
   await assert.rejects(app.installationTokenAll({ contents: "write" }), /read-only/);
+});
+
+test("a GraphQL permission refusal is marked refused (final); other GraphQL errors are not", async () => {
+  const answer = { current: null };
+  const fx = createEffects({}, { app: fakeApp(() => answer.current) });
+  answer.current = { data: { resolveReviewThread: null }, errors: [{ type: "FORBIDDEN", path: ["resolveReviewThread"], message: "Resource not accessible by integration" }] };
+  const refused = await fx.resolveThread("TanksterAI/x", "PRRT_1").catch((e) => e);
+  assert.equal(isRefusal(refused), true);
+  assert.match(refused.message, /Resource not accessible by integration \(at resolveReviewThread\)/);
+  // The same words without a type are still a refusal.
+  answer.current = { errors: [{ message: "Resource not accessible by integration" }] };
+  assert.equal(isRefusal(await fx.resolveThread("TanksterAI/x", "PRRT_1").catch((e) => e)), true);
+  answer.current = { errors: [{ type: "INTERNAL", message: "Something went wrong" }] };
+  const other = await fx.resolveThread("TanksterAI/x", "PRRT_1").catch((e) => e);
+  assert.match(other.message, /GraphQL failed: Something went wrong/);
+  assert.equal(isRefusal(other), false);
+  assert.equal(isRefusal(new Error("x")), false);
+  assert.equal(isRefusal(undefined), false);
 });

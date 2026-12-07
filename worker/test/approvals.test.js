@@ -1491,6 +1491,37 @@ test("resolving that makes no progress is a failed attempt, not a loop", async (
   assert.equal(approvals(m.calls).length, 0);
 });
 
+// GitHub refuses resolveReviewThread to an App without Contents: write (ai-review#62).
+const refused = () => Object.assign(new Error("GitHub GraphQL failed: Resource not accessible by integration (at resolveReviewThread)"), { refused: true });
+
+test("resolve and approve still vouch for and approve when GitHub refuses the App the resolve; asked once each", async () => {
+  for (const cmd of ["resolve", "approve"]) {
+    const m = await make({ threads: [thread("t1", false), thread("t2", false)] });
+    m.fx.resolveThread = async (_r, id) => { m.calls.push(["resolveThread", id]); throw refused(); };
+    await m.obj.onEvent({ delivery: "d1", ev: { kind: "command", where: "conversation", repo, pr: 39, sender: { login: "rishitank", bot: false }, text: `@tankster-ai-review ${cmd}` } });
+    await drain(m.obj);
+    assert.deepEqual(m.calls.filter((c) => c[0] === "resolveThread").map((c) => c[1]), ["t1", "t2"]);
+    assert.deepEqual([...(await acceptedSet(m.storage))].sort(), ["t1", "t2"]);
+    assert.equal(approvals(m.calls).length, 1, cmd);
+  }
+  // As a reply in one thread: that thread is accepted.
+  const one = await make({ threads: [{ ...thread("t1", false), commentId: 101 }] });
+  one.fx.resolveThread = async () => { throw refused(); };
+  await one.obj.onEvent({ delivery: "d1", ev: { kind: "command", where: "thread", repo, pr: 39, sender: { login: "rishitank", bot: false }, commentId: 999, inReplyTo: 101, text: "@tankster-ai-review resolve" } });
+  await drain(one.obj);
+  assert.ok((await acceptedSet(one.storage)).has("t1"));
+});
+
+test("an unresolved thread blocks approval unless it was accepted (found fixed, or vouched for)", async () => {
+  const open = await make({ threads: [thread("t1", false)] });
+  await decide(open);
+  assert.equal(approvals(open.calls).length, 0);
+  const accepted = await make({ threads: [thread("t1", false)] });
+  await acceptThreads(accepted.storage, ["t1"]);
+  await decide(accepted);
+  assert.equal(approvals(accepted.calls).length, 1);
+});
+
 test("a merged pull request forgets its open findings, reopened threads and summary comment", async () => {
   const m = await make();
   await keepOpenFindings(m.storage, [{ id: "f1" }]);
