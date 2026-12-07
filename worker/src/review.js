@@ -28,10 +28,10 @@ export const ZWSP = String.fromCharCode(0x200b);
 
 // Files that are generated, vendored or lockfiles: noise for a reviewer and
 // expensive in tokens.
+// Lockfiles: any other lockfile too, as CodeRabbit skips them.
+export const LOCKFILES = [/(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|bun\.lockb?|go\.sum)$/, /\.lock$/];
 export const SKIP = [
-  /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|bun\.lockb?|go\.sum)$/,
-  // Any other lockfile, as CodeRabbit skips them.
-  /\.lock$/,
+  ...LOCKFILES,
   /\.min\.(js|css|mjs)$/,
   // Bundles with a content hash in the name, such as app.3f9a1c7e.js.
   // Hash lengths bundlers use (8, 10, 16, 20, 32), never one that starts like a

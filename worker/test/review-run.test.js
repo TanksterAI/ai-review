@@ -922,6 +922,8 @@ test("movedTo: gone only for a pure deletion; anything else that adds text is wh
   assert.equal(movedTo(removed, [removed, other, { filename: "data.csv", status: "modified" }]), undefined, "missing additions is not proof of none");
   assert.equal(movedTo(removed, [removed, { filename: "a.js", previous_filename: "b.js", status: "renamed", changes: 0 }]), null, "a pure rename hides nothing");
   assert.equal(movedTo(removed, [removed, { filename: "a.js", previous_filename: "b.js", status: "renamed", changes: 4 }]), undefined, "a rename with changes and no patch may");
+  assert.equal(movedTo(removed, [removed, { filename: "pnpm-lock.yaml", status: "modified", additions: 4000 }]), null, "a lockfile with no patch hides no moved code");
+  assert.equal(movedTo(removed, [removed, { filename: "data/cache.db", status: "added", additions: 40 }]), undefined, "a binary-named file that adds lines may be text");
   assert.equal(movedTo({ ...removed, patch: undefined }, [removed]), null, "its own patch not sent, nothing else");
   // Ordering among files holding none of its lines: the shortest first.
   const longer = add("src/zz.js", "@@\n+" + "x".repeat(200));
@@ -952,7 +954,8 @@ test("a finding on a file GitHub lists as removed, whose code moved to an added 
   const kept = await run("open");
   assert.equal(kept.judged.length, 1, "judged against where the code went");
   assert.match(kept.judged[0].since, /over the limit/, "the judge sees the moved code");
-  assert.equal(kept.judged[0].path, "src/old.js (removed; its code may be in src/new/place.js)", "the judge is told the code moved, and where");
+  assert.equal(kept.judged[0].path, "src/old.js");
+  assert.deepEqual(kept.judged[0].removed_to, ["src/new/place.js"], "the judge is told the code moved, and where");
   assert.deepEqual(kept.open, ["src/old.js"], "the problem moved with it: still open");
   const fixed = await run("fixed");
   assert.deepEqual(fixed.open, [], "the judge says fixed: closed");
