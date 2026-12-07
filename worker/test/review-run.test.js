@@ -758,7 +758,7 @@ test("earlier threads: fixed ones get CodeRabbit's note and are resolved; untouc
     // The model is unsure: open, never resolved on a guess.
     ownThread({ id: "PRRT_g", findingId: "eeee5555", commentId: 75, body: "**Minor (bug): g**\n<sub>Potential issue · finding `eeee5555`</sub>\n\ng" }),
   ];
-  const since = () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }, { filename: "worker/src/gone.js", status: "removed" }] });
+  const since = () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }, { filename: "worker/src/gone.js", status: "removed", patch: "@@ -1,3 +0,0 @@\n-export const goneOne = \"first deleted line\";\n-export const goneTwo = \"second deleted line\";\n-export const goneSix = \"third deleted line\";" }] });
   const models = judging({ "t:PRRT_a": "fixed", "t:PRRT_c": "present" });
   const s = setup({ github: threadsGithub({ files: SMALL, threads, since }), models, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
   await runAll(s);
@@ -898,16 +898,26 @@ test("findings with no thread (outside the diff) are kept as open findings, and 
   assert.deepEqual(await listOpenFindings(later.storage), []);
 });
 
-test("movedTo: a removed file whose lines reappear in an added file has moved; one whose lines don't is gone", () => {
+test("movedTo: code found again elsewhere has moved, wherever it went; code found nowhere is gone; unsure is undefined", () => {
   const removed = { filename: "src/old.js", status: "removed", patch: "@@ -1,4 +0,0 @@\n-const total = items.reduce((s, x) => s + x.price, 0);\n-if (total > limit) throw new Error('over the limit');\n-return { total, items: items.map((x) => x.id) };\n-// a comment line long enough to count" };
-  const added = { filename: "src/new/place.js", status: "added", patch: "@@ -0,0 +1,5 @@\n+// moved here\n+const total = items.reduce((s, x) => s + x.price, 0);\n+if (total > limit) throw new Error('over the limit');\n+return { total, items: items.map((x) => x.id) };\n+// a comment line long enough to count" };
-  const other = { filename: "src/unrelated.js", status: "added", patch: "@@ -0,0 +1,3 @@\n+export const one = 1111111;\n+export const two = 2222222;\n+export const three = 333333;" };
-  assert.equal(movedTo(removed, [removed, added, other])?.filename, "src/new/place.js");
+  const add = (filename, patch, status = "added") => ({ filename, status, patch });
+  const other = add("src/unrelated.js", "@@ -0,0 +1,3 @@\n+export const one = 1111111;\n+export const two = 2222222;\n+export const three = 333333;");
+  const names = (r) => r && r.map((y) => y.filename);
+  assert.deepEqual(names(movedTo(removed, [removed, add("src/new/place.js", "@@ -0,0 +1,5 @@\n+// moved here\n+const total = items.reduce((s, x) => s + x.price, 0);\n+if (total > limit) throw new Error('over the limit');\n+return { total, items: items.map((x) => x.id) };\n+// a comment line long enough to count"), other])), ["src/new/place.js"]);
+  // Split across two files, each with half: moved, to both.
+  assert.deepEqual(names(movedTo(removed, [removed, add("src/a.js", "@@ -0,0 +1,2 @@\n+const total = items.reduce((s, x) => s + x.price, 0);\n+if (total > limit) throw new Error('over the limit');"), add("src/b.js", "@@ -0,0 +1,2 @@\n+return { total, items: items.map((x) => x.id) };\n+// a comment line long enough to count")])).sort(), ["src/a.js", "src/b.js"]);
+  // Into a file that already existed, or one GitHub saw renamed.
+  assert.deepEqual(names(movedTo(removed, [removed, add("src/existing.js", "@@ -9,0 +10,4 @@\n+const total = items.reduce((s, x) => s + x.price, 0);\n+if (total > limit) throw new Error('over the limit');\n+return { total, items: items.map((x) => x.id) };\n+// a comment line long enough to count", "modified")])), ["src/existing.js"]);
+  assert.deepEqual(names(movedTo(removed, [removed, { ...add("src/z.js", "@@ -1,0 +1,4 @@\n+const total = items.reduce((s, x) => s + x.price, 0);\n+if (total > limit) throw new Error('over the limit');\n+return { total, items: items.map((x) => x.id) };\n+// a comment line long enough to count", "renamed"), previous_filename: "src/y.js" }])), ["src/z.js"]);
+  // Reformatted: indentation and spacing changed.
+  assert.deepEqual(names(movedTo(removed, [removed, add("src/fmt.js", "@@ -0,0 +1,4 @@\n+    const  total  =  items.reduce((s,  x)  =>  s  +  x.price,  0);\n+    if  (total  >  limit)  throw  new  Error('over  the  limit');\n+    return  {  total,  items:  items.map((x)  =>  x.id)  };\n+    //  a  comment  line  long  enough  to  count")])), ["src/fmt.js"]);
+  // Heavily edited, but a file of the same name appeared: moved.
+  assert.deepEqual(names(movedTo(removed, [removed, add("lib/old.js", "@@ -0,0 +1,1 @@\n+export default function rewritten() {}"), other])), ["lib/old.js"]);
   assert.equal(movedTo(removed, [removed, other]), null, "its lines are nowhere: gone");
-  assert.equal(movedTo(removed, [removed]), null, "nothing added: gone");
-  assert.equal(movedTo({ ...removed, patch: undefined }, [removed, added]), undefined, "no patch to compare, and files were added: not known");
-  assert.equal(movedTo({ ...removed, patch: undefined }, [removed]), null, "no patch, nothing added: gone");
-  assert.equal(movedTo(removed, [removed, { ...added, patch: undefined }]), undefined, "an added file sent without its patch may hold it");
+  assert.equal(movedTo(removed, [removed]), null, "nothing else in the comparison: gone");
+  assert.equal(movedTo({ ...removed, patch: undefined }, [removed, other]), undefined, "no patch to compare: not known");
+  assert.equal(movedTo({ ...removed, patch: undefined }, [removed]), null, "no patch, nothing else: gone");
+  assert.equal(movedTo(removed, [removed, { ...other, patch: undefined }]), undefined, "a file sent without its patch may hold it");
 });
 
 test("a finding on a file GitHub lists as removed, whose code moved to an added file, is judged there, not closed as fixed", async () => {
@@ -917,7 +927,9 @@ test("a finding on a file GitHub lists as removed, whose code moved to an added 
   const key = "e8e8e8e8@src/old.js:2";
   const run = async (verdict) => {
     const models = judging({ [`b:${key}`]: verdict });
-    const s = setup({ github: threadsGithub({ files: SMALL, pr: { head: { sha: NEXT } } }), models, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+    // The PR moved the file: its list names the old path (removed) and the new one (added).
+    const moved = [{ filename: "src/old.js", status: "removed", additions: 0, deletions: 4, patch: "@@ -1,4 +0,0 @@\n-x" }, { filename: "src/new/place.js", status: "added", additions: 5, deletions: 0, patch: "@@ -0,0 +1,1 @@\n+x" }];
+    const s = setup({ github: threadsGithub({ files: [...SMALL, ...moved], pr: { head: { sha: NEXT } } }), models, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
     await keepOpenFindings(s.storage, [finding]);
     const plain = s.github.compare.bind(s.github);
     s.github.compare = async (r, base, head) => (base === HEAD
@@ -935,6 +947,47 @@ test("a finding on a file GitHub lists as removed, whose code moved to an added 
   assert.deepEqual(kept.open, ["src/old.js"], "the problem moved with it: still open");
   const fixed = await run("fixed");
   assert.deepEqual(fixed.open, [], "the judge says fixed: closed");
+});
+
+test("a moved file's finding is never shown to a model when either path is a secrets file, or the moved code is too long", async () => {
+  const NEXT = "f".repeat(40);
+  const run = async (from, to, extra = 0) => {
+    const models = judging({});
+    const moved = [{ filename: from, status: "removed", additions: 0, deletions: 4, patch: "@@ -1,4 +0,0 @@\n-x" }, { filename: to, status: "added", additions: 4, deletions: 0, patch: "@@ -0,0 +1,1 @@\n+x" }];
+    const s = setup({ github: threadsGithub({ files: [...SMALL, ...moved], pr: { head: { sha: NEXT } } }), models, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+    await keepOpenFindings(s.storage, [{ id: "f9f9f9f9", path: from, line: 2, text: "x", sha: HEAD, severe: false }]);
+    const plain = s.github.compare.bind(s.github);
+    const pad = extra ? "\n" + Array.from({ length: extra }, (_, k) => `+const pad${k} = "${"y".repeat(60)}";`).join("\n") : "";
+    s.github.compare = async (r, base, head) => (base === HEAD
+      ? { status: "ahead", files: [{ filename: from, status: "removed", patch: "@@ -1,4 +0,0 @@\n-const total = items.reduce((s, x) => s + x.price, 0);\n-if (total > limit) throw new Error('over the limit');\n-return { total, items: items.map((x) => x.id) };\n-// a comment line long enough to count" }, { filename: to, status: "added", patch: "@@ -0,0 +1,4 @@\n+const total = items.reduce((s, x) => s + x.price, 0);\n+if (total > limit) throw new Error('over the limit');\n+return { total, items: items.map((x) => x.id) };\n+// a comment line long enough to count" + pad }] }
+      : plain(r, base, head));
+    await runAll(s);
+    return { judged: models.judged.flat().length, open: (await listOpenFindings(s.storage)).length };
+  };
+  assert.deepEqual(await run(".env", "config/app.conf"), { judged: 0, open: 1 }, "a removed secrets file: a person decides");
+  assert.deepEqual(await run("src/old.js", ".env.production"), { judged: 0, open: 1 }, "moved into a secrets file: a person decides");
+  assert.deepEqual(await run("src/old.js", "src/new.js", 400), { judged: 0, open: 1 }, "too long to show whole: a person decides");
+  assert.deepEqual(await run("src/old.js", "src/new.js"), { judged: 1, open: 1 }, "control: an ordinary move is judged");
+});
+
+test("a body finding outside the PR's files whose file moved only among files the PR doesn't change is closed; moved into one it does change, it is judged", async () => {
+  const NEXT = "f".repeat(40);
+  const run = async (to) => {
+    const models = judging({});
+    const s = setup({ github: threadsGithub({ files: SMALL, pr: { head: { sha: NEXT }, changed_files: SMALL.length } }), models, job: { full: true }, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+    await keepOpenFindings(s.storage, [{ id: "a1a1a1a1", path: "lib/base.js", line: 2, text: "came from main", sha: HEAD, severe: false }]);
+    const plain = s.github.compare.bind(s.github);
+    s.github.compare = async (r, base, head) => (base === HEAD
+      ? { status: "ahead", files: [{ filename: "lib/base.js", status: "removed", patch: "@@ -1,4 +0,0 @@\n-const total = items.reduce((s, x) => s + x.price, 0);\n-if (total > limit) throw new Error('over the limit');\n-return { total, items: items.map((x) => x.id) };\n-// a comment line long enough to count" }, { filename: to, status: "added", patch: "@@ -0,0 +1,4 @@\n+const total = items.reduce((s, x) => s + x.price, 0);\n+if (total > limit) throw new Error('over the limit');\n+return { total, items: items.map((x) => x.id) };\n+// a comment line long enough to count" }] }
+      : plain(r, base, head));
+    await runAll(s);
+    return { judged: models.judged.flat().length, open: (await listOpenFindings(s.storage)).map((f) => f.path), body: s.github.summaries.at(-1).body };
+  };
+  const away = await run("lib/elsewhere.js");
+  assert.deepEqual([away.judged, away.open], [0, []], "still not this PR's code: closed");
+  assert.match(away.body, /1 finding on files this pull request no longer changes closed/);
+  const into = await run("worker/src/m3.js");
+  assert.deepEqual([into.judged, into.open], [1, ["lib/base.js"]], "now in a file this PR changes: judged");
 });
 
 test("a full review closes body findings on files the pull request no longer changes, and keeps the rest", async () => {

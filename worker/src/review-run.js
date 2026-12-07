@@ -144,32 +144,46 @@ const APPLIES_PER_STEP = 10;
 const JUDGE_CHARS = 50_000;
 // A moved file's new patch shown whole to the judge: past this, a person decides.
 const MOVED_PATCH_CHARS = 12_000;
-// Where a removed file went, when GitHub listed it as removed and its code as
-// a new file (a rename it did not detect): the added file holding at least
-// half of the removed file's meaningful lines. null: nothing took them, the
-// file is gone. undefined: not known (the removed file's patch was not sent,
-// or the comparison was cut at 300 files, while files were added).
+// Where a removed file's code went, when GitHub listed it as removed but the
+// code lives on: a rename it did not detect, a split into several files, a
+// move into a file that already existed, or a reformat. Lines are compared
+// with whitespace collapsed, against every file that adds lines in the same
+// comparison. A file named as the removed one, anywhere, counts as a move too
+// (heavy edits leave few lines the same).
+// Returns the files the code went to, most of it first; null when the code is
+// gone (under 30% of its meaningful lines anywhere, nothing of the same name);
+// undefined when that cannot be told (a patch not sent, a cut comparison).
+const MOVED_SHARE = 0.3;
 export function movedTo(removed, files) {
-  const added = files.filter((y) => y.status === "added");
+  const norm = (l) => l.slice(1).replace(/\s+/g, " ").trim();
   const linesOf = (patch, sign) => new Set(String(patch).split("\n")
     .filter((l) => l.startsWith(sign) && !l.startsWith(sign.repeat(3)))
-    .map((l) => l.slice(1).trim()).filter((l) => l.length >= 8));
-  if (typeof removed.patch !== "string") return added.length || files.length >= 300 ? undefined : null;
+    .map(norm).filter((l) => l.length >= 8));
+  const base = (p) => String(p).split("/").pop();
+  const others = files.filter((y) => y !== removed && y.status !== "removed");
+  const named = others.filter((y) => base(y.filename) === base(removed.filename));
+  const unknown = files.length >= 300 || others.some((y) => typeof y.patch !== "string");
+  if (typeof removed.patch !== "string") return named.length ? named : others.length || unknown ? undefined : null;
   const gone = linesOf(removed.patch, "-");
-  if (gone.size < 3) return added.length || files.length >= 300 ? undefined : null;
-  let best = null;
-  let bestShare = 0;
-  for (const a of added) {
-    if (typeof a.patch !== "string") continue;
-    const there = linesOf(a.patch, "+");
-    let n = 0;
-    for (const l of gone) if (there.has(l)) n++;
-    const share = n / gone.size;
-    if (share > bestShare) { best = a; bestShare = share; }
+  const hits = new Map();
+  let matched = 0;
+  if (gone.size) {
+    const seen = new Set();
+    for (const y of others) {
+      if (typeof y.patch !== "string") continue;
+      const there = linesOf(y.patch, "+");
+      let n = 0;
+      for (const l of gone) if (there.has(l)) { n++; seen.add(l); }
+      if (n) hits.set(y, n);
+    }
+    matched = seen.size;
   }
-  if (bestShare >= 0.5) return best;
-  // Added files GitHub sent without a patch, or a cut comparison: it may be among them.
-  return added.some((a) => typeof a.patch !== "string") || files.length >= 300 ? undefined : null;
+  for (const y of named) if (!hits.has(y)) hits.set(y, 0);
+  const moved = named.length > 0 || (gone.size >= 3 && matched / gone.size >= MOVED_SHARE);
+  if (moved) return [...hits.entries()].sort((a, b) => b[1] - a[1]).map(([y]) => y);
+  // Too little to compare, or files it may be among were not all shown.
+  if ((gone.size < 3 && others.length) || unknown) return undefined;
+  return null;
 }
 // A commit reviewed at full coverage. Not the single-prompt paths' done: key.
 // The base branch is part of the mark: a retarget leaves the head the same but
@@ -1299,7 +1313,9 @@ async function stageThreads(ctx, run, save) {
       }
     }
     if (judged.length) ctx.deps.log?.({ ev: "threads_judged", repository: run.repo.full, pr: run.pr, threads: judged });
-    th = { items, open: earlier + inBody.length, resolved: 0, unchecked: null, peers, gone: 0 };
+    th = { items, open: earlier + inBody.length, resolved: 0, unchecked: null, peers, gone: 0,
+      // Kept only while a finding outside them waits on its comparison.
+      ...(prFiles && items.some((x) => x.outside) ? { prFiles: [...prFiles] } : {}) };
     if (!items.length) return done(th);
     return again(th);
   }
@@ -1328,10 +1344,16 @@ async function stageThreads(ctx, run, save) {
         const f = files.find((y) => y.filename === x.path || y.previous_filename === x.path);
         if (x.outside) {
           // The PR no longer changes this file against its base. Gone, unless
-          // the file moved since the finding: then it is judged where it went.
-          const moved = f && f.status !== "removed" && f.filename !== x.path;
-          // A removed file is decided below, as for any finding: it may have moved.
-          if (!moved && f?.status !== "removed") {
+          // the file moved since the finding into a file the PR does change:
+          // then it is judged where it went. Moved only among files the PR
+          // does not change, it is still not this PR's code.
+          const inPr = (y) => th.prFiles?.includes(y.filename);
+          const renamed = f && f.status !== "removed" && f.filename !== x.path;
+          if (f?.status === "removed") {
+            const to = movedTo(f, files);
+            if (to === undefined) { x.state = "open"; continue; }
+            if (!to || !to.some(inPr)) { x.state = "gone"; continue; }
+          } else if (!renamed || !inPr(f)) {
             x.state = !f && files.length >= 300 ? "open" : "gone";
             continue;
           }
@@ -1346,8 +1368,9 @@ async function stageThreads(ctx, run, save) {
           const to = movedTo(f, files);
           if (to === undefined) { x.state = "open"; continue; }
           if (!to) { x.state = x.kind === "peer" ? "open" : "fixed"; continue; }
-          if (isSecretPath(to.filename) || typeof to.patch !== "string") { x.state = "open"; continue; }
-          const text = shieldPatch(to.patch);
+          // A secrets file, where it was or where it went, is never shown to a model.
+          if (isSecretPath(x.path) || to.some((y) => isSecretPath(y.filename) || typeof y.patch !== "string")) { x.state = "open"; continue; }
+          const text = to.map((y) => `--- ${y.filename}\n${shieldPatch(y.patch)}`).join("\n");
           if (text.length > MOVED_PATCH_CHARS) { x.state = "open"; continue; }
           x.near = text;
           x.state = "judge";
