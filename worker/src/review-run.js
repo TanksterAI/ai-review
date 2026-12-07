@@ -156,6 +156,8 @@ const MOVED_PATCH_CHARS = 30_000;
 // Returns the files, null when gone, undefined when it cannot be told (the
 // removed file's patch not sent, a changed text file without its patch, or a
 // comparison cut at 300 files).
+// A secrets file under either name: a rename from .env still carries its lines.
+const secretFile = (y) => isSecretPath(y.filename) || (Boolean(y.previous_filename) && isSecretPath(y.previous_filename));
 export function movedTo(removed, files) {
   const norm = (l) => l.slice(1).replace(/\s+/g, " ").trim();
   // GitHub's per-file patch has no file headers: every - or + line is content.
@@ -1368,7 +1370,7 @@ async function stageThreads(ctx, run, save) {
           if (to === undefined) { x.state = "open"; continue; }
           if (!to) { x.state = x.kind === "peer" ? "open" : "fixed"; continue; }
           // A secrets file, where it was or where it went, is never shown to a model.
-          if (isSecretPath(x.path) || to.some((y) => isSecretPath(y.filename))) { x.state = "open"; continue; }
+          if (isSecretPath(x.path) || to.some(secretFile)) { x.state = "open"; continue; }
           const text = to.map((y) => `=== its code may be in: ${y.filename} ===\n${shieldPatch(y.patch)}`).join("\n");
           if (text.length > MOVED_PATCH_CHARS) { x.state = "open"; continue; }
           x.near = text;
@@ -1378,7 +1380,7 @@ async function stageThreads(ctx, run, save) {
         }
         if (typeof f.patch !== "string") { x.state = "open"; continue; }
         // A thread on a secrets file is never shown to a model: a person decides.
-        if (isSecretPath(x.path) || isSecretPath(f.filename)) { x.state = "open"; continue; }
+        if (isSecretPath(x.path) || secretFile(f)) { x.state = "open"; continue; }
         const near = nearHunks(shieldPatch(f.patch), x.line);
         if (!near.touched) { x.state = "untouched"; continue; }
         // Cut to fit: the model would judge part of the change. A person does.

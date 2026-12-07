@@ -828,10 +828,11 @@ test("earlier threads: no secret reaches the model that judges them, and a threa
   const threads = [
     ownThread({ diffHunk: `@@ -18,3 +18,3 @@\n+const apiKey = "${KEY}";` }),
     ownThread({ id: "PRRT_s", findingId: "ffff6666", commentId: 76, path: ".env", line: 1, originalLine: 1, diffHunk: "@@ -0,0 +1 @@\n+TOKEN=dotenv-secret-value", body: "**Minor (bug): s**\n<sub>Potential issue · finding `ffff6666`</sub>\n\ns" }),
+    ownThread({ id: "PRRT_r", findingId: "ffff7777", commentId: 77, path: "config/app.conf", line: 1, originalLine: 1, diffHunk: "@@ -0,0 +1 @@\n+DB_PASSWORD=hunter2", body: "**Minor (bug): r**\n<sub>Potential issue · finding `ffff7777`</sub>\n\nr" }),
   ];
   const near = `@@ -19,3 +19,3 @@\n keep();\n-const bound = n + 1;\n+const bound = n; // ${KEY}\n more();`;
-  const since = () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: near }, { filename: ".env", status: "modified", patch: "@@ -1 +1 @@\n-TOKEN=dotenv-secret-value\n+TOKEN=other-secret-value" }] });
-  const models = judging({ "t:PRRT_a": "fixed", "t:PRRT_s": "fixed" });
+  const since = () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: near }, { filename: ".env", status: "modified", patch: "@@ -1 +1 @@\n-TOKEN=dotenv-secret-value\n+TOKEN=other-secret-value" }, { filename: "config/app.conf", previous_filename: ".env.local", status: "renamed", patch: "@@ -1 +1 @@\n-DB_PASSWORD=hunter2\n+DB_PASSWORD=hunter3" }] });
+  const models = judging({ "t:PRRT_a": "fixed", "t:PRRT_s": "fixed", "t:PRRT_r": "fixed" });
   const s = setup({ github: threadsGithub({ files: SMALL, threads, since }), models, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
   await runAll(s);
   const sent = JSON.stringify(models.judged);
@@ -839,6 +840,7 @@ test("earlier threads: no secret reaches the model that judges them, and a threa
   assert.ok(!sent.includes(KEY), "the key in the old hunk and in the change since is blanked");
   assert.ok(!sent.includes("dotenv-secret-value") && !sent.includes("other-secret-value"));
   assert.ok(!s.github.resolved.includes("PRRT_s"), "a person decides on the secrets file's thread");
+  assert.ok(!sent.includes("hunter"), "a file renamed from a secrets file is not sent either");
 });
 
 test("a secrets file GitHub sent without a patch is never fetched, never stored and never counted against the limit", async () => {
@@ -963,7 +965,7 @@ test("a finding on a file GitHub lists as removed, whose code moved to an added 
 
 test("a moved file's finding is never shown to a model when either path is a secrets file, or the moved code is too long", async () => {
   const NEXT = "f".repeat(40);
-  const run = async (from, to, extra = 0) => {
+  const run = async (from, to, extra = 0, prev = null) => {
     const models = judging({});
     const moved = [{ filename: from, status: "removed", additions: 0, deletions: 4, patch: "@@ -1,4 +0,0 @@\n-x" }, { filename: to, status: "added", additions: 4, deletions: 0, patch: "@@ -0,0 +1,1 @@\n+x" }];
     const s = setup({ github: threadsGithub({ files: [...SMALL, ...moved], pr: { head: { sha: NEXT } } }), models, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
@@ -971,13 +973,14 @@ test("a moved file's finding is never shown to a model when either path is a sec
     const plain = s.github.compare.bind(s.github);
     const pad = extra ? "\n" + Array.from({ length: extra }, (_, k) => `+const pad${k} = "${"y".repeat(60)}";`).join("\n") : "";
     s.github.compare = async (r, base, head) => (base === HEAD
-      ? { status: "ahead", files: [{ filename: from, status: "removed", patch: "@@ -1,4 +0,0 @@\n-const total = items.reduce((s, x) => s + x.price, 0);\n-if (total > limit) throw new Error('over the limit');\n-return { total, items: items.map((x) => x.id) };\n-// a comment line long enough to count" }, { filename: to, status: "added", patch: "@@ -0,0 +1,4 @@\n+const total = items.reduce((s, x) => s + x.price, 0);\n+if (total > limit) throw new Error('over the limit');\n+return { total, items: items.map((x) => x.id) };\n+// a comment line long enough to count" + pad }] }
+      ? { status: "ahead", files: [{ filename: from, status: "removed", patch: "@@ -1,4 +0,0 @@\n-const total = items.reduce((s, x) => s + x.price, 0);\n-if (total > limit) throw new Error('over the limit');\n-return { total, items: items.map((x) => x.id) };\n-// a comment line long enough to count" }, { filename: to, ...(prev ? { status: "renamed", previous_filename: prev } : { status: "added" }), patch: "@@ -0,0 +1,4 @@\n+const total = items.reduce((s, x) => s + x.price, 0);\n+if (total > limit) throw new Error('over the limit');\n+return { total, items: items.map((x) => x.id) };\n+// a comment line long enough to count" + pad }] }
       : plain(r, base, head));
     await runAll(s);
     return { judged: models.judged.flat().length, open: (await listOpenFindings(s.storage)).length };
   };
   assert.deepEqual(await run(".env", "config/app.conf"), { judged: 0, open: 1 }, "a removed secrets file: a person decides");
   assert.deepEqual(await run("src/old.js", ".env.production"), { judged: 0, open: 1 }, "moved into a secrets file: a person decides");
+  assert.deepEqual(await run("src/old.js", "config/app.conf", 0, ".env"), { judged: 0, open: 1 }, "moved into a file renamed from a secrets file: a person decides");
   assert.deepEqual(await run("src/old.js", "src/new.js", 400), { judged: 0, open: 1 }, "too long to show whole: a person decides");
   assert.deepEqual(await run("src/old.js", "src/new.js"), { judged: 1, open: 1 }, "control: an ordinary move is judged");
 });
