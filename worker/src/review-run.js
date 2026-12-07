@@ -161,8 +161,12 @@ export function movedTo(removed, files) {
   // GitHub's per-file patch has no file headers: every - or + line is content.
   const linesOf = (patch, sign) => new Set(String(patch).split("\n").filter((l) => l.startsWith(sign)).map(norm).filter((l) => l.length >= 8));
   const others = files.filter((y) => y !== removed && y.status !== "removed");
-  // A file sent without its patch hides nothing when it adds no lines (a binary file, a pure rename).
-  if (files.length >= 300 || others.some((y) => typeof y.patch !== "string" && Number(y.additions) > 0)) return undefined;
+  // A file sent without its patch hides nothing only when it is a pure rename
+  // (no line changed) or a known binary type. Any other no-patch file may be
+  // text git diffs as binary (UTF-16, a NUL byte, a -diff attribute), which
+  // GitHub reports with additions 0, so it could hold the moved code.
+  const opaque = (y) => typeof y.patch !== "string" && !(y.status === "renamed" && Number(y.changes) === 0) && !BINARY_EXT.test(y.filename);
+  if (files.length >= 300 || others.some(opaque)) return undefined;
   const adds = others.filter((y) => typeof y.patch === "string" && y.patch.split("\n").some((l) => l.startsWith("+") && l.slice(1).trim()));
   if (!adds.length) return null;
   if (typeof removed.patch !== "string") return undefined;

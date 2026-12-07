@@ -917,6 +917,11 @@ test("movedTo: gone only for a pure deletion; anything else that adds text is wh
   assert.equal(movedTo(removed, [removed, other, { filename: "big.js", status: "added", additions: 900 }]), undefined);
   assert.equal(movedTo(removed, [removed, other, ...Array.from({ length: 298 }, (_, k) => add(`f${k}.js`, "@@\n+x"))]), undefined);
   assert.equal(movedTo({ ...removed, patch: undefined }, [removed, other]), undefined, "its own patch not sent, while text was added");
+  // Text git diffs as binary (UTF-16, a NUL byte, a -diff attribute) arrives with no patch and additions 0.
+  assert.equal(movedTo(removed, [removed, { filename: "src/new/place.js", status: "added", additions: 0 }]), undefined, "a no-patch text file may hold the code");
+  assert.equal(movedTo(removed, [removed, other, { filename: "data.csv", status: "modified" }]), undefined, "missing additions is not proof of none");
+  assert.equal(movedTo(removed, [removed, { filename: "a.js", previous_filename: "b.js", status: "renamed", changes: 0 }]), null, "a pure rename hides nothing");
+  assert.equal(movedTo(removed, [removed, { filename: "a.js", previous_filename: "b.js", status: "renamed", changes: 4 }]), undefined, "a rename with changes and no patch may");
   assert.equal(movedTo({ ...removed, patch: undefined }, [removed]), null, "its own patch not sent, nothing else");
   // Ordering among files holding none of its lines: the shortest first.
   const longer = add("src/zz.js", "@@\n+" + "x".repeat(200));
