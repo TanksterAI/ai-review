@@ -1531,6 +1531,30 @@ test("approve with more refused threads than one step resolves: each is asked on
   assert.equal(approvals(m.calls).length, 1);
 });
 
+test("the approval notice says which threads were left open for a person to resolve", async () => {
+  const m = await make({ threads: [thread("t1", false), thread("t2", false), thread("t3", true)] });
+  const summaries = [];
+  m.fx.upsertSummary = async (_r, _p, _id, body) => { summaries.push(body); return 9; };
+  await m.storage.put("summaryBase", "### Tankster AI Review");
+  m.fx.resolveThread = async () => { throw refused(); };
+  await m.obj.onEvent({ delivery: "d1", ev: { kind: "command", where: "conversation", repo, pr: 39, sender: { login: "rishitank", bot: false }, text: "@tankster-ai-review approve" } });
+  await drain(m.obj);
+  assert.equal(approvals(m.calls).length, 1);
+  assert.match(summaries.at(-1), /\*\*Automatic approval\*\*: approved at commit/);
+  assert.match(summaries.at(-1), /2 of its review threads are addressed \(or vouched for\) but still open: GitHub does not let the reviewer resolve threads without the Contents: write permission\. Resolve them by hand/);
+});
+
+test("resolve in a thread, retried after a refusal was recorded, does not ask GitHub again", async () => {
+  const m = await make({ threads: [{ ...thread("t1", false), commentId: 101 }] });
+  let asked = 0;
+  m.fx.resolveThread = async () => { asked++; throw refused(); };
+  await leaveOpen(m.storage, ["t1"]);
+  await m.obj.onEvent({ delivery: "d1", ev: { kind: "command", where: "thread", repo, pr: 39, sender: { login: "rishitank", bot: false }, commentId: 999, inReplyTo: 101, text: "@tankster-ai-review resolve" } });
+  await drain(m.obj);
+  assert.equal(asked, 0);
+  assert.ok((await acceptedSet(m.storage)).has("t1"));
+});
+
 test("an unresolved thread blocks approval unless it was left open (the App could not resolve it); an acceptance alone never does", async () => {
   const open = await make({ threads: [thread("t1", false)] });
   await decide(open);

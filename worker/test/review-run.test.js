@@ -1500,6 +1500,27 @@ test("summary counts: resolved, left open and still open in one review", async (
   assert.match(github.summaries[0].body, /Earlier findings: 1 earlier finding addressed and resolved; 2 earlier findings addressed, left for a person to resolve \(GitHub did not let the App resolve their threads\); 1 still open\./);
 });
 
+test("a refused thread stays done when a later thread's step fails: it is not edited or asked again", async () => {
+  const body = (id) => `**Minor (bug): ${id}**\n<sub>Potential issue · finding \`${id}\`</sub>\n\n${id}`;
+  const threads = [
+    ownThread({ id: "PRRT_A", findingId: "aaaa000a", commentId: 91, body: body("aaaa000a") }),
+    ownThread({ id: "PRRT_B", findingId: "aaaa000b", commentId: 92, body: body("aaaa000b") }),
+  ];
+  const github = threadsGithub({ files: SMALL, threads, since: () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }] }) });
+  const edit = github.editReviewComment;
+  let failB = true;
+  github.editReviewComment = async (r, id, b) => { if (id === 92 && failB) { failB = false; throw new Error("GitHub 502"); } return edit(r, id, b); };
+  let askedA = 0;
+  const resolve = github.resolveThread;
+  github.resolveThread = async (r, id) => { if (id === "PRRT_A") { askedA++; throw refusal(); } return resolve(r, id); };
+  const s = setup({ github, models: judging({ "t:PRRT_A": "fixed", "t:PRRT_B": "fixed" }), env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+  await runAll(s);
+  assert.equal(askedA, 1);
+  assert.equal(github.edits.filter((e) => e.id === 91).length, 1, "A's note is written once");
+  assert.deepEqual(github.resolved, ["PRRT_B"]);
+  assert.match(github.summaries[0].body, /1 earlier finding addressed and resolved; 1 earlier finding addressed, left for a person to resolve/);
+});
+
 test("any other failure to resolve is still retried, and the thread is resolved once GitHub answers", async () => {
   const github = threadsGithub({ files: SMALL, threads: [ownThread()], since: () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }] }) });
   const resolve = github.resolveThread;
