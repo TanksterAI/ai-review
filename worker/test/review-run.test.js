@@ -871,6 +871,35 @@ test("findings with no thread (outside the diff) are kept as open findings, and 
   assert.deepEqual(await listOpenFindings(later.storage), []);
 });
 
+test("a full review closes body findings on files the pull request no longer changes, and keeps the rest", async () => {
+  // A merge from main once brought package.json into the diff; it has left.
+  const NEXT = "f".repeat(40);
+  const gone = { id: "a4a42e5f", path: "package.json", line: 26, text: "revert zod", sha: HEAD, severe: true };
+  const kept = { id: "b5b5b5b5", path: "worker/src/m3.js", line: 3, text: "still here", sha: HEAD, severe: true };
+  const s = setup({ github: threadsGithub({ files: SMALL, pr: { head: { sha: NEXT }, changed_files: SMALL.length } }), models: fakeModels({ flag: "nothing-here.js" }), job: { full: true } });
+  await keepOpenFindings(s.storage, [gone, kept]);
+  await runAll(s);
+  const open = await listOpenFindings(s.storage);
+  assert.deepEqual(open.map((f) => f.path), ["worker/src/m3.js"], "only the finding on a file still in the PR stays");
+  assert.match(s.github.summaries.at(-1).body, /1 finding on files this pull request no longer changes closed/);
+});
+
+test("an incremental review, or a file list cut short, closes no body finding for a file it did not see", async () => {
+  const NEXT = "f".repeat(40);
+  const gone = { id: "a4a42e5f", path: "package.json", line: 26, text: "revert zod", sha: HEAD, severe: true };
+  // Incremental: the comparison lists only the new commits' files.
+  const inc = setup({ github: threadsGithub({ files: SMALL, pr: { head: { sha: NEXT }, changed_files: SMALL.length } }), models: fakeModels({ flag: "nothing-here.js" }), job: { since: HEAD } });
+  inc.github.compare = async () => ({ status: "ahead", files: SMALL.slice(0, 1) });
+  await keepOpenFindings(inc.storage, [gone]);
+  await runAll(inc);
+  assert.deepEqual((await listOpenFindings(inc.storage)).map((f) => f.path), ["package.json"]);
+  // Full, but GitHub says the PR changes more files than were listed.
+  const cut = setup({ github: threadsGithub({ files: SMALL, pr: { head: { sha: NEXT }, changed_files: SMALL.length + 5 } }), models: fakeModels({ flag: "nothing-here.js" }), job: { full: true } });
+  await keepOpenFindings(cut.storage, [gone]);
+  await runAll(cut);
+  assert.deepEqual((await listOpenFindings(cut.storage)).map((f) => f.path), ["package.json"]);
+});
+
 test("findings GitHub would not place inline (its 422 fallback) are kept as open findings, with those off the diff", async () => {
   const github = threadsGithub({ files: SMALL });
   github.postReview = async (_r, _p, review) => { github.posted.push(review); return { inline: 0 }; };

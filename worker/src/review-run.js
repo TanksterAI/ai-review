@@ -1130,6 +1130,21 @@ async function stagePost(ctx, run, save) {
 // A finding's occurrence: its id where it was reported. One finding id can be
 // reported at two places, and fixing one must not clear the other.
 export const occurrenceKey = (x) => `${x.id}@${x.path ?? ""}:${Number.isInteger(x.line) ? x.line : ""}`;
+// The paths a run's pull request changes, when the run listed every file of
+// the whole PR (not an incremental comparison, not cut at GitHub's limit);
+// otherwise null: what is missing from a partial list is not known to be gone.
+export async function filesOfWholeRun(storage, run) {
+  if (run.since || !Number.isInteger(run.files) || run.files <= 0) return null;
+  if (!(Number(run.changedFiles) > 0) || run.files < Number(run.changedFiles)) return null;
+  const names = new Set();
+  for (let i = 0; i < run.files; i++) {
+    const f = await storage.get(fileKey(run.id, i));
+    if (!f?.filename) return null;
+    names.add(f.filename);
+    if (f.previous_filename) names.add(f.previous_filename);
+  }
+  return names;
+}
 export async function keepOpenFindings(storage, items) {
   for (const x of items) {
     if (!x.id) continue;
@@ -1205,8 +1220,19 @@ async function stageThreads(ctx, run, save) {
       items.push({ kind: stranger ? "accept" : "thread", id: `t:${t.id}`, threadId: t.id, commentId: t.commentId, body: t.body, path: t.path, line: t.originalLine, original: t.diffHunk, since: t.originalCommit, severe: severeFinding(t.body), state: "new" });
     }
     const inBody = (await listOpenFindings(ctx.storage)).filter((f) => f.sha && f.sha !== run.headSha);
+    // A review that read the whole pull request, and every file of it, knows
+    // which files the PR still changes against its base. A body finding on a
+    // file no longer among them (a merge from the base brought that change,
+    // or the branch dropped it) points at code that is not this PR's: closed.
+    const prFiles = await filesOfWholeRun(ctx.storage, run);
+    let gone = 0;
     for (const f of inBody) {
       if (!f.path) continue;
+      if (prFiles && !prFiles.has(f.path)) {
+        await dropOpenFinding(ctx.storage, f.key ?? occurrenceKey(f));
+        gone++;
+        continue;
+      }
       const key = f.key ?? occurrenceKey(f);
       items.push({ kind: "body", id: `b:${key}`, findingKey: key, path: f.path, line: f.line, body: f.text, original: "", since: f.sha, severe: Boolean(f.severe), state: "new" });
     }
@@ -1233,7 +1259,7 @@ async function stageThreads(ctx, run, save) {
       }
     }
     if (judged.length) ctx.deps.log?.({ ev: "threads_judged", repository: run.repo.full, pr: run.pr, threads: judged });
-    th = { items, open: earlier + inBody.length, resolved: 0, unchecked: null, peers };
+    th = { items, open: earlier + inBody.length - gone, resolved: 0, unchecked: null, peers, gone };
     if (!items.length) return done(th);
     return again(th);
   }
@@ -1417,6 +1443,7 @@ export function summaryText({ headSha, summary, about, shown, actionable = shown
   if (threads) {
     const parts = [];
     if (threads.resolved) parts.push(`${plural(threads.resolved, "earlier finding")} addressed and resolved`);
+    if (threads.gone) parts.push(`${plural(threads.gone, "finding")} on files this pull request no longer changes closed`);
     if (threads.peersResolved) parts.push(`${plural(threads.peersResolved, "thread")} of other reviewers addressed and resolved`);
     const stillOpen = Math.max(0, threads.open - threads.resolved);
     if (stillOpen) parts.push(`${stillOpen} still open`);
