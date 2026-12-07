@@ -276,9 +276,16 @@ export function planNight({ pairs, caseRevs, cells, now, maxPairs, maxCells, sta
     const have = ids.map((id) => cells.get(`${p.id}|${id}`)).map((c, i) => (c && c.rev === caseRevs.get(ids[i]) ? c : null)).filter(Boolean);
     return { have: have.length, oldest: have.length ? Math.min(...have.map((c) => c.at ?? 0)) : 0 };
   };
-  // Candidate pairs (EVAL_CANDIDATES) first: they are what the window is
-  // for, and listed last they would wait behind every unrun free pair.
-  const order = eligible.map((p, i) => ({ p, i, ...standingOf(p) })).sort((a, b) => Number(Boolean(b.p.candidate)) - Number(Boolean(a.p.candidate)) || a.have - b.have || a.oldest - b.oldest || a.i - b.i).slice(0, maxPairs);
+  const ranked = eligible.map((p, i) => ({ p, i, ...standingOf(p) }));
+  // One candidate pair (EVAL_CANDIDATES) first each night: it is what the
+  // window is for, and listed last it would wait behind every unrun free
+  // pair. The one furthest along that still has cases to run, so a pair is
+  // finished (and reaches the gate's count) before the next is started; on a
+  // tie, list order (the live verifier first). The other slots go as before.
+  const open = ranked.filter((x) => x.p.candidate && x.have < ids.length);
+  const lead = open.sort((a, b) => b.have - a.have || a.i - b.i)[0];
+  const rest = ranked.filter((x) => x !== lead && !x.p.candidate).sort((a, b) => a.have - b.have || a.oldest - b.oldest || a.i - b.i);
+  const order = [...(lead ? [lead] : []), ...rest].slice(0, maxPairs);
   const queue = [];
   for (const { p } of order) {
     // A cell with no result (or a revised case) before one that is only stale,

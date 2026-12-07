@@ -162,19 +162,38 @@ test("EVAL_CANDIDATE_ROLE limits a candidate to the role being decided", () => {
   assert.ok(verifier.some((id) => id.endsWith(`>${sonnet}`)) && !verifier.some((id) => id.startsWith(`${sonnet}>`)));
 });
 
-test("planning: the candidate's pairs run first, not after every unrun pair listed before them", () => {
-  // As live on 7 Dec: many free pairs never run, Sonnet listed last, three pairs a night.
+test("planning: one candidate pair a night goes first, finished before the next is started", () => {
+  // As live on 7 Dec: many free pairs never run, Sonnet listed last.
   const env = { DRAFT_CHAIN: "gemini:g1,gemini:g2,gemini:g3,gemini:g4", VERIFY_CHAIN: "anthropic:claude-haiku-5-5", VERIFY_FALLBACK: "gemini:g1", EVAL_CANDIDATES: "anthropic:claude-sonnet-5-5", EVAL_CANDIDATE_ROLE: "drafter" };
   const pairs = buildPairs(env, config(env));
-  const sonnet = pairs.filter((p) => p.id.startsWith("anthropic:claude-sonnet-5-5>"));
+  const S = "anthropic:claude-sonnet-5-5>";
+  const sonnet = pairs.filter((p) => p.id.startsWith(S));
   assert.ok(sonnet.length >= 2 && sonnet.every((p) => p.candidate));
-  assert.ok(pairs.filter((p) => !p.id.startsWith("anthropic:claude-sonnet-5-5>")).every((p) => !p.candidate));
-  const caseRevs = new Map([["c1", "r1"], ["c2", "r2"]]);
-  const plan = planNight({ pairs, caseRevs, cells: new Map(), now: 1, maxPairs: 2, maxCells: 40, includePaid: true });
-  assert.ok(plan.length > 0 && plan.every((x) => x.pair.startsWith("anthropic:claude-sonnet-5-5>")), "tonight is the candidate's");
-  // Not on a night without paid pairs: the candidate is paid, so the free pairs go on.
-  const free = planNight({ pairs, caseRevs, cells: new Map(), now: 1, maxPairs: 2, maxCells: 40, includePaid: false });
-  assert.ok(free.length > 0 && free.every((x) => !x.pair.includes("sonnet")));
+  assert.ok(pairs.filter((p) => !p.id.startsWith(S)).every((p) => !p.candidate));
+  const caseRevs = new Map([["c1", "r1"], ["c2", "r2"], ["c3", "r3"]]);
+  const pairsOf = (plan) => [...new Set(plan.map((x) => x.pair))];
+  const night1 = planNight({ pairs, caseRevs, cells: new Map(), now: 1, maxPairs: 3, maxCells: 40, includePaid: true });
+  const p1 = pairsOf(night1);
+  assert.equal(p1[0], `${S}anthropic:claude-haiku-5-5`, "the live verifier's pair first");
+  assert.equal(p1.filter((id) => id.startsWith(S)).length, 1, "one candidate pair, so a capped night still runs free pairs");
+  assert.equal(p1.length, 3);
+  // Night 2: that pair half done; it is finished before another Sonnet pair starts.
+  const cells = new Map([[`${S}anthropic:claude-haiku-5-5|c1`, { at: 1, rev: "r1" }]]);
+  const night2 = planNight({ pairs, caseRevs, cells, now: 2, maxPairs: 3, maxCells: 40, includePaid: true });
+  assert.deepEqual(night2.filter((x) => x.pair.startsWith(S)).map((x) => x.pair + "|" + x.caseId), [`${S}anthropic:claude-haiku-5-5|c2`, `${S}anthropic:claude-haiku-5-5|c3`]);
+  // That pair done: the next Sonnet pair.
+  const done = new Map(["c1", "c2", "c3"].map((c, i) => [`${S}anthropic:claude-haiku-5-5|${c}`, { at: 1, rev: `r${i + 1}` }]));
+  const night3 = planNight({ pairs, caseRevs, cells: done, now: 2, maxPairs: 3, maxCells: 40, includePaid: true });
+  assert.ok(night3[0].pair.startsWith(S) && !night3[0].pair.endsWith("claude-haiku-5-5"));
+});
+
+test("buildPairs: with no role set a candidate is marked in either role; as verifier, only there", () => {
+  const base = { DRAFT_CHAIN: "gemini:g1", VERIFY_CHAIN: "anthropic:claude-haiku-5-5", VERIFY_FALLBACK: "gemini:g1", EVAL_CANDIDATES: "anthropic:claude-sonnet-5-5" };
+  const marked = (env) => buildPairs(env, config(env)).filter((p) => p.candidate).map((p) => p.id);
+  const S = "anthropic:claude-sonnet-5-5";
+  assert.ok(marked(base).some((id) => id.startsWith(S)) && marked(base).some((id) => id.endsWith(S)));
+  assert.ok(marked({ ...base, EVAL_CANDIDATE_ROLE: "verifier" }).every((id) => id.endsWith(`>${S}`)));
+  assert.deepEqual(marked({ ...base, EVAL_CANDIDATES: "" }), []);
 });
 
 test("planning: cells with no result, or a revised case, go before cells that are only stale, so a capped night reaches every case", () => {
