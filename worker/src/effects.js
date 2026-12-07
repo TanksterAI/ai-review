@@ -446,7 +446,9 @@ export function createEffects(env, deps = {}) {
             // are past 2^31 now, where the old Int databaseId fails.
             commentId: commentIdOf(c.fullDatabaseId ?? c.databaseId), body: String(c.body ?? ""), diffHunk: String(c.diffHunk ?? ""),
             originalCommit: c.originalCommit?.oid ?? null, findingId: findingIdOf(c.body),
-            resolvedBy: t.resolvedBy?.login ?? (unreadable.has(i) && t.isResolved ? UNKNOWN_RESOLVER : null),
+            // Resolved with no resolver to read (a deleted account, one GitHub
+            // won't show, or the field refused): unknown, never taken as a writer.
+            resolvedBy: t.resolvedBy?.login ?? (t.isResolved ? UNKNOWN_RESOLVER : null),
             // Has this App already answered in the thread (so a person may have reopened it)?
             repliedByUs: (t.tail?.nodes ?? []).some((n) => String(n?.body ?? "").includes(MARKER)),
           });
@@ -496,7 +498,7 @@ export function createEffects(env, deps = {}) {
             threads.push({
               id: t.id, resolved: Boolean(t.isResolved), outdated: Boolean(t.isOutdated), path: t.path ?? null,
               line: Number.isInteger(t.line) ? t.line : null, originalLine: Number.isInteger(t.originalLine) ? t.originalLine : null,
-              resolvedBy: t.resolvedBy?.login ?? null,
+              resolvedBy: t.resolvedBy?.login ?? (t.isResolved ? UNKNOWN_RESOLVER : null),
               comments: said.map((c) => ({ login: String(c?.author?.login ?? ""), type: c?.author?.__typename === "Bot" ? "Bot" : "User", association: c?.authorAssociation ?? null, body: String(c?.body ?? ""), at: c?.createdAt ?? null })),
             });
           }
