@@ -145,63 +145,41 @@ const APPLIES_PER_STEP = 10;
 const JUDGE_CHARS = 50_000;
 // A moved file's new patch shown whole to the judge: past this, a person decides.
 const MOVED_PATCH_CHARS = 12_000;
-// Where a removed file's code went, when GitHub listed it as removed but the
-// code lives on: a rename it did not detect, a split into several files, a
-// move into a file that already existed, or a reformat. Lines are compared
-// with whitespace collapsed, against every file that adds lines in the same
-// comparison. A line two or more of those files add (a licence header, a
-// common import) is boilerplate and never counts. An added file of the same
-// name with any matching line is a move too (heavy edits leave few the same).
-// Returns the files the code went to, most of it first; null when the code is
-// gone; undefined when that cannot be told (a removed file's patch not sent,
-// a changed text file sent without its patch, a cut comparison, or too few
-// lines to compare).
-const MOVED_SHARE = 0.3;
-const COPY_SHARE = 0.8;
+// Where a removed file's code went, when GitHub listed it as removed. A wrong
+// "gone" closes a still-real finding as fixed; a wrong "moved" only sends it
+// to the judge, and it stays open if the judge cannot settle it. So: gone only
+// when almost none of its meaningful lines (8 characters or more, whitespace
+// collapsed) appear anywhere the comparison adds lines; otherwise moved, to
+// every file holding any of them, most first. A move, a split, a copy, a
+// reformat and a move into an existing file all keep enough lines to be
+// found. Shared lines (a licence header) can make a deleted file look moved:
+// that fails safe, to the judge.
+// Returns the files, null when gone, undefined when it cannot be told (the
+// removed file's patch not sent, a changed text file without its patch, or a
+// comparison cut at 300 files, while the lines were not found).
+const GONE_BELOW = 0.1;
 export function movedTo(removed, files) {
   const norm = (l) => l.slice(1).replace(/\s+/g, " ").trim();
   // GitHub's per-file patch has no file headers: every - or + line is content.
   const linesOf = (patch, sign) => new Set(String(patch).split("\n").filter((l) => l.startsWith(sign)).map(norm).filter((l) => l.length >= 8));
-  const base = (p) => String(p).split("/").pop();
   const others = files.filter((y) => y !== removed && y.status !== "removed");
   // A file sent without its patch hides nothing when it adds no lines (a binary file, a pure rename).
   const unknown = files.length >= 300 || others.some((y) => typeof y.patch !== "string" && Number(y.additions) > 0);
-  // Only files that could hold text matter (a binary file adds no lines).
   const textual = others.filter((y) => typeof y.patch === "string" || Number(y.additions) > 0);
   if (typeof removed.patch !== "string") return textual.length ? undefined : null;
   const gone = linesOf(removed.patch, "-");
-  if (gone.size < 3) {
-    // Too few lines to measure a share: gone only if no line of it, however short, appears anywhere.
-    const any = new Set(String(removed.patch).split("\n").filter((l) => l.startsWith("-")).map(norm).filter(Boolean));
-    const somewhere = others.some((y) => typeof y.patch === "string" && [...linesOf(y.patch, "+")].concat(String(y.patch).split("\n").filter((l) => l.startsWith("+")).map(norm)).some((l) => any.has(l)));
-    return somewhere || unknown ? undefined : null;
-  }
-  const added = new Map();
-  const seenIn = new Map();
+  // Nothing meaningful to have moved (only braces and short lines): gone.
+  if (!gone.size) return null;
+  const hits = new Map();
+  const found = new Set();
   for (const y of others) {
     if (typeof y.patch !== "string") continue;
     const there = linesOf(y.patch, "+");
-    added.set(y, there);
-    for (const l of there) seenIn.set(l, (seenIn.get(l) ?? 0) + 1);
-  }
-  const hits = new Map();
-  const matched = new Set();
-  // A file holding nearly all of it, shared lines included, is a copy: a
-  // file copied to two places has every line in two files, none unique.
-  const copies = [];
-  for (const [y, there] of added) {
     let n = 0;
-    let all = 0;
-    for (const l of gone) {
-      if (!there.has(l)) continue;
-      all++;
-      if (seenIn.get(l) === 1) { n++; matched.add(l); }
-    }
-    if (all / gone.size >= COPY_SHARE) copies.push(y);
-    if (n || all / gone.size >= COPY_SHARE) hits.set(y, Math.max(n, all));
+    for (const l of gone) if (there.has(l)) { n++; found.add(l); }
+    if (n) hits.set(y, n);
   }
-  const named = [...hits.keys()].filter((y) => y.status === "added" && base(y.filename) === base(removed.filename));
-  if (copies.length || named.length || matched.size / gone.size >= MOVED_SHARE) return [...hits.entries()].sort((a, b) => b[1] - a[1]).map(([y]) => y);
+  if (found.size / gone.size >= GONE_BELOW) return [...hits.entries()].sort((a, b) => b[1] - a[1]).map(([y]) => y);
   return unknown ? undefined : null;
 }
 // A commit reviewed at full coverage. Not the single-prompt paths' done: key.
