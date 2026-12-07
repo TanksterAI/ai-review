@@ -1521,6 +1521,18 @@ test("a refused thread stays done when a later thread's step fails: it is not ed
   assert.match(github.summaries[0].body, /1 earlier finding addressed and resolved; 1 earlier finding addressed, left for a person to resolve/);
 });
 
+test("a thread left open while the review ran (a writer's command was refused) is not edited or asked again", async () => {
+  const github = threadsGithub({ files: SMALL, threads: [ownThread()], since: () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }] }) });
+  const s = setup({ github, models: judging({ "t:PRRT_a": "fixed" }), env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+  // The mark lands after the threads were judged, before they are applied.
+  const fetch = s.ctx.deps.fetch;
+  s.ctx.deps.fetch = async (...a) => { const r = await fetch(...a); if (fetch.judged.length) await leaveOpen(s.storage, ["PRRT_a"]); return r; };
+  await runAll(s);
+  assert.equal(fetch.judged.length, 1, "it was judged fixed first");
+  assert.deepEqual([github.edits, github.resolved], [[], []]);
+  assert.match(github.summaries[0].body, /1 earlier finding addressed, left for a person to resolve/);
+});
+
 test("any other failure to resolve is still retried, and the thread is resolved once GitHub answers", async () => {
   const github = threadsGithub({ files: SMALL, threads: [ownThread()], since: () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }] }) });
   const resolve = github.resolveThread;
