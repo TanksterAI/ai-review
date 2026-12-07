@@ -13,6 +13,13 @@ const suite = (n = 2, defects = [{ path: "src/a.js", from: 3, to: 3 }]) => JSON.
 const repoFiles = (request, suiteText) => ({ file: async (_r, path) => (path === "bench/request.json" ? request : path === "bench/suite.json" ? suiteText : null) });
 const run = (e, request, suiteText) => benchTick(e, { effects: repoFiles(request, suiteText), now: () => NOW, sleep: (ms) => (ms >= 60_000 ? new Promise(() => {}) : Promise.resolve()), fetch: async () => new Response("{}", { status: 404 }) });
 
+test("parseRequest: refute is a boolean, kept only when true; anything else refuses the request", () => {
+  assert.equal(parseRequest(JSON.stringify({ id: "r8", refute: true })).refute, true);
+  assert.equal(parseRequest(JSON.stringify({ id: "r8", refute: false })).refute, undefined);
+  assert.equal(parseRequest(JSON.stringify({ id: "r8" })).refute, undefined);
+  assert.equal(parseRequest(JSON.stringify({ id: "r8", refute: "yes" })), null);
+});
+
 test("parseRequest and parseSuite refuse anything unusable", () => {
   assert.equal(parseRequest("nope"), null);
   assert.equal(parseRequest('{"id":"a b"}'), null);

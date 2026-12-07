@@ -882,7 +882,7 @@ async function stageDraft(ctx, run, save) {
     const prepared = batchPrepared(asPlan(plan, batches), i);
     const context = await contextOf(ctx, run, prepared);
     const tag = randomTag();
-    const { instructions, input } = buildPrompt({ repository: run.repo.full, title: run.title, body: run.body, prepared, tag, pass: { index: i + 1, total: batches.length }, context, conversation: renderContext(conversationBuilt, { tag, max: ctx.cfg.conversationChars }).text });
+    const { instructions, input } = buildPrompt({ repository: run.repo.full, title: run.title, body: run.body, prepared, tag, pass: { index: i + 1, total: batches.length }, context, refute: ctx.env.REFUTE_CHECKS === "on", conversation: renderContext(conversationBuilt, { tag, max: ctx.cfg.conversationChars }).text });
     const chars = instructions.length + input.length;
     const providers = createProviders(bctx.env, ctx.cfg, rotatedChain(chain, i + (b.stalls ?? 0), demoted), bctx.deps);
     const d = await draftWithChain({ providers, instructions, modelInput: input, chars, cfg: ctx.cfg, deps: bctx.deps, started, repository: run.repo.full, pr: run.pr, budget: mine });

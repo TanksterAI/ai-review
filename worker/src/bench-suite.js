@@ -6,7 +6,7 @@
 // what to do, and the default branch is protected, so only a merged change
 // can start a run.
 //
-//   bench/request.json  {id, chain?, verify_chain?, escalate_chain?, verify?, repeats?, max_usd?}
+//   bench/request.json  {id, chain?, verify_chain?, escalate_chain?, verify?, refute?, repeats?, max_usd?}
 //   bench/suite.json    {cases: [{id, title?, body?, files: [...], defects: [{path, from, to}]}]}
 //
 // A run starts when `id` differs from the one last finished. Each tick (the
@@ -90,6 +90,11 @@ export function parseRequest(text) {
   if (r.repeats !== undefined) {
     if (!Number.isInteger(r.repeats) || r.repeats < 1 || r.repeats > MAX_REPEATS) return null;
     out.repeats = r.repeats;
+  }
+  // The refutation pass (issue #36), measured before it is used.
+  if (r.refute !== undefined) {
+    if (typeof r.refute !== "boolean") return null;
+    if (r.refute) out.refute = true;
   }
   const cap = r.max_usd === undefined ? DEFAULT_MAX_USD : Number(r.max_usd);
   out.maxUsd = Number.isFinite(cap) && cap > 0 ? Math.min(cap, CEILING_USD) : DEFAULT_MAX_USD;
@@ -239,7 +244,7 @@ export async function benchTick(env, { effects, now = () => Date.now(), sleep, f
     let result;
     let retry = false;
     try {
-      const out = await runBench(env, { title: c.title, body: c.body, files: c.files, verify: request.verify, ...(request.chain ? { chain: request.chain } : {}), ...(request.verifyChain ? { verify_chain: request.verifyChain } : {}), ...(request.escalateChain ? { escalate_chain: request.escalateChain } : {}) }, { now, sleep, fetch: fetchImpl });
+      const out = await runBench(env, { title: c.title, body: c.body, files: c.files, verify: request.verify, ...(request.refute ? { refute: true } : {}), ...(request.chain ? { chain: request.chain } : {}), ...(request.verifyChain ? { verify_chain: request.verifyChain } : {}), ...(request.escalateChain ? { escalate_chain: request.escalateChain } : {}) }, { now, sleep, fetch: fetchImpl });
       if (out.code === 200 && out.body.status === "benched" && !out.body.verified?.stopped) {
         const shown = out.body.shown ?? [];
         result = { id: c.id, rep, split: splitOf(c.id), ok: true, drafter: out.body.drafter, ...scoreCase(c.defects ?? [], shown), ...stageLosses(c.defects ?? [], out.body), ...usageOf(out.body.usage) };

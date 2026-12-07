@@ -74,7 +74,7 @@ function fakeModels({ flag = "worker/src/m3.js", gemini = {}, anthropic = null, 
     if (url.includes("generativelanguage")) {
       const model = decodeURIComponent(/models\/([^:]+):/.exec(url)[1]);
       const text = body.contents[0].parts[0].text;
-      calls.push({ model, files: shownFiles(text), text });
+      calls.push({ model, files: shownFiles(text), text, system: JSON.stringify(body.systemInstruction ?? body.system_instruction ?? "") });
       const over = gemini[model]?.(calls.filter((c) => c.model === model).length);
       if (over) return over;
       const findings = [];
@@ -1304,6 +1304,16 @@ test("context and conversation: both reach the drafter and the verifier, each is
   assert.match(d2, /<<<BEGIN OTHER PEOPLE AND BOTS ON THIS PULL REQUEST/);
   assert.match(noCtx.github.posted[0].body, /- Context: off; models saw the diff only\./);
   assert.match(noCtx.github.posted[0].body, /- Conversation: read/);
+});
+
+test("REFUTE_CHECKS=on adds the refutation pass to the drafting prompt; unset, it is not there", async () => {
+  const on = contextScenario({ env: { REFUTE_CHECKS: "on" } });
+  await runAll(on);
+  const prompt = (s) => { const c = s.models.calls.find((x) => x.files?.includes("src/auth.js")); return `${c.system}\n${c.text}`; };
+  assert.match(prompt(on), /try to defeat it/);
+  const off = contextScenario();
+  await runAll(off);
+  assert.doesNotMatch(prompt(off), /try to defeat it/);
 });
 
 test("context: CONTEXT=off sends the diff alone, reads nothing extra, and says so", async () => {
