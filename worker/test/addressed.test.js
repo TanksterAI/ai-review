@@ -240,3 +240,11 @@ test("addressedNote replaces its own earlier note on a thread left open, never a
   assert.match(twice, /Addressed in commits aaaaaaa to bbbbbbb$/);
   assert.equal(addressedNote(once, "a".repeat(40)), once, "the same note is left as it is");
 });
+
+test("addressedNote keeps a person's text beside or after the note", async () => {
+  const { addressedNote } = await import("../src/addressed.js");
+  const once = addressedNote("finding", "a".repeat(40));
+  const edited = `${once} (not really, see below)`;
+  assert.match(addressedNote(edited, "b".repeat(40)), /not really, see below/);
+  assert.match(addressedNote(`${once}\r\n`, "b".repeat(40)).replace(/\r/g, ""), /^finding\n\n✅ Addressed in commit bbbbbbb$/);
+});
