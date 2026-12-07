@@ -35,6 +35,7 @@
 // State lives in the Durable Object's storage under run:<job id>, so a step
 // that fails (the alarm throws and is retried) repeats only itself.
 
+import { UNKNOWN_RESOLVER } from "./effects.js";
 import { MAX_CALLER_SYMBOLS, MAX_CONTEXT_FILES, MAX_CONTEXT_FILE_CHARS, MAX_GUIDE_FILES, MAX_TESTS, GUIDE_FILE_CHARS, batchContext, callerHits, changedSymbols, contextLine, indexTests, isSecretPath, parseTree, pickGuidelines, redact, ruleScope, shieldFile, shieldPatch, shieldSecrets, testsFor } from "./context.js";
 import { batchPrepared, coverageOf, onlyHidden, planReview, prLimitReason, skipReason, trimLongLines } from "./coverage.js";
 import { unifiedDiff } from "./linediff.js";
@@ -925,7 +926,7 @@ async function stageDraft(ctx, run, save) {
     const prepared = batchPrepared(asPlan(plan, batches), i);
     const context = await contextOf(ctx, run, prepared);
     const tag = randomTag();
-    const { instructions, input } = buildPrompt({ repository: run.repo.full, title: run.title, body: run.body, prepared, tag, pass: { index: i + 1, total: batches.length }, context, conversation: renderContext(conversationBuilt, { tag, max: ctx.cfg.conversationChars }).text });
+    const { instructions, input } = buildPrompt({ repository: run.repo.full, title: run.title, body: run.body, prepared, tag, pass: { index: i + 1, total: batches.length }, context, refute: ctx.env.REFUTE_CHECKS === "on", conversation: renderContext(conversationBuilt, { tag, max: ctx.cfg.conversationChars }).text });
     const chars = instructions.length + input.length;
     const providers = createProviders(bctx.env, ctx.cfg, rotatedChain(chain, i + (b.stalls ?? 0), demoted), bctx.deps);
     const d = await draftWithChain({ providers, instructions, modelInput: input, chars, cfg: ctx.cfg, deps: bctx.deps, started, repository: run.repo.full, pr: run.pr, budget: mine });
@@ -1256,9 +1257,11 @@ async function stageThreads(ctx, run, save) {
     // writer resolves it.
     const writers = new Map();
     const unendorsed = async (t) => {
-      if (!t.resolved || !t.resolvedBy || t.resolvedBy === login || accepted.has(t.id) || typeof fx.canWrite !== "function") return false;
-      if (!writers.has(t.resolvedBy)) writers.set(t.resolvedBy, await fx.canWrite(run.repo.full, t.resolvedBy));
-      return !writers.get(t.resolvedBy);
+      if (!t.resolved || t.resolvedBy === login || accepted.has(t.id) || typeof fx.canWrite !== "function") return false;
+      // No resolver read: someone unknown, never a writer (#59).
+      const by = t.resolvedBy || UNKNOWN_RESOLVER;
+      if (!writers.has(by)) writers.set(by, await fx.canWrite(run.repo.full, by));
+      return !writers.get(by);
     };
     const items = [];
     let earlier = 0;

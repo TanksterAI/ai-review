@@ -381,6 +381,10 @@ These are Worker settings for now; a per-repository key (`reviews.profile` in `.
 - **A typical review:** 6–8 findings, 2 of them escalated, comes to about $0.03–0.05, paid from the plan's monthly API credit, in at most 5 verifier calls.
 - **Limits:** `ANTHROPIC_DAILY_USD_CAP` ($6) bounds any one day. Past it, the free fallback verifiers take over. Workers AI verification counts against `DAILY_NEURON_CAP` like drafting.
 
+## The refutation pass (measured first)
+
+With `REFUTE_CHECKS=on`, the drafting prompt adds three instructions (`REFUTE_INSTRUCTIONS` in `worker/src/review.js`, issue #36). Where a change adds or alters a check that decides what is allowed (a gate, a validation, a permission check, a threshold, a hash, signature or id comparison, a test that guards safety), the drafter tries to defeat it. It names an input the check lets through but should refuse, or the reverse. It considers the other side of a comparison being broken or extreme, a flag the checked party sets for itself, a file that changes between the check and its use, and a path that can be spelled two ways. It reports an input it can build from the code shown as an issue; a suspicion it cannot build is reported as any unsure finding is, at minor severity. It is off by default, and with it off the prompt is unchanged. A bench request turns it on for one run with `"refute": true`, so it is measured before reviews use it.
+
 ## Review context
 
 A model shown only a diff cannot tell a missing check from one that sits a few lines above the hunk, in the caller, or in the project's own rules. So each batch is shown, as read-only data beside its diff:

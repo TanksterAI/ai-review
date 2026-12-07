@@ -377,8 +377,10 @@ test("ownThreads: the tolerated resolver error is pinned to its own thread, its 
     page([thread({ id: "C", isResolved: true, resolvedBy: null }), thread({ id: "D", isResolved: true, resolvedBy: null }), thread({ id: "E", isResolved: false, resolvedBy: null })], [forbidden(at(1)), forbidden(at(2))]),
   ];
   const list = await createEffects({}, { app: fakeApp(() => pages.shift()) }).ownThreads("TanksterAI/x", 3, "tankster-ai-review");
-  assert.deepEqual(list.map((t) => [t.id, t.resolvedBy]), [["A", "rishitank"], ["B", null], ["C", null], ["D", UNKNOWN_RESOLVER], ["E", null]],
-    "page one's B and page two's C have no error of their own; an open thread (E) has no resolver to doubt");
+  // B and C have no error of their own, but are resolved with no resolver
+  // read (a deleted account, say): unknown too, never a writer (#59). An open
+  // thread (E) has no resolver to doubt.
+  assert.deepEqual(list.map((t) => [t.id, t.resolvedBy]), [["A", "rishitank"], ["B", UNKNOWN_RESOLVER], ["C", UNKNOWN_RESOLVER], ["D", UNKNOWN_RESOLVER], ["E", null]]);
   // A longer or shorter path, or no data at all, is not tolerated.
   for (const [errors, data] of [[[forbidden([...at(0), "login"])], true], [[forbidden(at(0).slice(0, 5))], true], [[forbidden(at(0))], false]]) {
     const body = data ? page([thread({ isResolved: true, resolvedBy: null })], errors) : { data: null, errors };
@@ -465,6 +467,15 @@ test("the context reads (file list, file text, code search) each have a deadline
   assert.ok(READ_TIMEOUT_MS > 0 && READ_TIMEOUT_MS <= 60_000);
   await fx.pullRequest("TanksterAI/x", 7);
   assert.equal(app.log.calls[3].timeoutMs, undefined);
+});
+
+test("conversation: a thread resolved with no resolver read is resolved by someone unknown; an open one by no one (#59)", async () => {
+  const node = (id, isResolved, resolvedBy) => ({ id, isResolved, isOutdated: false, path: "a.js", line: 1, originalLine: 1, resolvedBy, head: { nodes: [] }, tail: { nodes: [] } });
+  const app = fakeApp((m, path) => (path === "/graphql"
+    ? { data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [node("R1", true, null), node("R2", true, { login: "rishitank" }), node("O1", false, null)] } } } } }
+    : []));
+  const conv = await createEffects({}, { app }).conversation("TanksterAI/x", 3);
+  assert.deepEqual(conv.threads.map((x) => [x.id, x.resolvedBy]), [["R1", UNKNOWN_RESOLVER], ["R2", "rishitank"], ["O1", null]]);
 });
 
 test("conversation: comments, reviews and every thread's replies, as who wrote them; bounded pages", async () => {
