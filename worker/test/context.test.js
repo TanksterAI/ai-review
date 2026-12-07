@@ -670,3 +670,14 @@ test("JWK redaction: the forms a key is written in, out of view of kty, and line
     assert.ok(Date.now() - t0 < 1500, `took ${Date.now() - t0} ms`);
   }
 });
+
+test("JWK redaction without kty leaves ordinary code: identifiers, paths and SQL", async () => {
+  const { redact } = await import("../src/context.js");
+  for (const code of [
+    "const d = computeDistanceBetweenTwoPointsOnTheMap(a, b);",
+    "p: /usr/local/share/applications/some-long-path-name",
+    "q = select_everything_from_the_orders_table_now",
+    "k = AVeryLongConstantNameWithoutAnyDigitsInItAtAll",
+  ]) assert.equal(redact(code), code, code);
+  assert.ok(!redact('d = "jpsQnnGQmL-YBIffH1136cspYG6-0iY7X1fCE9-E9LI"').includes("jpsQnn"), "key-like material is still blanked");
+});

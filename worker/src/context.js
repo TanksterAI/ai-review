@@ -145,7 +145,16 @@ const JWK_KTY = /["']?\bkty["']?[ \t]*[:=]/i;
 const jwkMember = (min) => new RegExp(`(^|[^A-Za-z0-9_])((?:\\\\)?["']?)(d|p|q|dp|dq|qi|k)\\2([ \\t]*[:=][ \\t]*)((?:\\\\)?["']?)[A-Za-z0-9_+/-]{${min},}={0,2}`, "g");
 const JWK_LONG = jwkMember(32);
 const JWK_SHORT = jwkMember(16);
-const redactJwk = (text, jwk = false) => text.replace(jwk || JWK_KTY.test(text) ? JWK_SHORT : JWK_LONG, "$1$2$3$2$4$5[redacted]");
+// Without kty in view, a value counts as key material only if it mixes upper
+// case, lower case and digits, as random base64 does and code rarely does
+// (computeDistanceBetweenPoints, a file path or SQL keep their text).
+const keyLike = (v) => /[A-Z]/.test(v) && /[a-z]/.test(v) && /\d/.test(v);
+const redactJwk = (text, jwk = false) => (jwk || JWK_KTY.test(text)
+  ? text.replace(JWK_SHORT, "$1$2$3$2$4$5[redacted]")
+  : text.replace(JWK_LONG, (m, a, q, name, sep, vq) => {
+    const v = m.slice(a.length + q.length + name.length + q.length + sep.length + vq.length);
+    return keyLike(v) ? `${a}${q}${name}${q}${sep}${vq}[redacted]` : m;
+  }));
 
 export function redact(text, { jwk = false } = {}) {
   let t = redactJwk(String(text ?? ""), jwk);
