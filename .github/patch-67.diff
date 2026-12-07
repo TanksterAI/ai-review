@@ -1,0 +1,120 @@
+diff --git a/worker/src/addressed.js b/worker/src/addressed.js
+index 87dd380..ea50f17 100644
+--- a/worker/src/addressed.js
++++ b/worker/src/addressed.js
+@@ -183,7 +183,7 @@ function fenceOpenAfter(lines) {
+     if (!m) continue;
+     const [ch, len, rest] = [m[1][0], m[1].length, m[2]];
+     if (!open) { if (!(ch === "`" && rest.includes("`"))) open = { ch, len }; }
+-    else if (ch === open.ch && len >= open.len && rest.trim() === "") open = null;
++    else if (ch === open.ch && len >= open.len && /^[ \t]*$/.test(rest)) open = null;
+   }
+   return open !== null;
+ }
+diff --git a/worker/src/pr-state.js b/worker/src/pr-state.js
+index d9181c7..e5cb5e1 100644
+--- a/worker/src/pr-state.js
++++ b/worker/src/pr-state.js
+@@ -1972,7 +1972,8 @@ export class PrState {
+     const threads = typeof fx.ownThreads === "function" ? await fx.ownThreads(key.repo, key.pr, slug) : [];
+     // As decide: an unresolved thread counts as open unless it was left open.
+     const leftOpen = await leftOpenSet(this.ctx.storage);
+-    const open = threads.filter((t) => !t.resolved && !leftOpen.has(t.id)).length + (await listOpenFindings(this.ctx.storage)).length;
++    // Nitpicks never block, as in decide.
++    const open = threads.filter((t) => !t.resolved && !leftOpen.has(t.id) && !nitpickFinding(t.body)).length + (await listOpenFindings(this.ctx.storage)).length;
+     if (open) { await say(`${open === 1 ? "1 finding is" : `${open} findings are`} still open.`); return undefined; }
+     if (typeof fx.ciState !== "function") { await say("the checks on the latest commit could not be read."); return undefined; }
+     const raw = await fx.ciState(key.repo, head);
+diff --git a/worker/src/review-run.js b/worker/src/review-run.js
+index 1712562..adcbb8e 100644
+--- a/worker/src/review-run.js
++++ b/worker/src/review-run.js
+@@ -1469,6 +1469,15 @@ async function stageThreads(ctx, run, save) {
+     x.state = "resolved";
+   }
+   if (fixed.length > APPLIES_PER_STEP) return again(th);
++  // A thread still open here may have been left open by a writer's command
++  // since (GitHub refused it): the summary reports it as decide treats it.
++  for (const x of th.items) {
++    if (x.kind !== "thread" || x.state !== "open") continue;
++    if (await reopenedNow(x.threadId)) continue;
++    if ((await ctx.storage.get(`${LEFT_OPEN}${x.threadId}`)) !== true) continue;
++    x.state = "resolved";
++    th.refused = (th.refused ?? 0) + 1;
++  }
+   return done(th);
+ }
+ 
+diff --git a/worker/test/addressed.test.js b/worker/test/addressed.test.js
+index 52ad1f2..fab619c 100644
+--- a/worker/test/addressed.test.js
++++ b/worker/test/addressed.test.js
+@@ -265,6 +265,11 @@ test("addressedNote replaces its earlier note on a later commit instead of stack
+     const odd = `Finding\n\n\`\`\`md${sep}info\n✅ Addressed in commit abc1234`;
+     assert.equal(addressedNote(odd, "1111111" + "0".repeat(33)), `${odd}\n\n✅ Addressed in commit 1111111`);
+   }
++  // A closing fence takes only spaces or tabs after it.
++  for (const sep of ["\u2028", "\u2029"]) {
++    const odd = `Finding\n\n\`\`\`md\n\`\`\`${sep}\n✅ Addressed in commit abc1234`;
++    assert.equal(addressedNote(odd, "1111111" + "0".repeat(33)), `${odd}\n\n✅ Addressed in commit 1111111`);
++  }
+   // A fence closes only with its own marker, at least as long.
+   for (const open of ["Finding\n\n```md\n~~~\n✅ Addressed in commit abc1234", "Finding\n\n````md\n```\n✅ Addressed in commit abc1234", "Finding\n\n```md\n``` not a close\n✅ Addressed in commit abc1234"]) {
+     assert.equal(addressedNote(open, "1111111" + "0".repeat(33)), `${open}\n\n✅ Addressed in commit 1111111`, open);
+diff --git a/worker/test/approvals.test.js b/worker/test/approvals.test.js
+index 09adfb7..81c0386 100644
+--- a/worker/test/approvals.test.js
++++ b/worker/test/approvals.test.js
+@@ -1545,7 +1545,7 @@ test("the approval notice says which threads were left open for a person to reso
+ });
+ 
+ test("the notice counts a nitpick thread left open too", async () => {
+-  const nit = { ...thread("n1", false), body: "**Nitpick (style): x**\n<sub>Nitpick · finding `abcd1234`</sub>\n\nx" };
++  const nit = { ...thread("n1", false), body: "**Trivial (maintainability): Name it better**\n<sub>Nitpick · finding `aaaaaaaa`</sub>\n\nx" };
+   const m = await make({ threads: [nit] });
+   const summaries = [];
+   m.fx.upsertSummary = async (_r, _p, _id, body) => { summaries.push(body); return 9; };
+diff --git a/worker/test/approve-trust.test.js b/worker/test/approve-trust.test.js
+index e598cc7..85d139a 100644
+--- a/worker/test/approve-trust.test.js
++++ b/worker/test/approve-trust.test.js
+@@ -437,6 +437,17 @@ test("an agent's approve treats a thread left open (GitHub refused the App) as d
+   }
+ });
+ 
++test("an agent's approve is not held back by an open nitpick thread", async () => {
++  const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE] } });
++  const said = [];
++  m.fx.comment = async (_r, _p, body) => { said.push(body); };
++  m.fx.ciState = async () => green;
++  m.fx.ownThreads = async () => [{ id: "PRRT_n", resolved: false, body: "**Trivial (maintainability): Name it better**\n<sub>Nitpick · finding `aaaaaaaa`</sub>\n\nx" }];
++  await say(m, `@tankster-ai-review approve${FOOTER}`);
++  await run(m);
++  assert.equal(approved(m.calls).length, 1, said.join("\n"));
++});
++
+ test("an agent's resolve is not taken; a person's approve without the footer works as before", async () => {
+   const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE] } });
+   const said = [];
+diff --git a/worker/test/review-run.test.js b/worker/test/review-run.test.js
+index d04839e..46dd17c 100644
+--- a/worker/test/review-run.test.js
++++ b/worker/test/review-run.test.js
+@@ -1673,6 +1673,17 @@ test("a thread left open while the review ran (a writer's command was refused) i
+   assert.match(github.summaries[0].body, /1 earlier finding addressed, left for a person to resolve/);
+ });
+ 
++test("a thread judged still present but left open by a writer's command meanwhile is reported as left open", async () => {
++  const github = threadsGithub({ files: SMALL, threads: [ownThread()], since: () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }] }) });
++  const s = setup({ github, models: judging({ "t:PRRT_a": "present" }), env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
++  const fetch = s.ctx.deps.fetch;
++  s.ctx.deps.fetch = async (...a) => { const r = await fetch(...a); if (fetch.judged.length) await leaveOpen(s.storage, ["PRRT_a"]); return r; };
++  await runAll(s);
++  assert.deepEqual([github.edits, github.resolved], [[], []]);
++  assert.match(github.summaries[0].body, /1 earlier finding addressed, left for a person to resolve/);
++  assert.doesNotMatch(github.summaries[0].body, /still open/);
++});
++
+ test("any other failure to resolve is still retried, and the thread is resolved once GitHub answers", async () => {
+   const github = threadsGithub({ files: SMALL, threads: [ownThread()], since: () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }] }) });
+   const resolve = github.resolveThread;
