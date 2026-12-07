@@ -421,6 +421,22 @@ test("an agent's approve refuses, and says why, when the work is not finished; i
   }
 });
 
+test("an agent's approve treats a thread left open (GitHub refused the App) as decide does, and an acceptance alone as open", async () => {
+  const { leaveOpen, acceptThreads } = await import("../src/review-run.js");
+  for (const [mark, approves] of [[leaveOpen, true], [acceptThreads, false]]) {
+    const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE] } });
+    const said = [];
+    m.fx.comment = async (_r, _p, body) => { said.push(body); };
+    m.fx.ciState = async () => green;
+    m.fx.ownThreads = async () => [{ id: "PRRT_x", resolved: false }];
+    await mark(m.storage, ["PRRT_x"]);
+    await say(m, `@tankster-ai-review approve${FOOTER}`);
+    await run(m);
+    assert.equal(approved(m.calls).length, approves ? 1 : 0, said.join("\n"));
+    if (!approves) assert.match(said.join("\n"), /1 finding is still open/);
+  }
+});
+
 test("an agent's resolve is not taken; a person's approve without the footer works as before", async () => {
   const m = await make({ state: { trustedThrough: null, lastDrafters: [LITE] } });
   const said = [];
