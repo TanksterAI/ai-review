@@ -6,7 +6,7 @@
 // what to do, and the default branch is protected, so only a merged change
 // can start a run.
 //
-//   bench/request.json  {id, chain?, verify_chain?, escalate_chain?, verify?, repeats?, max_usd?}
+//   bench/request.json  {id, chain?, verify_chain?, escalate_chain?, verify?, refute?, repeats?, max_usd?}
 //   bench/suite.json    {cases: [{id, title?, body?, files: [...], defects: [{path, from, to}]}]}
 //
 // A run starts when `id` differs from the one last finished. Each tick (the
@@ -90,6 +90,11 @@ export function parseRequest(text) {
   if (r.repeats !== undefined) {
     if (!Number.isInteger(r.repeats) || r.repeats < 1 || r.repeats > MAX_REPEATS) return null;
     out.repeats = r.repeats;
+  }
+  // The refutation pass (issue #36), measured before it is used.
+  if (r.refute !== undefined) {
+    if (typeof r.refute !== "boolean") return null;
+    if (r.refute) out.refute = true;
   }
   const cap = r.max_usd === undefined ? DEFAULT_MAX_USD : Number(r.max_usd);
   out.maxUsd = Number.isFinite(cap) && cap > 0 ? Math.min(cap, CEILING_USD) : DEFAULT_MAX_USD;
@@ -239,7 +244,7 @@ export async function benchTick(env, { effects, now = () => Date.now(), sleep, f
     let result;
     let retry = false;
     try {
-      const out = await runBench(env, { title: c.title, body: c.body, files: c.files, verify: request.verify, ...(request.chain ? { chain: request.chain } : {}), ...(request.verifyChain ? { verify_chain: request.verifyChain } : {}), ...(request.escalateChain ? { escalate_chain: request.escalateChain } : {}) }, { now, sleep, fetch: fetchImpl });
+      const out = await runBench(env, { title: c.title, body: c.body, files: c.files, verify: request.verify, ...(request.refute ? { refute: true } : {}), ...(request.chain ? { chain: request.chain } : {}), ...(request.verifyChain ? { verify_chain: request.verifyChain } : {}), ...(request.escalateChain ? { escalate_chain: request.escalateChain } : {}) }, { now, sleep, fetch: fetchImpl });
       if (out.code === 200 && out.body.status === "benched" && !out.body.verified?.stopped) {
         const shown = out.body.shown ?? [];
         result = { id: c.id, rep, split: splitOf(c.id), ok: true, drafter: out.body.drafter, ...scoreCase(c.defects ?? [], shown), ...stageLosses(c.defects ?? [], out.body), ...usageOf(out.body.usage) };
@@ -271,7 +276,8 @@ export async function benchTick(env, { effects, now = () => Date.now(), sleep, f
   const finished = state.next >= units;
   if (finished || stopped === "spend cap") {
     const t = totals(state.results);
-    const summary = { id: state.id, at: new Date(now()).toISOString(), stopped: stopped ?? null, of: state.of, ...t, ...summarise(state.results, cases.length, request.repeats), usd: Math.round((t.usd + num(state.spare)) * 10_000) / 10_000, incomplete: t.failed > 0 || state.next < state.of };
+    // A run with the refutation pass says so, so it is never read as one without it.
+    const summary = { id: state.id, at: new Date(now()).toISOString(), stopped: stopped ?? null, of: state.of, ...(request.refute ? { refute: true } : {}), ...t, ...summarise(state.results, cases.length, request.repeats), usd: Math.round((t.usd + num(state.spare)) * 10_000) / 10_000, incomplete: t.failed > 0 || state.next < state.of };
     await env.LEDGER.put(LAST, JSON.stringify(summary), { expirationTtl: 30 * 24 * 3600 });
     await env.LEDGER.put(DONE, state.id, { expirationTtl: 30 * 24 * 3600 });
     await env.LEDGER.delete(RUN);
@@ -286,7 +292,7 @@ export async function lastBench(env) {
     const last = readJson(await env.LEDGER.get(LAST));
     const run = readJson(await env.LEDGER.get(RUN));
     if (!last && !run) return null;
-    const keep = (o) => Object.fromEntries(["id", "at", "stopped", "of", "cases", "failed", "defects", "found", "shown", "tp", "fp", "usd", "neurons", "recall", "precision", "draftedFound", "lostGrounding", "lostChecker", "incomplete", "repeats", "completeRepeats", "spread", "splits"].filter((k) => o?.[k] !== undefined).map((k) => [k, o[k]]));
+    const keep = (o) => Object.fromEntries(["id", "refute", "at", "stopped", "of", "cases", "failed", "defects", "found", "shown", "tp", "fp", "usd", "neurons", "recall", "precision", "draftedFound", "lostGrounding", "lostChecker", "incomplete", "repeats", "completeRepeats", "spread", "splits"].filter((k) => o?.[k] !== undefined).map((k) => [k, o[k]]));
     return { ...keep(last), ...(run ? { running: { id: run.id, done: run.next, of: run.of } } : {}) };
   } catch (e) {
     // The daily KV limit is the route's to report (503), not a missing value.
