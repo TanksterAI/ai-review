@@ -286,7 +286,11 @@ export function planNight({ pairs, caseRevs, cells, now, maxPairs, maxCells, sta
   // finished (and reaches the gate's count) before the next is started; on a
   // tie, list order (the live verifier first). The other slots go as before.
   const open = ranked.filter((x) => x.p.candidate && x.have < ids.length);
-  const lead = open.sort((a, b) => b.have - a.have || a.i - b.i)[0];
+  // A pair whose only cases left have errored before goes after one with a
+  // case never tried: a case that fails every night would otherwise hold the
+  // lead for good and the next candidate pair would never start.
+  const untried = (x) => ids.some((id) => { const c = cells.get(`${x.p.id}|${id}`); return !c || c.rev !== caseRevs.get(id); });
+  const lead = open.sort((a, b) => Number(untried(b)) - Number(untried(a)) || b.have - a.have || a.i - b.i)[0];
   const rest = ranked.filter((x) => x !== lead && !x.p.candidate).sort((a, b) => a.have - b.have || a.oldest - b.oldest || a.i - b.i);
   const order = [...(lead ? [lead] : []), ...rest].slice(0, maxPairs);
   const queue = [];

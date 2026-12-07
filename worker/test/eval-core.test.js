@@ -214,6 +214,19 @@ test("planning: an errored cell is not a result, and the lead candidate pair doe
   assert.equal(planNight({ pairs, caseRevs, cells: errored, now, maxPairs: 1, maxCells: 40, includePaid: true })[0].pair, "cand");
 });
 
+test("planning: a case that fails every night does not hold the lead from the next candidate pair", () => {
+  const pairs = [{ id: "cand", paid: true, candidate: true }, { id: "cand2", paid: true, candidate: true }];
+  const caseRevs = new Map([["c1", "r1"], ["c2", "r2"]]);
+  const now = 100 * 3600_000;
+  const old = now - 24 * 3600_000;
+  const cells = new Map([["cand|c1", { at: old, rev: "r1" }], ["cand|c2", { at: old, rev: "r2", error: "the drafter gave no usable answer", kind: "failed" }]]);
+  const plan = planNight({ pairs, caseRevs, cells, now, maxPairs: 1, maxCells: 40, includePaid: true });
+  assert.equal(plan[0].pair, "cand2", "the next pair starts");
+  // Once every candidate pair has only errored cases left, they are retried.
+  const both = new Map([...cells, ["cand2|c1", { at: old, rev: "r1" }], ["cand2|c2", { at: old, rev: "r2", error: "x", kind: "failed" }]]);
+  assert.deepEqual(planNight({ pairs, caseRevs, cells: both, now, maxPairs: 1, maxCells: 40, includePaid: true }), [{ pair: "cand", caseId: "c2" }]);
+});
+
 test("buildPairs: with no role set a candidate is marked in either role; as verifier, only there", () => {
   const base = { DRAFT_CHAIN: "gemini:g1", VERIFY_CHAIN: "anthropic:claude-haiku-5-5", VERIFY_FALLBACK: "gemini:g1", EVAL_CANDIDATES: "anthropic:claude-sonnet-5-5" };
   const marked = (env) => buildPairs(env, config(env)).filter((p) => p.candidate).map((p) => p.id);
