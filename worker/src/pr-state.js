@@ -1387,6 +1387,13 @@ export class PrState {
   // what is open before the head's review: withheld beats pending.
   // It does everything an ordinary decision does, so a waiting one covers an
   // ordinary request (never the reverse), and it is never a withdrawal.
+  // The decision again, of the same kind: every re-queue goes through here,
+  // so none can drop a field (an agent's onlyAt above all: without it, a
+  // forced decision would approve whatever head it finds).
+  sameDecision(item) {
+    return { type: "decide", reopened: Boolean(item.reopened), force: Boolean(item.force), login: item.login ?? null, ...(item.noticeOnly ? { noticeOnly: true } : {}), ...(item.onlyAt ? { onlyAt: item.onlyAt } : {}) };
+  }
+
   async queueDecide({ reopened = false, force = false, login = null, noticeOnly = false, onlyAt = null }) {
     if (noticeOnly) reopened = false;
     const box = (await this.ctx.storage.get("outbox")) ?? [];
@@ -1617,7 +1624,7 @@ export class PrState {
     if (usedRec && this.now() - usedRec.at >= WRITER_MAX_MS) return { holdUntil: this.now() + 1000 };
     if (!settled) {
       // Reopens kept arriving: decide again from scratch, never from this snapshot.
-      await this.outbox({ type: "decide", reopened: Boolean(item.reopened), force: Boolean(item.force), login: item.login ?? null, ...(item.noticeOnly ? { noticeOnly: true } : {}) });
+      await this.outbox(this.sameDecision(item));
       return undefined;
     }
     // Why approval is withheld, thread by thread: who resolved each one and
@@ -1769,7 +1776,7 @@ export class PrState {
     // A reopen since the snapshot: decide again, of the same kind (a reopened
     // decision never approves, so an ordinary one must stay ordinary), rather
     // than approve from it.
-    const again = () => this.outbox({ type: "decide", reopened: Boolean(item.reopened), force: Boolean(item.force), login: item.login ?? null, ...(item.noticeOnly ? { noticeOnly: true } : {}), ...(item.onlyAt ? { onlyAt: item.onlyAt } : {}) });
+    const again = () => this.outbox(this.sameDecision(item));
     if (((await this.ctx.storage.get("reopenSeq")) ?? 0) !== seqAtSnapshot) { await again(); return undefined; }
     // A retarget since the snapshot: the review is of the old base, so decide
     // again (it then finds no complete review of this head and says pending).
