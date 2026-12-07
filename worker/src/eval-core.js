@@ -234,11 +234,15 @@ export function buildPairs(env, cfg) {
   const role = String(env.EVAL_CANDIDATE_ROLE ?? "").trim().toLowerCase();
   const drafters = role === "verifier" ? draftChain(env, cfg) : withCandidates(draftChain(env, cfg));
   const verifiers = role === "drafter" ? verifierChain(env) : withCandidates(verifierChain(env));
+  const cand = new Set(parseChain(env.EVAL_CANDIDATES).map(idOf));
   const out = [];
   for (const d of drafters) {
     for (const v of verifiers) {
       if (idOf(d) === idOf(v)) continue;
-      out.push({ id: pairId(idOf(d), idOf(v)), drafter: d, verifier: v, paid: d.kind === "anthropic" || v.kind === "anthropic" });
+      // A candidate pair: one measured in the role EVAL_CANDIDATE_ROLE names
+      // (either role when it is unset). planNight runs these first.
+      const candidate = role === "verifier" ? cand.has(idOf(v)) : role === "drafter" ? cand.has(idOf(d)) : cand.has(idOf(d)) || cand.has(idOf(v));
+      out.push({ id: pairId(idOf(d), idOf(v)), drafter: d, verifier: v, paid: d.kind === "anthropic" || v.kind === "anthropic", ...(candidate ? { candidate: true } : {}) });
     }
   }
   return out;
@@ -272,7 +276,9 @@ export function planNight({ pairs, caseRevs, cells, now, maxPairs, maxCells, sta
     const have = ids.map((id) => cells.get(`${p.id}|${id}`)).map((c, i) => (c && c.rev === caseRevs.get(ids[i]) ? c : null)).filter(Boolean);
     return { have: have.length, oldest: have.length ? Math.min(...have.map((c) => c.at ?? 0)) : 0 };
   };
-  const order = eligible.map((p, i) => ({ p, i, ...standingOf(p) })).sort((a, b) => a.have - b.have || a.oldest - b.oldest || a.i - b.i).slice(0, maxPairs);
+  // Candidate pairs (EVAL_CANDIDATES) first: they are what the window is
+  // for, and listed last they would wait behind every unrun free pair.
+  const order = eligible.map((p, i) => ({ p, i, ...standingOf(p) })).sort((a, b) => Number(Boolean(b.p.candidate)) - Number(Boolean(a.p.candidate)) || a.have - b.have || a.oldest - b.oldest || a.i - b.i).slice(0, maxPairs);
   const queue = [];
   for (const { p } of order) {
     // A cell with no result (or a revised case) before one that is only stale,

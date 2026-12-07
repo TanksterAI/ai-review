@@ -162,6 +162,21 @@ test("EVAL_CANDIDATE_ROLE limits a candidate to the role being decided", () => {
   assert.ok(verifier.some((id) => id.endsWith(`>${sonnet}`)) && !verifier.some((id) => id.startsWith(`${sonnet}>`)));
 });
 
+test("planning: the candidate's pairs run first, not after every unrun pair listed before them", () => {
+  // As live on 7 Dec: many free pairs never run, Sonnet listed last, three pairs a night.
+  const env = { DRAFT_CHAIN: "gemini:g1,gemini:g2,gemini:g3,gemini:g4", VERIFY_CHAIN: "anthropic:claude-haiku-5-5", VERIFY_FALLBACK: "gemini:g1", EVAL_CANDIDATES: "anthropic:claude-sonnet-5-5", EVAL_CANDIDATE_ROLE: "drafter" };
+  const pairs = buildPairs(env, config(env));
+  const sonnet = pairs.filter((p) => p.id.startsWith("anthropic:claude-sonnet-5-5>"));
+  assert.ok(sonnet.length >= 2 && sonnet.every((p) => p.candidate));
+  assert.ok(pairs.filter((p) => !p.id.startsWith("anthropic:claude-sonnet-5-5>")).every((p) => !p.candidate));
+  const caseRevs = new Map([["c1", "r1"], ["c2", "r2"]]);
+  const plan = planNight({ pairs, caseRevs, cells: new Map(), now: 1, maxPairs: 2, maxCells: 40, includePaid: true });
+  assert.ok(plan.length > 0 && plan.every((x) => x.pair.startsWith("anthropic:claude-sonnet-5-5>")), "tonight is the candidate's");
+  // Not on a night without paid pairs: the candidate is paid, so the free pairs go on.
+  const free = planNight({ pairs, caseRevs, cells: new Map(), now: 1, maxPairs: 2, maxCells: 40, includePaid: false });
+  assert.ok(free.length > 0 && free.every((x) => !x.pair.includes("sonnet")));
+});
+
 test("planning: cells with no result, or a revised case, go before cells that are only stale, so a capped night reaches every case", () => {
   const pairs = [{ id: "p1", paid: false }];
   const caseRevs = new Map([["c1", "r1"], ["c2", "r2"], ["c3", "r3"], ["c4", "r4"]]);
