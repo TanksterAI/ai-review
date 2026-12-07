@@ -282,7 +282,7 @@ export function createEffects(env, deps = {}) {
     // sentry_status), or null when it is unset. Needs only metadata:read.
     async repoProperty(repoFull, property) {
       const name = nameOf(repoFull);
-      const out = await app.call("GET", `/repos/${ORG}/${name}/properties/values`, { token: await app.installationToken([name], READ_SCOPE) });
+      const out = await app.call("GET", `/repos/${ORG}/${name}/properties/values`, { token: await app.installationToken([name], READ_SCOPE), timeoutMs: READ_TIMEOUT_MS });
       const hit = Array.isArray(out) ? out.find((p) => p?.property_name === property) : null;
       return typeof hit?.value === "string" ? hit.value : null;
     },

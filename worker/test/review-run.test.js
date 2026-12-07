@@ -522,10 +522,8 @@ test("a run given up still ends, with its status, when removing the done mark fa
 test("Sentry coverage: a Worker with no Sentry gets an advisory line in the summary, and the status and approval do not change", async () => {
   const s = setup();
   const tree = s.github.tree.bind(s.github);
-  let headTree = 0;
-  s.github.tree = async (r, sha) => (sha === HEAD ? (headTree++, { tree: [{ path: "wrangler.jsonc", type: "blob", sha: "1".repeat(40) }, { path: "src/index.js", type: "blob", sha: "2".repeat(40) }] }) : tree(r, sha));
+  s.github.tree = async (r, sha) => (sha === HEAD ? ({ tree: [{ path: "wrangler.jsonc", type: "blob", sha: "1".repeat(40) }, { path: "src/index.js", type: "blob", sha: "2".repeat(40) }] }) : tree(r, sha));
   await runAll(s);
-  assert.equal(headTree >= 1, true, "the head's tree is read");
   const body = s.github.summaries.at(-1).body;
   assert.match(body, /\*\*Sentry coverage \(advisory\):\*\* this repository runs Cloudflare Worker, and no Sentry SDK or Tankster observability kit was found in it\. It does not block\./);
   assert.equal(s.github.statuses.at(-1).state, "success", "advisory: the status is the review's own");

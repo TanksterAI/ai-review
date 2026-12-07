@@ -36,8 +36,42 @@ test("nothing that runs is nothing to cover; exempt is exempt; a library's packa
   assert.equal(run(["wrangler.jsonc"], {}, "exempt").state, "exempt");
 });
 
-test("dependencies, fixtures and deep folders are not the repository's own runtime", () => {
-  assert.equal(run(["node_modules/x/wrangler.toml", "test/fixtures/Dockerfile", "examples/app/package.json", "a/b/c/d/wrangler.toml"]).state, "none");
+test("dependencies, tooling and fixtures are not the repository's own runtime; deep folders are", () => {
+  assert.equal(run(["node_modules/x/wrangler.toml", "test/fixtures/Dockerfile", "examples/app/package.json", ".devcontainer/Dockerfile", ".github/actions/x/Dockerfile"]).state, "none");
+  assert.equal(run(["a/b/c/d/wrangler.toml"]).state, "missing", "a Worker four folders deep is still a Worker");
+});
+
+test("a covered repository is never nagged for what was not read: a deep manifest with the SDK, unread, is not checked; read, covered", () => {
+  // Seven package.json files: the six shallowest are read, the deepest is not.
+  const paths = ["wrangler.toml", ...Array.from({ length: 6 }, (_, i) => `p${i}/package.json`), "apps/a/b/c/package.json"];
+  const texts = Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`p${i}/package.json`, pkg({ lodash: "4" })]));
+  assert.equal(run(paths, texts).state, "unchecked");
+  assert.equal(run(["wrangler.toml", "apps/a/b/c/package.json"], { "apps/a/b/c/package.json": pkg({ "@sentry/cloudflare": "9" }) }).state, "covered");
+});
+
+test("Sentry build tooling is not an SDK; devDependencies count (Workers bundle them); comments are not dependencies", () => {
+  for (const tool of ["@sentry/cli", "@sentry/vite-plugin", "@sentry/webpack-plugin", "@sentry/types", "@sentry/wizard", "@sentry/bundler-plugin-core"]) {
+    assert.equal(run(["wrangler.toml", "package.json"], { "package.json": JSON.stringify({ devDependencies: { [tool]: "1" } }) }).state, "missing", tool);
+  }
+  assert.equal(run(["wrangler.toml", "package.json"], { "package.json": JSON.stringify({ devDependencies: { "@sentry/cloudflare": "9" } }) }).state, "covered");
+  assert.equal(run(["requirements.txt"], { "requirements.txt": "httpx\n# TODO add sentry-sdk\n" }).state, "missing");
+  assert.equal(run(["requirements.txt"], { "requirements.txt": "sentry-sdk[fastapi]>=2  # errors\n" }).state, "covered");
+});
+
+test("every Python and Cargo form: requirements folders, Pipfile, setup files, extras, inline tables, workspace keys", () => {
+  assert.equal(run(["Dockerfile", "requirements/base.txt"], { "requirements/base.txt": "sentry-sdk==2\n" }).state, "covered");
+  assert.equal(run(["Dockerfile", "requirements/base.txt"]).state, "unchecked", "a Python manifest seen but not read");
+  assert.equal(run(["Pipfile"], { Pipfile: '[packages]\nsentry-sdk = "*"\n' }).state, "covered");
+  assert.equal(run(["setup.py"], { "setup.py": 'setup(install_requires=["sentry_sdk>=2"])' }).state, "covered");
+  assert.equal(run(["pyproject.toml"], { "pyproject.toml": '[tool.poetry.dependencies]\nsentry-sdk = {version = "^2", extras = ["fastapi"]}' }).state, "covered");
+  assert.equal(run(["Cargo.toml"], { "Cargo.toml": '[dependencies]\nsentry = { version = "0.34", features = ["anyhow"] }\n' }).state, "covered");
+  assert.equal(run(["Cargo.toml"], { "Cargo.toml": "[dependencies]\nsentry.workspace = true\n" }).state, "covered");
+});
+
+test("the kit counts under vendor/, never in docs or examples", () => {
+  assert.equal(run(["wrangler.toml", "vendor/tankster/shared/observability.ts"]).state, "covered");
+  assert.equal(run(["wrangler.toml", "docs/shared/observability.ts"]).state, "missing");
+  assert.equal(run(["wrangler.toml", "examples/x/shared/observability.ts"]).state, "missing");
 });
 
 test("never a gap or a pass it did not see: unread manifests, an unparsable one, or a cut tree say not checked", () => {
@@ -73,4 +107,18 @@ test("checkCoverage reads the tree, at most MAX_READS manifests by blob, and the
   assert.equal(c.state, "unchecked", "manifests past the limit went unread: not checked, never missing");
   const exempt = await checkCoverage({ ...fx, async repoProperty() { return "exempt"; } }, "TanksterAI/x", "a".repeat(40));
   assert.equal(exempt.state, "exempt");
+});
+
+test("checkCoverage: a tree with no file list, a cut tree, a manifest too large or failing to read: all not checked", async () => {
+  const sha = "a".repeat(40);
+  const base = (over) => ({ async tree() { return { tree: [{ path: "wrangler.toml", type: "blob", sha: "w" }, { path: "package.json", type: "blob", sha: "p" }] }; }, async blob() { return { bytes: new TextEncoder().encode(pkg({ hono: "4" })), size: 10 }; }, async repoProperty() { return null; }, ...over });
+  assert.equal((await checkCoverage(base({ async tree() { return {}; } }), "TanksterAI/x", sha)).state, "unchecked");
+  assert.equal((await checkCoverage(base({ async tree() { return null; } }), "TanksterAI/x", sha)).state, "unchecked");
+  assert.equal((await checkCoverage(base({ async tree() { return { truncated: true, tree: [{ path: "wrangler.toml", type: "blob", sha: "w" }] }; } }), "TanksterAI/x", sha)).state, "unchecked", "truncated reaches classify");
+  assert.equal((await checkCoverage(base({ async blob() { return { bytes: new Uint8Array(0), size: Infinity, tooLarge: true }; } }), "TanksterAI/x", sha)).state, "unchecked", "too large is not read");
+  // Read as empty text, a requirements file would say "no Sentry": too large is unread, never empty.
+  const req = base({ async tree() { return { tree: [{ path: "Dockerfile", type: "blob", sha: "d" }, { path: "requirements.txt", type: "blob", sha: "r" }] }; }, async blob() { return { bytes: new Uint8Array(0), size: Infinity, tooLarge: true }; } });
+  assert.equal((await checkCoverage(req, "TanksterAI/x", sha)).state, "unchecked");
+  assert.equal((await checkCoverage(base({ async blob() { throw new Error("502"); } }), "TanksterAI/x", sha)).state, "unchecked", "a failed read is unread");
+  assert.equal((await checkCoverage(base({}), "TanksterAI/x", sha)).state, "missing", "control: read and found nothing");
 });

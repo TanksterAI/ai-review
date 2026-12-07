@@ -8,13 +8,19 @@
 // repository exempt. Advisory: it is shown in the review summary and never
 // changes the status or the approval.
 
-// Manifests, at most three folders deep, outside dependencies and fixtures.
-const MANIFEST = /(?:^|\/)(wrangler\.(?:jsonc|json|toml)|Dockerfile(?:\.[\w.-]+)?|docker-compose[\w.-]*\.ya?ml|compose\.ya?ml|package\.json|pyproject\.toml|requirements[\w.-]*\.txt|Cargo\.toml)$/;
-const SKIP = /(?:^|\/)(?:node_modules|vendor|third_party|\.git|fixtures?|testdata|examples?|__fixtures__)\//;
-// The Tankster observability kit, vendored byte for byte (TypeScript, Python).
+// Manifests, anywhere outside dependencies, tooling and fixtures. The ones
+// read are the shallowest first, up to MAX_READS; one not read leaves the
+// answer "not checked" unless Sentry was already seen.
+const MANIFEST = /(?:^|\/)(wrangler\.(?:jsonc|json|toml)|Dockerfile(?:\.[\w.-]+)?|docker-compose[\w.-]*\.ya?ml|compose\.ya?ml|package\.json|pyproject\.toml|requirements[\w.-]*\.txt|requirements\/[\w.-]+\.txt|Pipfile|setup\.py|setup\.cfg|Cargo\.toml)$/;
+const SKIP = /(?:^|\/)(?:node_modules|vendor|third_party|\.git|\.github|\.devcontainer|fixtures?|testdata|examples?|__fixtures__)\//;
+// The Tankster observability kit, vendored byte for byte (TypeScript, Python):
+// found under vendor/ too, never in docs, fixtures or examples.
 const KIT = /(?:^|\/)(?:shared\/observability\.ts|tankster_observability\.py)$/;
+const KIT_SKIP = /(?:^|\/)(?:node_modules|docs?|fixtures?|testdata|examples?|__fixtures__)\//;
 // The manifests whose text is read (the rest are known from their names).
-const READ = /(?:^|\/)(?:package\.json|pyproject\.toml|requirements[\w.-]*\.txt|Cargo\.toml)$/;
+const READ = /(?:^|\/)(?:package\.json|pyproject\.toml|requirements[\w.-]*\.txt|requirements\/[\w.-]+\.txt|Pipfile|setup\.py|setup\.cfg|Cargo\.toml)$/;
+// Sentry packages that are build tooling, not an SDK that reports anything.
+const TOOLING = /^@sentry\/(?:cli|wizard|types|bundler-plugin-core|[\w-]+-plugin)$/;
 export const MAX_READS = 6;
 const MAX_BYTES = 200_000;
 
@@ -22,9 +28,9 @@ const depth = (p) => p.split("/").length - 1;
 
 // The manifest paths in a tree listing, and the ones to read, fewest folders first.
 export function manifestsIn(paths) {
-  const found = paths.filter((p) => MANIFEST.test(p) && !SKIP.test(p) && depth(p) <= 3);
+  const found = paths.filter((p) => MANIFEST.test(p) && !SKIP.test(p));
   const toRead = found.filter((p) => READ.test(p)).sort((a, b) => depth(a) - depth(b) || a.localeCompare(b)).slice(0, MAX_READS);
-  return { found, toRead, kit: paths.some((p) => KIT.test(p) && !SKIP.test(p)) };
+  return { found, toRead, kit: paths.some((p) => KIT.test(p) && !KIT_SKIP.test(p)) };
 }
 
 function packageDeps(text) {
@@ -53,14 +59,16 @@ export function classify({ found, kit, texts, status, truncated = false }) {
       if (name === "package.json") {
         const deps = packageDeps(text);
         if (deps === null) { unread++; continue; }
-        if (deps.some((d) => d.startsWith("@sentry/"))) sdk = true;
+        if (deps.some((d) => d.startsWith("@sentry/") && !TOOLING.test(d))) sdk = true;
         if (deps.some((d) => ["react", "react-dom", "next", "vue", "svelte", "@sveltejs/kit", "astro"].includes(d))) runtimes.add("browser frontend");
         if (deps.some((d) => ["hono", "express", "fastify", "koa"].includes(d))) runtimes.add("Node service");
       } else if (name === "Cargo.toml") {
-        if (/^\s*sentry\s*=|^\s*\[dependencies\.sentry\]/m.test(text)) sdk = true;
+        if (/^\s*sentry\s*(?:=|\.)|^\s*\[(?:workspace\.)?dependencies\.sentry\]/m.test(text)) sdk = true;
         runtimes.add("Rust");
       } else {
-        if (/(?:^|[\s"'])sentry[-_]sdk\b/im.test(text)) sdk = true;
+        // Comments are not dependencies ("# TODO add sentry-sdk").
+        const code = text.split("\n").map((l) => l.replace(/(^|\s)#.*$/, "$1")).join("\n");
+        if (/(?:^|[\s"'(,\[])sentry[-_]sdk\b/im.test(code)) sdk = true;
         runtimes.add("Python");
       }
     }
@@ -94,7 +102,9 @@ export function coverageLine(c) {
 export async function checkCoverage(fx, repoFull, sha) {
   if (typeof fx.tree !== "function" || typeof fx.blob !== "function") return null;
   const tree = await fx.tree(repoFull, sha);
-  const entries = Array.isArray(tree?.tree) ? tree.tree.filter((e) => e?.type === "blob" && typeof e.path === "string") : [];
+  // No file list at all is not an empty repository: not checked.
+  if (!Array.isArray(tree?.tree)) return { state: "unchecked", runtimes: [], why: "the repository's file list could not be read" };
+  const entries = tree.tree.filter((e) => e?.type === "blob" && typeof e.path === "string");
   const { found, toRead, kit } = manifestsIn(entries.map((e) => e.path));
   const texts = new Map();
   for (const p of toRead) {
