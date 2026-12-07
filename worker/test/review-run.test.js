@@ -792,7 +792,7 @@ test("earlier threads: a thread GitHub refuses to resolve (its file deleted) nev
   assert.equal(tries, 1, "a refusal is not retried");
   assert.equal(s.github.statuses.at(-1).state, "success", "the review finishes");
   assert.match(s.github.edits.find((e) => e.id === 74).body, /Addressed in commit/, "the note still goes on");
-  assert.match(s.github.summaries.at(-1).body, /1 addressed thread could not be resolved \(GitHub refused the reviewer\)\. It is marked addressed and stays open/);
+  assert.match(s.github.summaries.at(-1).body, /1 earlier finding addressed, left for a person to resolve \(GitHub did not let the App resolve its thread\)/);
 });
 
 test("earlier threads: a transient resolve failure is retried, and a lasting one is left open without failing the review", async () => {
