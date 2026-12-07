@@ -1224,17 +1224,14 @@ async function stageThreads(ctx, run, save) {
     // which files the PR still changes against its base. A body finding on a
     // file no longer among them (a merge from the base brought that change,
     // or the branch dropped it) points at code that is not this PR's: closed.
+    // Only marked here: a file renamed since the finding is not in the list
+    // under the name it was flagged at, yet may still hold the problem. The
+    // comparison since the finding's commit, below, decides.
     const prFiles = await filesOfWholeRun(ctx.storage, run);
-    let gone = 0;
     for (const f of inBody) {
       if (!f.path) continue;
-      if (prFiles && !prFiles.has(f.path)) {
-        await dropOpenFinding(ctx.storage, f.key ?? occurrenceKey(f));
-        gone++;
-        continue;
-      }
       const key = f.key ?? occurrenceKey(f);
-      items.push({ kind: "body", id: `b:${key}`, findingKey: key, path: f.path, line: f.line, body: f.text, original: "", since: f.sha, severe: Boolean(f.severe), state: "new" });
+      items.push({ kind: "body", id: `b:${key}`, findingKey: key, path: f.path, line: f.line, body: f.text, original: "", since: f.sha, severe: Boolean(f.severe), state: "new", ...(prFiles && !prFiles.has(f.path) ? { outside: true } : {}) });
     }
     // Other bots' open threads (CodeRabbit's, by default) that a later commit
     // may have fixed: judged like our own, resolved only on two models' say.
@@ -1259,7 +1256,7 @@ async function stageThreads(ctx, run, save) {
       }
     }
     if (judged.length) ctx.deps.log?.({ ev: "threads_judged", repository: run.repo.full, pr: run.pr, threads: judged });
-    th = { items, open: earlier + inBody.length - gone, resolved: 0, unchecked: null, peers, gone };
+    th = { items, open: earlier + inBody.length, resolved: 0, unchecked: null, peers, gone: 0 };
     if (!items.length) return done(th);
     return again(th);
   }
@@ -1286,6 +1283,15 @@ async function stageThreads(ctx, run, save) {
         x.first = first;
         if (!straight) { x.state = "open"; continue; }
         const f = files.find((y) => y.filename === x.path || y.previous_filename === x.path);
+        if (x.outside) {
+          // The PR no longer changes this file against its base. Gone, unless
+          // the file moved since the finding: then it is judged where it went.
+          const moved = f && f.status !== "removed" && f.filename !== x.path;
+          if (!moved) {
+            x.state = !f && files.length >= 300 ? "open" : f?.status === "removed" ? "fixed" : "gone";
+            continue;
+          }
+        }
         if (!f) { x.state = files.length >= 300 ? "open" : "untouched"; continue; }
         // A removed file may only have moved with the problem intact: another reviewer's thread needs the models to say so.
         if (f.status === "removed") { x.state = x.kind === "peer" ? "open" : "fixed"; continue; }
@@ -1333,6 +1339,14 @@ async function stageThreads(ctx, run, save) {
 
   // Resolve what was fixed, a few a step: the note first, then the thread,
   // so a thread is never resolved without saying why.
+  // Findings on files the PR no longer changes: closed, counted apart from
+  // those a change addressed.
+  for (const x of th.items.filter((y) => y.state === "gone")) {
+    await dropOpenFinding(ctx.storage, x.findingKey);
+    th.gone = (th.gone ?? 0) + 1;
+    th.open = Math.max(0, th.open - 1);
+    x.state = "closed";
+  }
   const fixed = th.items.filter((x) => x.state === "fixed");
   // Read again for each thread, and again after each GitHub call: a thread
   // reopened by hand while this review ran (a webhook can land while a call

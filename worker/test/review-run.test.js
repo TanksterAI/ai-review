@@ -878,10 +878,29 @@ test("a full review closes body findings on files the pull request no longer cha
   const kept = { id: "b5b5b5b5", path: "worker/src/m3.js", line: 3, text: "still here", sha: HEAD, severe: true };
   const s = setup({ github: threadsGithub({ files: SMALL, pr: { head: { sha: NEXT }, changed_files: SMALL.length } }), models: fakeModels({ flag: "nothing-here.js" }), job: { full: true } });
   await keepOpenFindings(s.storage, [gone, kept]);
+  const plain = s.github.compare.bind(s.github);
+  // Since the findings' commit, a straight line of commits that touched neither file.
+  s.github.compare = async (r, base, head) => (base === HEAD ? { status: "ahead", files: [] } : plain(r, base, head));
   await runAll(s);
   const open = await listOpenFindings(s.storage);
   assert.deepEqual(open.map((f) => f.path), ["worker/src/m3.js"], "only the finding on a file still in the PR stays");
   assert.match(s.github.summaries.at(-1).body, /1 finding on files this pull request no longer changes closed/);
+});
+
+test("a body finding on a file renamed since it was raised is judged where the file went, not closed", async () => {
+  // a.js in the base, b.js when flagged, c.js now: the PR's list names a.js and c.js only.
+  const NEXT = "f".repeat(40);
+  const files = [{ filename: "c.js", previous_filename: "a.js", status: "renamed", additions: 1, deletions: 1, patch: "@@ -1,3 +1,3 @@\n a\n-b\n+c\n d" }];
+  const moved = { id: "c6c6c6c6", path: "b.js", line: 2, text: "bug still here", sha: HEAD, severe: true };
+  const s = setup({ github: threadsGithub({ files, pr: { head: { sha: NEXT }, changed_files: 1 } }), models: fakeModels({ flag: "nothing-here.js" }), job: { full: true } });
+  await keepOpenFindings(s.storage, [moved]);
+  const plain = s.github.compare.bind(s.github);
+  s.github.compare = async (r, base, head) => (base === HEAD
+    ? { status: "ahead", files: [{ filename: "c.js", previous_filename: "b.js", status: "renamed", patch: "@@ -1,3 +1,3 @@\n a\n b\n d" }] }
+    : plain(r, base, head));
+  await runAll(s);
+  assert.deepEqual((await listOpenFindings(s.storage)).map((f) => f.path), ["b.js"], "still open: the rename is followed, not taken as gone");
+  assert.doesNotMatch(s.github.summaries.at(-1).body, /no longer changes closed/);
 });
 
 test("an incremental review, or a file list cut short, closes no body finding for a file it did not see", async () => {
