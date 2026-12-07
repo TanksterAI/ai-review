@@ -232,15 +232,20 @@ test("blips that outlast the stall allowance wait for the quota reset rather tha
   }
   assert.ok(longest > 60 * 60_000, "in the end it waits for the reset");
   assert.match(s.github.statuses.at(-1).description, /waiting for a model provider to reset/);
-  assert.notEqual(s.done.at(-1)?.gaveUp, true, "not given up");
+  assert.notEqual(at, null, "the run is still going");
+  for (let i = 0; i < 5; i++) {
+    const b = await s.storage.get(`run:${s.job.id}:batch:${String(i).padStart(4, "0")}`);
+    if (b) assert.notEqual(b.status, "failed", `batch ${i} not failed`);
+  }
 });
 
-test("a lasting blip beside a per-minute quota does not restart the retry ramp at every reset", async () => {
-  // One drafter 503s for hours; the other is held by a per-minute 429 that resets each minute.
+test("a lasting blip beside a per-minute quota neither restarts the retry ramp at each reset nor spends the batches' tries", async () => {
+  // One drafter 503s for 20 hours; the other is held by a per-minute 429 that resets each minute.
   let calls = 0;
+  let blip = true;
   const models = fakeModels({
     gemini: {
-      "gemini-3.5-flash-lite": () => { calls++; return reply(503, { error: { code: 503, status: "UNAVAILABLE", message: "overloaded" } }); },
+      "gemini-3.5-flash-lite": () => { calls++; return blip ? reply(503, { error: { code: 503, status: "UNAVAILABLE", message: "overloaded" } }) : null; },
       "gemma-4-31b-it": () => reply(429, { error: { details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "60s" }] } }),
     },
     anthropic: (body, asked) => {
@@ -252,15 +257,29 @@ test("a lasting blip beside a per-minute quota does not restart the retry ramp a
   const start = s.getNow();
   await startRun(s.storage, s.job, start);
   let at = null;
-  for (let i = 0; i < 5000; i++) {
+  let atSixHours = null;
+  for (let i = 0; i < 20000; i++) {
     at = await stepRun(s.ctx, s.job.id);
-    if (at === null || at - start > 6 * 60 * 60_000) break;
+    if (at === null) break;
+    if (atSixHours === null && at - start > 6 * 60 * 60_000) atSixHours = calls;
+    if (at - start > 20 * 60 * 60_000) break;
     if (at > s.getNow()) s.setNow(at);
   }
   // Once the allowance is spent each batch waits for each reset: one try a
   // minute per batch (5 here), not a fresh ramp after every reset (about 3,100).
-  assert.ok(calls <= 6 * 60 * 5 + 100, `six hours of tries: ${calls}`);
-  assert.notEqual(s.done.at(-1)?.gaveUp, true, "not given up");
+  assert.ok(atSixHours !== null && atSixHours <= 6 * 60 * 5 + 100, `six hours of tries: ${atSixHours}`);
+  assert.notEqual(at, null, "still going after 20 hours");
+  const failed = [];
+  for (let i = 0; i < 5; i++) { const b = await s.storage.get(`run:${s.job.id}:batch:${String(i).padStart(4, "0")}`); if (b?.status === "failed") failed.push(i); }
+  assert.deepEqual(failed, [], "no batch has spent its tries while the blip lasted");
+  // The blip ends: every file is reviewed.
+  blip = false;
+  for (let i = 0; i < 2000 && at !== null; i++) {
+    if (at > s.getNow()) s.setNow(at);
+    at = await stepRun(s.ctx, s.job.id);
+  }
+  assert.equal(at, null);
+  assert.match(s.github.statuses.at(-1).description, /^Reviewed all 18 files/);
 });
 
 test("only when every drafter is out does a batch wait, and the status says so; it finishes after the reset", async () => {

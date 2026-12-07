@@ -884,13 +884,14 @@ async function stageDraft(ctx, run, save) {
     const tag = randomTag();
     const { instructions, input } = buildPrompt({ repository: run.repo.full, title: run.title, body: run.body, prepared, tag, pass: { index: i + 1, total: batches.length }, context, refute: ctx.env.REFUTE_CHECKS === "on", conversation: renderContext(conversationBuilt, { tag, max: ctx.cfg.conversationChars }).text });
     const chars = instructions.length + input.length;
-    const providers = createProviders(bctx.env, ctx.cfg, rotatedChain(chain, i + (b.stalls ?? 0), demoted), bctx.deps);
+    const providers = createProviders(bctx.env, ctx.cfg, rotatedChain(chain, i + (b.stalls ?? 0) + (b.blips ?? 0), demoted), bctx.deps);
     const d = await draftWithChain({ providers, instructions, modelInput: input, chars, cfg: ctx.cfg, deps: bctx.deps, started, repository: run.repo.full, pr: run.pr, budget: mine });
     run.spend.neurons += d.neurons;
     run.spend.usd += d.usd;
     if (d.answer) {
       b.status = "drafted";
       b.stalls = 0;
+      b.blips = 0;
       b.stallWait = false;
       b.findings = Array.isArray(d.answer.findings) ? d.answer.findings.slice(0, 40) : [];
       b.drafter = { id: d.used.id, kind: d.used.kind, model: d.used.model, label: d.used.label };
@@ -916,14 +917,17 @@ async function stageDraft(ctx, run, save) {
       // (a run once waited six hours behind two Gemini 503s). Only once the
       // blips have lasted the stall allowance does it wait for the reset.
       const blip = d.outcomes.some((o) => o.kind === "unavailable" && !o.resetAt);
-      if (blip && !(wait && (b.stalls ?? 0) + 1 >= STALLS_PER_TRY)) {
-        b.stalls = (b.stalls ?? 0) + 1;
-        const backoff = stallBackoffMs(b.stalls);
+      // Blips have a count of their own (blips), apart from the steps that
+      // ran out of time (stalls): sharing one let a single short step, at a
+      // count a long blip had raised to the limit, spend a whole try.
+      if (blip && !(wait && (b.blips ?? 0) + 1 >= STALLS_PER_TRY)) {
+        b.blips = (b.blips ?? 0) + 1;
+        const backoff = stallBackoffMs(b.blips);
         b.waitUntil = ctx.deps.now() + backoff;
         b.stallWait = true;
         if (wait) b.waitUntil = Math.min(b.waitUntil, wait);
-        if (!wait && b.stalls >= STALLS_PER_TRY) {
-          b.stalls = 0;
+        if (!wait && b.blips >= STALLS_PER_TRY) {
+          b.blips = 0;
           if ((b.draftTries = (b.draftTries ?? 0) + 1) >= MAX_TRIES) { b.status = "failed"; b.reason = d.outcomes.at(-1)?.reason ?? "no model could review it"; }
         }
       } else if (wait) {
@@ -931,7 +935,7 @@ async function stageDraft(ctx, run, save) {
         b.stallWait = false;
         // A blip still going keeps its count: resetting it here would restart
         // the retry ramp at every per-minute quota reset.
-        if (!blip) b.stalls = 0;
+        if (!blip) b.blips = 0;
       }
       else if ((b.draftTries = (b.draftTries ?? 0) + 1) >= MAX_TRIES) { b.status = "failed"; b.reason = d.outcomes.at(-1)?.reason ?? "no model could review it"; }
     }
