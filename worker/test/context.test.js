@@ -618,3 +618,66 @@ test("shieldPatch leaves long test names, identifiers and integrity hashes visib
     assert.equal(shieldPatch(patch), patch, line);
   }
 });
+
+test("redact blanks a JSON Web Key's private members, in JSON and YAML, and leaves ordinary fields", async () => {
+  const { redact } = await import("../src/context.js");
+  const D = "nVGL6tY0mC3hR9pZq2WvXk8sJ4bA1eF7uLo5iN0gTyQ";
+  const rsa = JSON.stringify({ kty: "RSA", n: "0vx7agoebGcQSuu", e: "AQAB", d: D, p: "83i-7IvMGXoMXCskv73TKr8637FiO7Z27zv8oj6pbWUQyLPQBQxtPVnwD20R", q: "3dfOR9cuYq-0S-mkFLzgItgMEfFzB2q3hWehMuG0oCuqnb3vobLyumqjVZQO", dp: "G4sPXkc6Ya9y8oJW9_ILj4xuppu0lzi_H7VTkS8xj5SdX3coE0oimYwxIi2e", dq: "s9lAH9fggBsoFR8Oac2R_E2gw282rT2kGOAhvIllETE1efrA6huUUvMfBcMp", qi: "GyM_p6JrXySiz1toFgKbWV-JdI3jQ4ypu9rbMWx3rQJBfmt0FoYzgUIZEVFE" }, null, 2);
+  const out = redact(rsa);
+  for (const v of [D, "83i-7IvMGXoMXCskv73TKr8637", "3dfOR9cuYq-0S-mkFLzgItg", "G4sPXkc6Ya9y8oJW9", "s9lAH9fggBsoFR8O", "GyM_p6JrXySiz1to"]) assert.ok(!out.includes(v), `${v} was left`);
+  assert.match(out, /"e": "AQAB"/, "the public exponent stays");
+  assert.equal(out.split("\n").length, rsa.split("\n").length, "line numbers stay true");
+  const ec = `{"kty":"EC","crv":"P-256","x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU","d":"jpsQnnGQmL-YBIffH1136cspYG6-0iY7X1fCE9-E9LI"}`;
+  assert.ok(!redact(ec).includes("jpsQnnGQmL-YBIffH1136"));
+  const yaml = "keys:\n  - kty: oct\n    k: GawgguFyGrWKav7AX4VKUg9TqTBvR0zKQ1aNmTJmOo4\n";
+  assert.ok(!redact(yaml).includes("GawgguFyGrWKav7AX4VKUg"));
+  // Not a key: no kty, or a short ordinary value.
+  assert.match(redact(`{"d": "2026-12-06", "kty": "RSA"}`), /"d": "2026-12-06"/);
+  assert.match(redact(`{"d": "abcdefghijklmnopqrstuvwx"}`), /abcdefghijklmnopqrstuvwx/);
+});
+
+test("shieldPatch blanks a JWK's private members line by line when the patch names kty, in any hunk", async () => {
+  const { shieldPatch } = await import("../src/context.js");
+  const V = "jpsQnnGQmL-YBIffH1136cspYG6-0iY7X1fCE9-E9LI";
+  const patch = `@@ -1,3 +1,4 @@\n {\n+  "kty": "EC",\n+  "d": "${V}"\n }\n@@ -40,2 +41,2 @@\n-  "k": "${V}"\n+  "k": "${V}x"`;
+  const out = shieldPatch(patch);
+  assert.ok(!out.includes(V), "both hunks are blanked");
+  // With no kty, a member is blanked from 32 characters: a 20-character value stays.
+  assert.ok(shieldPatch(`@@ -1 +1 @@\n+  "k": "abcdefghij0123456789"`).includes("abcdefghij0123456789"));
+  assert.ok(!shieldPatch(`@@ -1 +1 @@\n+  "k": "abcdefghij0123456789"\n+  "kty": "oct"`).includes("abcdefghij0123456789"), "with kty, from 16");
+  assert.equal(out.split("\n").length, patch.split("\n").length);
+});
+
+test("JWK redaction: the forms a key is written in, out of view of kty, and linear time", async () => {
+  const { redact, shieldPatch } = await import("../src/context.js");
+  const V = "jpsQnnGQmL-YBIffH1136cspYG6-0iY7X1fCE9-E9LI";
+  const forms = [
+    `{ kty: "EC", d: "${V}" }`,                          // JS object literal
+    `const s = '{"kty":"EC","d":"${V}"}';`,              // JSON inside a JS string
+    `body = "{\\"kty\\":\\"EC\\",\\"d\\":\\"${V}\\"}"`,  // escaped JSON
+    `jwk = dict(KTY="EC", d='${V}')`,                    // Python kwargs, upper-case KTY
+    `d = "${V}"`,                                        // TOML, no kty: long enough on its own
+    `  d: ${V}  # private`,                              // YAML with a trailing comment
+  ];
+  for (const f of forms) assert.ok(!redact(f).includes(V), `left in: ${f}`);
+  assert.ok(!shieldPatch(`@@ -1 +1 @@\n+  "d": "${V}"`).includes(V), "a hunk that changes only d");
+  assert.match(redact(`{"d": "2026-12-06"}`), /2026-12-06/);
+  assert.match(redact(`id = "abc"`), /abc/);
+  // No backtracking blow-up: blank lines and long runs of spaces near kty.
+  for (const big of [`kty: RSA\n${"\n".repeat(200_000)}d:`, `"kty": "RSA" ${" ".repeat(1_000_000)}`, `${"d".repeat(500_000)}: ${"a".repeat(500_000)}`]) {
+    const t0 = Date.now();
+    redact(big); shieldPatch(big);
+    assert.ok(Date.now() - t0 < 1500, `took ${Date.now() - t0} ms`);
+  }
+});
+
+test("JWK redaction without kty leaves ordinary code: identifiers, paths and SQL", async () => {
+  const { redact } = await import("../src/context.js");
+  for (const code of [
+    "const d = computeDistanceBetweenTwoPointsOnTheMap(a, b);",
+    "p: /usr/local/share/applications/some-long-path-name",
+    "q = select_everything_from_the_orders_table_now",
+    "k = AVeryLongConstantNameWithoutAnyDigitsInItAtAll",
+  ]) assert.equal(redact(code), code, code);
+  assert.ok(!redact('d = "jpsQnnGQmL-YBIffH1136cspYG6-0iY7X1fCE9-E9LI"').includes("jpsQnn"), "key-like material is still blanked");
+});
