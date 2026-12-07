@@ -195,7 +195,7 @@ test("planning: a pair with every case fresh takes no slot", () => {
   const plan = planNight({ pairs, caseRevs, cells, now, maxPairs: 1, maxCells: 40, includePaid: true });
   assert.deepEqual([...new Set(plan.map((x) => x.pair))], ["p2"], "the fresh candidate and the fresh free pair give way");
   // A finished candidate pair, its results gone stale, is not run again in place of the next one.
-  const stale = new Map([["cand|c1", { at: 0, rev: "r1" }], ["cand|c2", { at: 0, rev: "r2" }]]);
+  const stale = new Map([["cand|c1", { at: now - 30 * 3600_000, rev: "r1" }], ["cand|c2", { at: now - 30 * 3600_000, rev: "r2" }]]); // past the 20h freshness
   const two = [...pairs, { id: "cand2", paid: true, candidate: true }];
   assert.equal(planNight({ pairs: two, caseRevs, cells: stale, now, maxPairs: 1, maxCells: 40, includePaid: true })[0].pair, "cand2");
 });
