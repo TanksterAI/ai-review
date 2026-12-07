@@ -469,6 +469,15 @@ test("the context reads (file list, file text, code search) each have a deadline
   assert.equal(app.log.calls[3].timeoutMs, undefined);
 });
 
+test("conversation: a thread resolved with no resolver read is resolved by someone unknown; an open one by no one (#59)", async () => {
+  const node = (id, isResolved, resolvedBy) => ({ id, isResolved, isOutdated: false, path: "a.js", line: 1, originalLine: 1, resolvedBy, head: { nodes: [] }, tail: { nodes: [] } });
+  const app = fakeApp((m, path) => (path === "/graphql"
+    ? { data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [node("R1", true, null), node("R2", true, { login: "rishitank" }), node("O1", false, null)] } } } } }
+    : []));
+  const conv = await createEffects({}, { app }).conversation("TanksterAI/x", 3);
+  assert.deepEqual(conv.threads.map((x) => [x.id, x.resolvedBy]), [["R1", UNKNOWN_RESOLVER], ["R2", "rishitank"], ["O1", null]]);
+});
+
 test("conversation: comments, reviews and every thread's replies, as who wrote them; bounded pages", async () => {
   const page1 = Array.from({ length: 100 }, (_, i) => ({ id: i, user: { login: `u${i}`, type: "User" }, author_association: "NONE", body: `c${i}`, created_at: "t" }));
   const app = fakeApp((m, path) => {

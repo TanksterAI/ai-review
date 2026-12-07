@@ -1,3 +1,4 @@
+import { UNKNOWN_RESOLVER } from "../src/effects.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { actorKind, buildContext, cleanBody, redact, renderContext } from "../src/conversation.js";
@@ -107,6 +108,16 @@ test("buildContext: nothing read is nothing, never a throw", () => {
   assert.equal(r.text, "");
   assert.equal(r.stats.threads, 0);
   assert.equal(renderContext(null, { tag: "t" }).text, "");
+});
+
+test("renderContext: a thread resolved by someone unreadable says so, never names them", () => {
+  const conv = convo();
+  const t0 = conv.threads.find((x) => x.resolved) ?? conv.threads[0];
+  t0.resolved = true;
+  t0.resolvedBy = UNKNOWN_RESOLVER;
+  const { text } = renderContext(buildContext({ conv, ci: null, ourLogin: OURS }), { tag: "T" });
+  assert.match(text, /\[resolved, resolver unreadable\]/);
+  assert.doesNotMatch(text, /resolved by \(unreadable\)/);
 });
 
 test("renderContext: fenced as data, maintainers first, open findings before resolved, checks listed", () => {
