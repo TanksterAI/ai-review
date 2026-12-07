@@ -169,7 +169,8 @@ export function addressedNote(body, sha, first = null) {
   }
   // Inside a code block left open at the end (a comment edited by hand), the
   // trailing lines are the block's text, not notes: kept, and the note added.
-  if (!notes || fenceOpenAfter(lines.slice(0, end))) return `${text}\n\n${note}`;
+  // The same call again leaves it as it is.
+  if (!notes || fenceOpenAfter(lines.slice(0, end))) return text.endsWith(`\n\n${note}`) ? text : `${text}\n\n${note}`;
   return `${lines.slice(0, end).join("\n")}\n\n${note}`;
 }
 // Whether these lines leave a fenced code block open (CommonMark: a fence
@@ -177,7 +178,8 @@ export function addressedNote(body, sha, first = null) {
 function fenceOpenAfter(lines) {
   let open = null;
   for (const l of lines) {
-    const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(l);
+    // [^\n]*, not .*: an info string may hold U+2028 or U+2029.
+    const m = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/.exec(l);
     if (!m) continue;
     const [ch, len, rest] = [m[1][0], m[1].length, m[2]];
     if (!open) { if (!(ch === "`" && rest.includes("`"))) open = { ch, len }; }

@@ -1329,6 +1329,14 @@ async function stageThreads(ctx, run, save) {
   const reopenedNow = async (id) => (await reopenMark(ctx.storage, id)) !== undefined;
   for (const x of fixed.slice(0, APPLIES_PER_STEP)) {
     if (await reopenedNow(x.threadId)) { x.state = "open"; continue; }
+    // Left open since this record was made (a writer's command was refused):
+    // final, so not edited or asked again.
+    if (x.kind === "thread" && (await ctx.storage.get(`${LEFT_OPEN}${x.threadId}`)) === true) {
+      th.refused = (th.refused ?? 0) + 1;
+      x.state = "resolved";
+      await ctx.storage.put(threadsKey(run.id), th);
+      continue;
+    }
     if (x.kind === "thread") {
       await fx.editReviewComment(run.repo.full, x.commentId, addressedNote(x.body, run.headSha, x.first));
       if (await reopenedNow(x.threadId)) { x.state = "open"; continue; }
