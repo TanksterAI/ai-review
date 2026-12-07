@@ -172,6 +172,69 @@ test("a model out of quota mid-review hands its batch to the next model at once:
   assert.match(body, /Coverage: 18 of 18 reviewable files \(100%\)/);
 });
 
+test("a model that fails for a moment is tried again soon, not at another provider's quota reset hours away", async () => {
+  // As ai-review #81 on 7 Dec: one drafter 503s (a blip), the other is out for the day.
+  let blip = true;
+  const models = fakeModels({
+    gemini: {
+      "gemini-3.5-flash-lite": () => (blip ? reply(503, { error: { code: 503, status: "UNAVAILABLE", message: "overloaded" } }) : null),
+      "gemma-4-31b-it": () => geminiDay,
+    },
+    // The paid drafter is out too (credit), as no paid drafter was in #81's chain.
+    anthropic: (body, asked) => {
+      if (body.output_config?.format) return reply(200, { content: [{ type: "text", text: JSON.stringify({ verdicts: asked.map((f) => ({ id: f.id, verdict: "confirmed", severity: f.severity, suggestion_ok: false, prompt_ok: false, reason: "r" })) }) }], stop_reason: "end_turn", usage: { input_tokens: 10, output_tokens: 10 } });
+      return reply(402, { error: { type: "billing_error", message: "Your credit balance is too low" } });
+    },
+  });
+  const s = setup({ models });
+  await startRun(s.storage, s.job, s.getNow());
+  let at = null;
+  for (let i = 0; i < 20; i++) {
+    at = await stepRun(s.ctx, s.job.id);
+    if (at > s.getNow()) break;
+  }
+  assert.ok(at > s.getNow(), "it waits a little");
+  assert.ok(at - s.getNow() <= 5 * 60_000, `tried again within 5 minutes, not at the reset (waited ${Math.round((at - s.getNow()) / 60000)} min)`);
+  assert.doesNotMatch(s.github.statuses.at(-1).description, /waiting for a model provider to reset/);
+  // The blip passes: the review finishes on the model that came back.
+  blip = false;
+  for (let i = 0; i < 200 && at !== null; i++) {
+    if (at > s.getNow()) s.setNow(at);
+    at = await stepRun(s.ctx, s.job.id);
+  }
+  assert.equal(s.done.at(-1)?.gaveUp, false);
+  assert.equal(s.github.statuses.at(-1).state, "success");
+  assert.match(s.github.statuses.at(-1).description, /^Reviewed all 18 files/);
+});
+
+test("blips that outlast the stall allowance wait for the quota reset rather than failing the batch", async () => {
+  const models = fakeModels({
+    gemini: {
+      "gemini-3.5-flash-lite": () => reply(503, { error: { code: 503, status: "UNAVAILABLE", message: "overloaded" } }),
+      "gemma-4-31b-it": () => geminiDay,
+    },
+    // The paid drafter is out too (credit), as no paid drafter was in #81's chain.
+    anthropic: (body, asked) => {
+      if (body.output_config?.format) return reply(200, { content: [{ type: "text", text: JSON.stringify({ verdicts: asked.map((f) => ({ id: f.id, verdict: "confirmed", severity: f.severity, suggestion_ok: false, prompt_ok: false, reason: "r" })) }) }], stop_reason: "end_turn", usage: { input_tokens: 10, output_tokens: 10 } });
+      return reply(402, { error: { type: "billing_error", message: "Your credit balance is too low" } });
+    },
+  });
+  const s = setup({ models });
+  await startRun(s.storage, s.job, s.getNow());
+  let at = null;
+  let longest = 0;
+  for (let i = 0; i < 400; i++) {
+    at = await stepRun(s.ctx, s.job.id);
+    if (at === null) break;
+    longest = Math.max(longest, at - s.getNow());
+    if (longest > 60 * 60_000) break;
+    if (at > s.getNow()) s.setNow(at);
+  }
+  assert.ok(longest > 60 * 60_000, "in the end it waits for the reset");
+  assert.match(s.github.statuses.at(-1).description, /waiting for a model provider to reset/);
+  assert.notEqual(s.done.at(-1)?.gaveUp, true, "not given up");
+});
+
 test("only when every drafter is out does a batch wait, and the status says so; it finishes after the reset", async () => {
   let out = true;
   const models = fakeModels({

@@ -908,8 +908,25 @@ async function stageDraft(ctx, run, save) {
         if ((b.draftTries = (b.draftTries ?? 0) + 1) >= MAX_TRIES) { b.status = "failed"; b.reason = d.outcomes.at(-1)?.reason ?? "no model could review it in time"; }
       }
     } else {
-      const wait = earliestWait(d.outcomes, ctx.deps.now());
-      if (wait) { b.waitUntil = wait; b.stallWait = false; }
+      // Drafters skipped as out of quota before this step reset too: the earliest reset of any.
+      const waits = [earliestWait(d.outcomes, ctx.deps.now()), ...resets].filter((x) => x > ctx.deps.now());
+      const wait = waits.length ? Math.min(...waits) : null;
+      // A model that failed for a moment (a 5xx, unreachable) may answer in a
+      // minute: try again soon, not at the next quota reset of another one
+      // (a run once waited six hours behind two Gemini 503s). Only once the
+      // blips have lasted the stall allowance does it wait for the reset.
+      const blip = d.outcomes.some((o) => o.kind === "unavailable" && !o.resetAt);
+      if (blip && !(wait && (b.stalls ?? 0) + 1 >= STALLS_PER_TRY)) {
+        b.stalls = (b.stalls ?? 0) + 1;
+        const backoff = stallBackoffMs(b.stalls);
+        b.waitUntil = ctx.deps.now() + backoff;
+        b.stallWait = true;
+        if (wait) b.waitUntil = Math.min(b.waitUntil, wait);
+        if (!wait && b.stalls >= STALLS_PER_TRY) {
+          b.stalls = 0;
+          if ((b.draftTries = (b.draftTries ?? 0) + 1) >= MAX_TRIES) { b.status = "failed"; b.reason = d.outcomes.at(-1)?.reason ?? "no model could review it"; }
+        }
+      } else if (wait) { b.waitUntil = wait; b.stallWait = false; b.stalls = 0; }
       else if ((b.draftTries = (b.draftTries ?? 0) + 1) >= MAX_TRIES) { b.status = "failed"; b.reason = d.outcomes.at(-1)?.reason ?? "no model could review it"; }
     }
     await ctx.storage.put(batchKey(run.id, i), b);
