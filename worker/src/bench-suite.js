@@ -192,6 +192,8 @@ export function summarise(results, nCases, repeats) {
   }
   const pick = (t) => ({ defects: t.defects, found: t.found, shown: t.shown, tp: t.tp, recall: t.recall, precision: t.precision, ...(t.draftedFound !== undefined ? { draftedFound: t.draftedFound, lostGrounding: t.lostGrounding, lostChecker: t.lostChecker } : {}) });
   // A few of the checker's refusals of real bugs, to read why it refused them.
+  // Kept in the stored summary only: /healthz is public and shows totals,
+  // never paths or the checker's words (lastBench's keep list leaves it out).
   const refusedReal = results.flatMap((r) => (r.refusedReal ?? []).map((x) => ({ case: r.id, ...x }))).slice(0, 8);
   return {
     repeats,
@@ -284,7 +286,7 @@ export async function lastBench(env) {
     const last = readJson(await env.LEDGER.get(LAST));
     const run = readJson(await env.LEDGER.get(RUN));
     if (!last && !run) return null;
-    const keep = (o) => Object.fromEntries(["id", "at", "stopped", "of", "cases", "failed", "defects", "found", "shown", "tp", "fp", "usd", "neurons", "recall", "precision", "draftedFound", "lostGrounding", "lostChecker", "incomplete", "repeats", "completeRepeats", "spread", "splits", "refusedReal"].filter((k) => o?.[k] !== undefined).map((k) => [k, o[k]]));
+    const keep = (o) => Object.fromEntries(["id", "at", "stopped", "of", "cases", "failed", "defects", "found", "shown", "tp", "fp", "usd", "neurons", "recall", "precision", "draftedFound", "lostGrounding", "lostChecker", "incomplete", "repeats", "completeRepeats", "spread", "splits"].filter((k) => o?.[k] !== undefined).map((k) => [k, o[k]]));
     return { ...keep(last), ...(run ? { running: { id: run.id, done: run.next, of: run.of } } : {}) };
   } catch (e) {
     // The daily KV limit is the route's to report (503), not a missing value.

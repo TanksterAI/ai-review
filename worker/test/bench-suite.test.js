@@ -248,3 +248,25 @@ test("stageLosses: a real bug the drafter found is counted where it was lost, wi
   assert.equal(s.splits.tune.lostChecker, 1);
   assert.equal(s.refusedReal[0].case, "k1");
 });
+
+test("the checker's refusals stay out of the public /healthz", async () => {
+  const store = new Map();
+  const e = { LEDGER: { async get(k) { return store.get(k) ?? null; }, async put(k, v) { store.set(k, v); }, async delete(k) { store.delete(k); } } };
+  await e.LEDGER.put("bench:last", JSON.stringify({ id: "r9", at: "x", recall: 0.5, lostChecker: 2, refusedReal: [{ case: "k1", path: "src/secret.js", line: 3, reason: "the checker said so" }], splits: { tune: { lostChecker: 2 } } }));
+  const h = await lastBench(e);
+  assert.ok(h, "the summary is read");
+  assert.equal(h.lostChecker, 2, "counts are shown");
+  assert.ok(!JSON.stringify(h).includes("secret.js") && !JSON.stringify(h).includes("checker said"), "paths and reasons are not");
+});
+
+test("through benchTick: a real bug the evidence check drops is counted as lost there", async () => {
+  // The drafter points at the defect's line, but quotes code that is not in the change.
+  const bad = { ...finding(3), evidence: "this text appears nowhere in the patch" };
+  const out = await run(env(aiWith([bad])), '{"id":"r1","verify":false}', suite(1));
+  assert.equal(out.summary.found, 0);
+  assert.equal(out.summary.draftedFound, 1, "the drafter did find it");
+  assert.equal(out.summary.lostGrounding, 1, "the evidence check dropped it");
+  assert.equal(out.summary.lostChecker, 0, "the checker was off");
+  const kept = await run(env(aiWith([finding(3)])), '{"id":"r1","verify":false}', suite(1));
+  assert.deepEqual([kept.summary.found, kept.summary.draftedFound, kept.summary.lostGrounding], [1, 1, 0]);
+});
