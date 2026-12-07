@@ -43,7 +43,7 @@ import { createProviders, draftChain } from "./providers.js";
 import { draftWithChain } from "./draft.js";
 import { groundFindings } from "./grounding.js";
 import { applyVerdicts, verifyFindings } from "./verify.js";
-import { LOCKFILES, SEVERITIES, buildPrompt, classifyFindings, codeSpan, placeComments, priority, renderReview, titleLine } from "./review.js";
+import { SEVERITIES, buildPrompt, classifyFindings, codeSpan, placeComments, priority, renderReview, titleLine } from "./review.js";
 import { ADDRESSED_MARK, addressedNote, findingIdOf, judgeAddressed, nearHunks, nitpickFinding, severeFinding } from "./addressed.js";
 import { DEFAULT_SLUG } from "./webhook.js";
 import { createMemory, searchTerms } from "./memory.js";
@@ -156,20 +156,23 @@ const MOVED_PATCH_CHARS = 30_000;
 // Returns the files, null when gone, undefined when it cannot be told (the
 // removed file's patch not sent, a changed text file without its patch, or a
 // comparison cut at 300 files).
+const KNOWN_LOCKFILE = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|Gemfile\.lock|poetry\.lock|Pipfile\.lock|uv\.lock|composer\.lock|packages\.lock\.json|gradle\.lockfile|go\.sum)$/;
 // A secrets file under either name: a rename from .env still carries its lines.
 const secretFile = (y) => isSecretPath(y.filename) || (Boolean(y.previous_filename) && isSecretPath(y.previous_filename));
 export function movedTo(removed, files) {
   const norm = (l) => l.slice(1).replace(/\s+/g, " ").trim();
   // GitHub's per-file patch has no file headers: every - or + line is content.
   const linesOf = (patch, sign) => new Set(String(patch).split("\n").filter((l) => l.startsWith(sign)).map(norm).filter((l) => l.length >= 8));
-  const others = files.filter((y) => y !== removed && y.status !== "removed");
+  // An existing lockfile a dependency bump or a merge from main changed is no
+  // place the code went, with its patch or without: otherwise every removed
+  // file's finding would stay open for good. Only known names, and only
+  // modified: a new file named like a lockfile (helpers.lock) could hold anything.
+  const others = files.filter((y) => y !== removed && y.status !== "removed" && !(y.status === "modified" && KNOWN_LOCKFILE.test(y.filename)));
   // A file sent without its patch hides nothing only when it is a pure rename
   // (no line changed) or a known binary type. Any other no-patch file may be
   // text git diffs as binary (UTF-16, a NUL byte, a -diff attribute), which
   // GitHub reports with additions 0, so it could hold the moved code.
-  // Lockfiles hide no moved code either: a dependency bump or a merge
-  // from main would otherwise keep every removed file's finding open for good.
-  const opaque = (y) => typeof y.patch !== "string" && !(y.status === "renamed" && Number(y.changes) === 0) && !(Number(y.additions) === 0 && BINARY_EXT.test(y.filename)) && !LOCKFILES.some((re) => re.test(y.filename));
+  const opaque = (y) => typeof y.patch !== "string" && !(y.status === "renamed" && Number(y.changes) === 0) && !(Number(y.additions) === 0 && BINARY_EXT.test(y.filename));
   if (files.length >= 300 || others.some(opaque)) return undefined;
   const adds = others.filter((y) => typeof y.patch === "string" && y.patch.split("\n").some((l) => l.startsWith("+") && l.slice(1).trim()));
   if (!adds.length) return null;

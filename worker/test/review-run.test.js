@@ -925,6 +925,10 @@ test("movedTo: gone only for a pure deletion; anything else that adds text is wh
   assert.equal(movedTo(removed, [removed, { filename: "a.js", previous_filename: "b.js", status: "renamed", changes: 0 }]), null, "a pure rename hides nothing");
   assert.equal(movedTo(removed, [removed, { filename: "a.js", previous_filename: "b.js", status: "renamed", changes: 4 }]), undefined, "a rename with changes and no patch may");
   assert.equal(movedTo(removed, [removed, { filename: "pnpm-lock.yaml", status: "modified", additions: 4000 }]), null, "a lockfile with no patch hides no moved code");
+  assert.equal(movedTo(removed, [removed, { filename: "pnpm-lock.yaml", status: "added", additions: 4000 }]), undefined, "a new file named like a lockfile may hold it");
+  assert.equal(movedTo(removed, [removed, { filename: "src/helpers.lock", status: "modified", additions: 40 }]), undefined, "any other .lock file may hold it");
+  assert.equal(movedTo(removed, [removed, add("package-lock.json", "@@ -1,2 +1,2 @@\n-  \"version\": \"1.0.0\"\n+  \"version\": \"1.0.1\"", "modified")]), null, "a bumped lockfile with its patch is no place it went either");
+  assert.deepEqual(names(movedTo(removed, [removed, add("package-lock.json", "@@\n+  \"lodash\": \"4.17.22\"", "modified"), moved])), ["src/new/place.js"], "only the real candidates are judged");
   assert.equal(movedTo(removed, [removed, { filename: "data/cache.db", status: "added", additions: 40 }]), undefined, "a binary-named file that adds lines may be text");
   assert.equal(movedTo({ ...removed, patch: undefined }, [removed]), null, "its own patch not sent, nothing else");
   // Ordering among files holding none of its lines: the shortest first.
