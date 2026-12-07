@@ -618,3 +618,30 @@ test("shieldPatch leaves long test names, identifiers and integrity hashes visib
     assert.equal(shieldPatch(patch), patch, line);
   }
 });
+
+test("redact blanks a JSON Web Key's private members, in JSON and YAML, and leaves ordinary fields", async () => {
+  const { redact } = await import("../src/context.js");
+  const D = "nVGL6tY0mC3hR9pZq2WvXk8sJ4bA1eF7uLo5iN0gTyQ";
+  const rsa = JSON.stringify({ kty: "RSA", n: "0vx7agoebGcQSuu", e: "AQAB", d: D, p: "83i-7IvMGXoMXCskv73TKr8637FiO7Z27zv8oj6pbWUQyLPQBQxtPVnwD20R", q: "3dfOR9cuYq-0S-mkFLzgItgMEfFzB2q3hWehMuG0oCuqnb3vobLyumqjVZQO", dp: "G4sPXkc6Ya9y8oJW9_ILj4xuppu0lzi_H7VTkS8xj5SdX3coE0oimYwxIi2e", dq: "s9lAH9fggBsoFR8Oac2R_E2gw282rT2kGOAhvIllETE1efrA6huUUvMfBcMp", qi: "GyM_p6JrXySiz1toFgKbWV-JdI3jQ4ypu9rbMWx3rQJBfmt0FoYzgUIZEVFE" }, null, 2);
+  const out = redact(rsa);
+  for (const v of [D, "83i-7IvMGXoMXCskv73TKr8637", "3dfOR9cuYq-0S-mkFLzgItg", "G4sPXkc6Ya9y8oJW9", "s9lAH9fggBsoFR8O", "GyM_p6JrXySiz1to"]) assert.ok(!out.includes(v), `${v} was left`);
+  assert.match(out, /"e": "AQAB"/, "the public exponent stays");
+  assert.equal(out.split("\n").length, rsa.split("\n").length, "line numbers stay true");
+  const ec = `{"kty":"EC","crv":"P-256","x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU","d":"jpsQnnGQmL-YBIffH1136cspYG6-0iY7X1fCE9-E9LI"}`;
+  assert.ok(!redact(ec).includes("jpsQnnGQmL-YBIffH1136"));
+  const yaml = "keys:\n  - kty: oct\n    k: GawgguFyGrWKav7AX4VKUg9TqTBvR0zKQ1aNmTJmOo4\n";
+  assert.ok(!redact(yaml).includes("GawgguFyGrWKav7AX4VKUg"));
+  // Not a key: no kty, or a short ordinary value.
+  assert.match(redact(`{"d": "2026-12-06", "kty": "RSA"}`), /"d": "2026-12-06"/);
+  assert.match(redact(`{"d": "abcdefghijklmnopqrstuvwx"}`), /abcdefghijklmnopqrstuvwx/);
+});
+
+test("shieldPatch blanks a JWK's private members line by line when the patch names kty, in any hunk", async () => {
+  const { shieldPatch } = await import("../src/context.js");
+  const V = "jpsQnnGQmL-YBIffH1136cspYG6-0iY7X1fCE9-E9LI";
+  const patch = `@@ -1,3 +1,4 @@\n {\n+  "kty": "EC",\n+  "d": "${V}"\n }\n@@ -40,2 +41,2 @@\n-  "k": "${V}"\n+  "k": "${V}x"`;
+  const out = shieldPatch(patch);
+  assert.ok(!out.includes(V), "both hunks are blanked");
+  assert.ok(shieldPatch(`@@ -1 +1 @@\n+  "k": "${V}"`).includes(V), "a patch that names no key type is left as it is");
+  assert.equal(out.split("\n").length, patch.split("\n").length);
+});
