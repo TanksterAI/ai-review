@@ -1935,7 +1935,8 @@ export class PrState {
       // A refusal counts as done: the writer vouched for it, recorded now so
       // the next step moves on to the threads after it.
       const r = await resolveOrRefused(fx, key.repo, t.id);
-      if (r === REFUSED) await leaveOpen(this.ctx.storage, [t.id]);
+      // Unless reopened during GitHub's call: then it is the person's again.
+      if (r === REFUSED && !((await reopenMark(this.ctx.storage, t.id)) > seq)) await leaveOpen(this.ctx.storage, [t.id]);
       if (r) done++;
     }
     // Nothing moved: an attempt that counts, so it cannot spin for ever.
