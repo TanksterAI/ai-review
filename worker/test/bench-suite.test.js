@@ -226,3 +226,25 @@ test("runBench prepares files through benchPrepare, so the visibility test cover
   assert.match(body, /const prepared = benchPrepare\(input\.files, cfg\);/);
   assert.doesNotMatch(body, /prepareFiles\(/, "no second way of preparing files inside runBench");
 });
+
+test("stageLosses: a real bug the drafter found is counted where it was lost, with the checker's reason", async () => {
+  const { stageLosses, totals, summarise } = await import("../src/bench-suite.js");
+  const defects = [{ path: "a.js", from: 10, to: 10 }, { path: "a.js", from: 40, to: 40 }, { path: "b.js", from: 5, to: 5 }, { path: "c.js", from: 1, to: 1 }];
+  const body = {
+    shown: [{ path: "a.js", line: 10 }],
+    hidden: [{ path: "a.js", line: 40, status: "refuted", reason: "the null check upstream covers it" }],
+    dropped: [{ path: "b.js", line: 5 }],
+  };
+  const l = stageLosses(defects, body);
+  assert.deepEqual({ d: l.draftedFound, g: l.lostGrounding, c: l.lostChecker }, { d: 3, g: 1, c: 1 });
+  assert.equal(l.refusedReal.length, 1);
+  assert.match(l.refusedReal[0].reason, /null check/);
+  // A refusal of a bug another shown finding already caught is not a loss.
+  assert.equal(stageLosses(defects, { shown: [{ path: "a.js", line: 10 }], hidden: [{ path: "a.js", line: 11, reason: "x" }] }).refusedReal, undefined);
+  const r = { id: "k1", rep: 0, split: "tune", ok: true, defects: 4, found: 1, shown: 1, tp: 1, fp: 0, ...l };
+  const t = totals([r]);
+  assert.deepEqual([t.draftedFound, t.lostGrounding, t.lostChecker], [3, 1, 1]);
+  const s = summarise([r], 1, 1);
+  assert.equal(s.splits.tune.lostChecker, 1);
+  assert.equal(s.refusedReal[0].case, "k1");
+});

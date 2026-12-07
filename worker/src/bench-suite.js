@@ -135,11 +135,32 @@ export function scoreCase(defects, shown) {
   return { defects: defects.length, found, shown: shown.length, tp, fp: shown.length - tp };
 }
 
+/**
+ * Where the labelled bugs a case's drafter did find were lost: dropped by
+ * grounding (the evidence check), or refused by the checker. Counted from
+ * the bench response's dropped and hidden lists, with the same matching as
+ * scoreCase. The checker's reasons for refusing a real bug are kept (a few),
+ * so its mistakes can be read.
+ */
+export function stageLosses(defects, body) {
+  const shown = body.shown ?? [];
+  const hidden = body.hidden ?? [];
+  const dropped = body.dropped ?? [];
+  const drafted = scoreCase(defects, [...shown, ...hidden, ...dropped]).found;
+  const grounded = scoreCase(defects, [...shown, ...hidden]).found;
+  const kept = scoreCase(defects, shown).found;
+  const hit = (f, d) => f.path === d.path && Number.isInteger(f.line) && f.line >= d.from - LINE_SLACK && f.line <= d.to + LINE_SLACK;
+  const refusedReal = hidden.filter((f) => defects.some((d) => hit(f, d)) && !shown.some((g) => defects.some((d) => hit(f, d) && hit(g, d))))
+    .slice(0, 3).map((f) => ({ path: f.path, line: f.line, status: f.status, reason: String(f.reason ?? "").slice(0, 160) }));
+  return { draftedFound: drafted, lostGrounding: drafted - grounded, lostChecker: grounded - kept, ...(refusedReal.length ? { refusedReal } : {}) };
+}
+
 export function totals(results) {
   const t = { cases: results.length, failed: 0, defects: 0, found: 0, shown: 0, tp: 0, fp: 0, usd: 0, neurons: 0 };
   for (const r of results) {
     if (!r.ok) { t.failed += 1; continue; }
     t.defects += r.defects; t.found += r.found; t.shown += r.shown; t.tp += r.tp; t.fp += r.fp;
+    if (Number.isFinite(r.draftedFound)) { t.draftedFound = (t.draftedFound ?? 0) + r.draftedFound; t.lostGrounding = (t.lostGrounding ?? 0) + r.lostGrounding; t.lostChecker = (t.lostChecker ?? 0) + r.lostChecker; }
   }
   for (const r of results) { t.usd += num(r.usd); t.neurons += num(r.neurons); }
   t.usd = Math.round(t.usd * 10_000) / 10_000;
@@ -169,12 +190,15 @@ export function summarise(results, nCases, repeats) {
     const rs = results.filter((r) => r.rep === rep);
     if (rs.length === nCases && rs.every((r) => r.ok)) complete.push(totals(rs));
   }
-  const pick = (t) => ({ defects: t.defects, found: t.found, shown: t.shown, tp: t.tp, recall: t.recall, precision: t.precision });
+  const pick = (t) => ({ defects: t.defects, found: t.found, shown: t.shown, tp: t.tp, recall: t.recall, precision: t.precision, ...(t.draftedFound !== undefined ? { draftedFound: t.draftedFound, lostGrounding: t.lostGrounding, lostChecker: t.lostChecker } : {}) });
+  // A few of the checker's refusals of real bugs, to read why it refused them.
+  const refusedReal = results.flatMap((r) => (r.refusedReal ?? []).map((x) => ({ case: r.id, ...x }))).slice(0, 8);
   return {
     repeats,
     completeRepeats: complete.length,
     ...(complete.length ? { spread: { recall: spreadOf(complete.map((t) => t.recall)), precision: spreadOf(complete.map((t) => t.precision)) } } : {}),
     splits: { tune: pick(totals(results.filter((r) => r.split === "tune"))), holdout: pick(totals(results.filter((r) => r.split === "holdout"))) },
+    ...(refusedReal.length ? { refusedReal } : {}),
   };
 }
 
@@ -216,7 +240,7 @@ export async function benchTick(env, { effects, now = () => Date.now(), sleep, f
       const out = await runBench(env, { title: c.title, body: c.body, files: c.files, verify: request.verify, ...(request.chain ? { chain: request.chain } : {}), ...(request.verifyChain ? { verify_chain: request.verifyChain } : {}), ...(request.escalateChain ? { escalate_chain: request.escalateChain } : {}) }, { now, sleep, fetch: fetchImpl });
       if (out.code === 200 && out.body.status === "benched" && !out.body.verified?.stopped) {
         const shown = out.body.shown ?? [];
-        result = { id: c.id, rep, split: splitOf(c.id), ok: true, drafter: out.body.drafter, ...scoreCase(c.defects ?? [], shown), ...usageOf(out.body.usage) };
+        result = { id: c.id, rep, split: splitOf(c.id), ok: true, drafter: out.body.drafter, ...scoreCase(c.defects ?? [], shown), ...stageLosses(c.defects ?? [], out.body), ...usageOf(out.body.usage) };
       } else {
         // A stage that stopped (every model out of quota, the verifier cut off) is not a score of
         // zero: the case is tried again at the next tick, and only counted as failed after MAX_ATTEMPTS.
@@ -260,7 +284,7 @@ export async function lastBench(env) {
     const last = readJson(await env.LEDGER.get(LAST));
     const run = readJson(await env.LEDGER.get(RUN));
     if (!last && !run) return null;
-    const keep = (o) => Object.fromEntries(["id", "at", "stopped", "of", "cases", "failed", "defects", "found", "shown", "tp", "fp", "usd", "neurons", "recall", "precision", "incomplete", "repeats", "completeRepeats", "spread", "splits"].filter((k) => o?.[k] !== undefined).map((k) => [k, o[k]]));
+    const keep = (o) => Object.fromEntries(["id", "at", "stopped", "of", "cases", "failed", "defects", "found", "shown", "tp", "fp", "usd", "neurons", "recall", "precision", "draftedFound", "lostGrounding", "lostChecker", "incomplete", "repeats", "completeRepeats", "spread", "splits", "refusedReal"].filter((k) => o?.[k] !== undefined).map((k) => [k, o[k]]));
     return { ...keep(last), ...(run ? { running: { id: run.id, done: run.next, of: run.of } } : {}) };
   } catch (e) {
     // The daily KV limit is the route's to report (503), not a missing value.
