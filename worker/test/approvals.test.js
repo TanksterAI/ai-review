@@ -1544,6 +1544,17 @@ test("the approval notice says which threads were left open for a person to reso
   assert.match(summaries.at(-1), /2 of its review threads are addressed \(or vouched for\) but still open: GitHub does not let the reviewer resolve threads without the Contents: write permission\. Resolve them by hand/);
 });
 
+test("the notice counts a nitpick thread left open too", async () => {
+  const nit = { ...thread("n1", false), body: "**Nitpick (style): x**\n<sub>Nitpick · finding `abcd1234`</sub>\n\nx" };
+  const m = await make({ threads: [nit] });
+  const summaries = [];
+  m.fx.upsertSummary = async (_r, _p, _id, body) => { summaries.push(body); return 9; };
+  await m.storage.put("summaryBase", "### Tankster AI Review");
+  await leaveOpen(m.storage, ["n1"]);
+  await decide(m);
+  assert.match(summaries.at(-1), /1 of its review threads is addressed \(or vouched for\) but still open/);
+});
+
 test("resolve in a thread, retried after a refusal was recorded, does not ask GitHub again", async () => {
   const m = await make({ threads: [{ ...thread("t1", false), commentId: 101 }] });
   let asked = 0;

@@ -254,6 +254,9 @@ test("addressedNote replaces its earlier note on a later commit instead of stack
   const example = "**Major**\n\n```md\n✅ Addressed in commit abc1234\n```";
   assert.equal(addressedNote(example, "1111111" + "0".repeat(33)), `${example}\n\n✅ Addressed in commit 1111111`);
   assert.equal(addressedNote(`${example}\n\n✅ Addressed in commit 1111111`, "2222222" + "0".repeat(33)), `${example}\n\n✅ Addressed in commit 2222222`);
+  // A code block left open at the end (edited by hand): its last line is kept.
+  const unclosed = "Finding\n\n```md\n✅ Addressed in commit abc1234";
+  assert.equal(addressedNote(unclosed, "1111111" + "0".repeat(33)), `${unclosed}\n\n✅ Addressed in commit 1111111`);
   // Blank lines inside the finding (a code block) are kept as they are.
   const code = "**Major**\n\n```js\na();\n\n\n\nb();\n```";
   assert.equal(addressedNote(addressedNote(code, "4a75191" + "0".repeat(33)), "c6f12a0" + "0".repeat(33)), `${code}\n\n✅ Addressed in commit c6f12a0`);
