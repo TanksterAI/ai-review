@@ -930,6 +930,8 @@ test("movedTo: gone only for a pure deletion; anything else that adds text is wh
   assert.equal(movedTo(removed, [removed, add("package-lock.json", "@@ -1,2 +1,2 @@\n-  \"version\": \"1.0.0\"\n+  \"version\": \"1.0.1\"", "modified")]), null, "a bumped lockfile with its patch is no place it went either");
   assert.deepEqual(names(movedTo(removed, [removed, add("package-lock.json", "@@\n+  \"lodash\": \"4.17.22\"", "modified"), moved])), ["src/new/place.js"], "only the real candidates are judged");
   assert.deepEqual(names(movedTo(removed, [removed, add("pkg/yarn.lock", moved.patch, "modified")])), ["pkg/yarn.lock"], "a lockfile that adds the removed lines is where it went");
+  assert.equal(movedTo({ ...removed, patch: undefined }, [removed, add("pkg/yarn.lock", moved.patch, "modified")]), undefined, "the removed file's patch not sent: a lockfile cannot be checked against it");
+  assert.deepEqual(names(movedTo(removed, [removed, add("package-lock.json", "@@\n+  \"lodash\": \"4.17.22\"", "added")])), ["package-lock.json"], "a new lockfile is a candidate even when it shares no line");
   // Exact names only, anchored at both ends.
   assert.equal(movedTo(removed, [removed, { filename: "my-package-lock.json", status: "modified", additions: 3 }]), undefined);
   assert.equal(movedTo(removed, [removed, { filename: "yarn.lock.js", status: "modified", additions: 3 }]), undefined);

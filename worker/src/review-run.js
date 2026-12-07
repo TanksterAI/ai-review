@@ -171,8 +171,10 @@ export function movedTo(removed, files) {
   // good; but code put in one can still run (require("./yarn.lock")). So it is
   // set aside only when its patch is shown and adds none of the removed lines.
   // Only known names, and only modified: a new file named like a lockfile
-  // (helpers.lock) could hold anything. Without its patch it is not known.
-  const bump = (y) => y.status === "modified" && KNOWN_LOCKFILE.test(y.filename) && typeof y.patch === "string" && ![...linesOf(y.patch, "+")].some((l) => gone.has(l));
+  // (helpers.lock) could hold anything. Without its patch, or without the
+  // removed file's, it is not known. A shared line keeps it a candidate; none
+  // does not prove the code absent (short or edited lines escape the match).
+  const bump = (y) => typeof removed.patch === "string" && y.status === "modified" && KNOWN_LOCKFILE.test(y.filename) && typeof y.patch === "string" && ![...linesOf(y.patch, "+")].some((l) => gone.has(l));
   const others = files.filter((y) => y !== removed && y.status !== "removed" && !bump(y));
   // A file sent without its patch hides nothing only when it is a pure rename
   // (no line changed) or a known binary type. Any other no-patch file may be
