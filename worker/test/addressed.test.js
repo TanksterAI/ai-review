@@ -254,25 +254,29 @@ test("addressedNote replaces its earlier note on a later commit instead of stack
   const example = "**Major**\n\n```md\n✅ Addressed in commit abc1234\n```";
   assert.equal(addressedNote(example, "1111111" + "0".repeat(33)), `${example}\n\n✅ Addressed in commit 1111111`);
   assert.equal(addressedNote(`${example}\n\n✅ Addressed in commit 1111111`, "2222222" + "0".repeat(33)), `${example}\n\n✅ Addressed in commit 2222222`);
-  // A code block left open at the end (edited by hand): its last line is kept.
+  // A code block left open at the end (edited by hand): its last line is kept,
+  // and the block is closed before the note, so the note stays replaceable.
   const unclosed = "Finding\n\n```md\n✅ Addressed in commit abc1234";
-  assert.equal(addressedNote(unclosed, "1111111" + "0".repeat(33)), `${unclosed}\n\n✅ Addressed in commit 1111111`);
-  // Called again with the same commit: unchanged, inside an open fence too.
   const once = addressedNote(unclosed, "1111111" + "0".repeat(33));
+  assert.equal(once, `${unclosed}\n\`\`\`\n\n✅ Addressed in commit 1111111`);
+  // Called again with the same commit: unchanged; with a later one: replaced.
   assert.equal(addressedNote(once, "1111111" + "0".repeat(33)), once);
+  assert.equal(addressedNote(once, "2222222" + "0".repeat(33)), `${unclosed}\n\`\`\`\n\n✅ Addressed in commit 2222222`);
   // An info string with U+2028 or U+2029 still opens a fence.
   for (const sep of ["\u2028", "\u2029"]) {
     const odd = `Finding\n\n\`\`\`md${sep}info\n✅ Addressed in commit abc1234`;
-    assert.equal(addressedNote(odd, "1111111" + "0".repeat(33)), `${odd}\n\n✅ Addressed in commit 1111111`);
+    assert.equal(addressedNote(odd, "1111111" + "0".repeat(33)), `${odd}\n\`\`\`\n\n✅ Addressed in commit 1111111`);
   }
   // A closing fence takes only spaces or tabs after it.
   for (const sep of ["\u2028", "\u2029"]) {
     const odd = `Finding\n\n\`\`\`md\n\`\`\`${sep}\n✅ Addressed in commit abc1234`;
-    assert.equal(addressedNote(odd, "1111111" + "0".repeat(33)), `${odd}\n\n✅ Addressed in commit 1111111`);
+    const one = addressedNote(odd, "1111111" + "0".repeat(33));
+    assert.equal(one, `${odd}\n\`\`\`\n\n✅ Addressed in commit 1111111`);
+    assert.equal(addressedNote(one, "2222222" + "0".repeat(33)), `${odd}\n\`\`\`\n\n✅ Addressed in commit 2222222`, "one note, replaced");
   }
   // A fence closes only with its own marker, at least as long.
-  for (const open of ["Finding\n\n```md\n~~~\n✅ Addressed in commit abc1234", "Finding\n\n````md\n```\n✅ Addressed in commit abc1234", "Finding\n\n```md\n``` not a close\n✅ Addressed in commit abc1234"]) {
-    assert.equal(addressedNote(open, "1111111" + "0".repeat(33)), `${open}\n\n✅ Addressed in commit 1111111`, open);
+  for (const [open, fence] of [["Finding\n\n```md\n~~~\n✅ Addressed in commit abc1234", "```"], ["Finding\n\n````md\n```\n✅ Addressed in commit abc1234", "````"], ["Finding\n\n```md\n``` not a close\n✅ Addressed in commit abc1234", "```"]]) {
+    assert.equal(addressedNote(open, "1111111" + "0".repeat(33)), `${open}\n${fence}\n\n✅ Addressed in commit 1111111`, open);
   }
   // Closed with a longer fence of the same marker: the trailing note is replaced.
   const closed = "Finding\n\n```md\nx\n````\n\n✅ Addressed in commit abc1234";

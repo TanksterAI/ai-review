@@ -161,20 +161,24 @@ export function addressedNote(body, sha, first = null) {
   // Only the notes at the very end (where they are appended) are replaced:
   // a note-shaped line inside the finding, in a code block say, is kept.
   const lines = text.split(/\r?\n/);
+  // A code block left open at the end (a comment edited by hand): its lines
+  // are the block's text, kept as they are, even one shaped like a note. The
+  // block is closed first, so the note sits outside it and the next call
+  // finds it at the end and replaces it.
+  const open = fenceOpenAfter(lines);
+  if (open) return `${text}\n${open.ch.repeat(open.len)}\n\n${note}`;
   let end = lines.length;
   let notes = 0;
   while (end > 0 && (lines[end - 1].trim() === "" || EARLIER_NOTE.test(lines[end - 1]))) {
     if (lines[end - 1].trim() !== "") notes++;
     end--;
   }
-  // Inside a code block left open at the end (a comment edited by hand), the
-  // trailing lines are the block's text, not notes: kept, and the note added.
-  // The same call again leaves it as it is.
-  if (!notes || fenceOpenAfter(lines.slice(0, end))) return text.endsWith(`\n\n${note}`) ? text : `${text}\n\n${note}`;
+  if (!notes) return `${text}\n\n${note}`;
   return `${lines.slice(0, end).join("\n")}\n\n${note}`;
 }
-// Whether these lines leave a fenced code block open (CommonMark: a fence
-// closes only with the same character, at least as long, and nothing after).
+// The fenced code block these lines leave open, {ch, len}, or null
+// (CommonMark: a fence closes only with the same character, at least as long,
+// and nothing but spaces or tabs after).
 function fenceOpenAfter(lines) {
   let open = null;
   for (const l of lines) {
@@ -185,7 +189,7 @@ function fenceOpenAfter(lines) {
     if (!open) { if (!(ch === "`" && rest.includes("`"))) open = { ch, len }; }
     else if (ch === open.ch && len >= open.len && /^[ \t]*$/.test(rest)) open = null;
   }
-  return open !== null;
+  return open;
 }
 const EARLIER_NOTE = new RegExp(`^${ADDRESSED_MARK} Addressed in (?:commit [0-9a-f]{7}|commits [0-9a-f]{7} to [0-9a-f]{7})$`);
 

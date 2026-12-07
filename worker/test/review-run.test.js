@@ -1684,6 +1684,19 @@ test("a thread judged still present but left open by a writer's command meanwhil
   assert.doesNotMatch(github.summaries[0].body, /still open/);
 });
 
+test("a thread GitHub kept failing on, then left open by a writer's command, is reported once, as left open", async () => {
+  const github = threadsGithub({ files: SMALL, threads: [ownThread()], since: () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }] }) });
+  const s = setup({ github, models: judging({ "t:PRRT_a": "fixed" }), env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+  let tries = 0;
+  github.resolveThread = async () => { tries++; if (tries === 3) await leaveOpen(s.storage, ["PRRT_a"]); throw new Error("GitHub 502"); };
+  await runAll(s);
+  assert.equal(tries, 3);
+  const body = github.summaries[0].body;
+  assert.match(body, /1 earlier finding addressed, left for a person to resolve/);
+  assert.doesNotMatch(body, /GitHub kept failing/);
+  assert.doesNotMatch(body, /still open/);
+});
+
 test("any other failure to resolve is still retried, and the thread is resolved once GitHub answers", async () => {
   const github = threadsGithub({ files: SMALL, threads: [ownThread()], since: () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }] }) });
   const resolve = github.resolveThread;

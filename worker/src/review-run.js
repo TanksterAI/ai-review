@@ -1413,6 +1413,7 @@ async function stageThreads(ctx, run, save) {
         if (!refused) {
           // Kept failing: open, and it still holds back approval.
           x.state = "open";
+          x.exhausted = true;
           th.unresolvable = (th.unresolvable ?? 0) + 1;
           continue;
         }
@@ -1477,6 +1478,8 @@ async function stageThreads(ctx, run, save) {
     if ((await ctx.storage.get(`${LEFT_OPEN}${x.threadId}`)) !== true) continue;
     x.state = "resolved";
     th.refused = (th.refused ?? 0) + 1;
+    // Counted once: no longer one GitHub kept failing on.
+    if (x.exhausted) { x.exhausted = false; th.unresolvable = Math.max(0, (th.unresolvable ?? 0) - 1); }
   }
   return done(th);
 }
