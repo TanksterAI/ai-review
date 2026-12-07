@@ -147,17 +147,16 @@ const JUDGE_CHARS = 50_000;
 const MOVED_PATCH_CHARS = 12_000;
 // Where a removed file's code went, when GitHub listed it as removed. A wrong
 // "gone" closes a still-real finding as fixed; a wrong "moved" only sends it
-// to the judge, and it stays open if the judge cannot settle it. So: gone only
-// when almost none of its meaningful lines (8 characters or more, whitespace
-// collapsed) appear anywhere the comparison adds lines; otherwise moved, to
-// every file holding any of them, most first. A move, a split, a copy, a
-// reformat and a move into an existing file all keep enough lines to be
-// found. Shared lines (a licence header) can make a deleted file look moved:
-// that fails safe, to the judge.
+// to the judge, and it stays open if the judge cannot settle it. So "gone"
+// needs proof: none of its meaningful lines (8 characters or more, whitespace
+// collapsed) appears anywhere the comparison adds lines, and every changed
+// text file was shown. Any one line found is a move (a flagged function moved
+// out of a large deleted file is one), to every file holding any, most first.
+// Shared lines (a licence header) can make a deleted file look moved: that
+// fails safe, to the judge.
 // Returns the files, null when gone, undefined when it cannot be told (the
 // removed file's patch not sent, a changed text file without its patch, or a
-// comparison cut at 300 files, while the lines were not found).
-const GONE_BELOW = 0.1;
+// comparison cut at 300 files: what was not shown may hold it).
 export function movedTo(removed, files) {
   const norm = (l) => l.slice(1).replace(/\s+/g, " ").trim();
   // GitHub's per-file patch has no file headers: every - or + line is content.
@@ -165,22 +164,20 @@ export function movedTo(removed, files) {
   const others = files.filter((y) => y !== removed && y.status !== "removed");
   // A file sent without its patch hides nothing when it adds no lines (a binary file, a pure rename).
   const unknown = files.length >= 300 || others.some((y) => typeof y.patch !== "string" && Number(y.additions) > 0);
-  const textual = others.filter((y) => typeof y.patch === "string" || Number(y.additions) > 0);
-  if (typeof removed.patch !== "string") return textual.length ? undefined : null;
+  if (unknown) return undefined;
+  if (typeof removed.patch !== "string") return others.some((y) => typeof y.patch === "string") ? undefined : null;
   const gone = linesOf(removed.patch, "-");
   // Nothing meaningful to have moved (only braces and short lines): gone.
   if (!gone.size) return null;
   const hits = new Map();
-  const found = new Set();
   for (const y of others) {
     if (typeof y.patch !== "string") continue;
     const there = linesOf(y.patch, "+");
     let n = 0;
-    for (const l of gone) if (there.has(l)) { n++; found.add(l); }
+    for (const l of gone) if (there.has(l)) n++;
     if (n) hits.set(y, n);
   }
-  if (found.size / gone.size >= GONE_BELOW) return [...hits.entries()].sort((a, b) => b[1] - a[1]).map(([y]) => y);
-  return unknown ? undefined : null;
+  return hits.size ? [...hits.entries()].sort((a, b) => b[1] - a[1]).map(([y]) => y) : null;
 }
 // A commit reviewed at full coverage. Not the single-prompt paths' done: key.
 // The base branch is part of the mark: a retarget leaves the head the same but

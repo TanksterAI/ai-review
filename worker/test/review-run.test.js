@@ -898,7 +898,7 @@ test("findings with no thread (outside the diff) are kept as open findings, and 
   assert.deepEqual(await listOpenFindings(later.storage), []);
 });
 
-test("movedTo: gone only when almost none of its code appears anywhere; any real trace of it is a move, to be judged", () => {
+test("movedTo: gone only when none of its code appears anywhere and everything was shown; any trace of it is a move, to be judged", () => {
   const removed = { filename: "src/old.js", status: "removed", patch: "@@ -1,4 +0,0 @@\n-const total = items.reduce((s, x) => s + x.price, 0);\n-if (total > limit) throw new Error('over the limit');\n-return { total, items: items.map((x) => x.id) };\n-// a comment line long enough to count" };
   const add = (filename, patch, status = "added", extra = {}) => ({ filename, status, patch, ...extra });
   const other = add("src/unrelated.js", "@@ -0,0 +1,3 @@\n+export const one = 1111111;\n+export const two = 2222222;\n+export const three = 333333;");
@@ -928,13 +928,14 @@ test("movedTo: gone only when almost none of its code appears anywhere; any real
   assert.equal(movedTo(removed, [removed, other, { filename: "big.js", status: "added", additions: 4000 }]), undefined, "a text file sent without its patch");
   assert.equal(movedTo(removed, [removed, other, { filename: "logo.png", status: "added", additions: 0 }]), null, "a binary file hides nothing");
   assert.equal(movedTo(removed, [removed, other, ...Array.from({ length: 298 }, (_, k) => add(`f${k}.js`, "@@\n+x"))]), undefined, "a cut comparison");
-  // The bar: under 10% of its lines found is gone; 10% or more is a move. Most of it first.
+  // One line found is a move: a flagged function moved out of a large deleted file.
   const ten = Array.from({ length: 10 }, (_, k) => `export const item${k} = make${k}();`);
   const tf = { filename: "src/ten.js", status: "removed", patch: "@@\n" + lines(ten, "-") };
-  assert.deepEqual(names(movedTo(tf, [tf, add("one.js", "@@\n" + lines([ten[0]], "+"))])), ["one.js"], "10%: moved");
   const twenty = Array.from({ length: 20 }, (_, k) => `export const item${k} = make${k}();`);
   const tw = { filename: "src/twenty.js", status: "removed", patch: "@@\n" + lines(twenty, "-") };
-  assert.equal(movedTo(tw, [tw, add("one.js", "@@\n" + lines([twenty[0]], "+"))]), null, "5%: gone");
+  assert.deepEqual(names(movedTo(tw, [tw, add("one.js", "@@\n" + lines([twenty[0]], "+"))])), ["one.js"], "one line in twenty: moved, judged");
+  // A text file not shown may hold it, even when another file matched: not known.
+  assert.equal(movedTo(tw, [tw, add("one.js", "@@\n" + lines([twenty[0]], "+")), { filename: "big.js", status: "added", additions: 900 }]), undefined);
   assert.deepEqual(movedTo(tf, [tf, add("small.js", "@@\n" + lines([ten[0]], "+")), add("big.js", "@@\n" + lines(ten.slice(1, 6), "+"))]).map((y) => y.filename), ["big.js", "small.js"]);
   // Lines starting -- or ++ (SQL comments) are content.
   const sql = ["-- the users of the service, one row each", "-- the email is stored lower-cased and unique", "create table users (id integer primary key, email text unique);"];

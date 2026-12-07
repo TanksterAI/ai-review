@@ -19,6 +19,11 @@ const SINCE = [
   " more();",
 ].join("\n");
 
+test("the judge is told that removing a file whose code moved is not a fix", () => {
+  const { system } = addressedPrompt({ tag: "t1", items: [] });
+  assert.match(system, /removing the old file is not a fix\. Judge the moved code/);
+});
+
 test("the finding id is read from our own comment's label line only", () => {
   assert.equal(findingIdOf("**Minor (bug): Off by one**\n<sub>Potential issue · finding `fd6a7c0b`</sub>\n\nbody"), "fd6a7c0b");
   assert.equal(findingIdOf("**Minor (bug): x**\n<sub>Nitpick · finding `fd6a7c0b-2`</sub>"), "fd6a7c0b-2");
