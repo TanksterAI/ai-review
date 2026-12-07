@@ -11,13 +11,25 @@ import { createMemory } from "./memory.js";
 import { codeSpan } from "./review.js";
 import { DEFAULT_SLUG, mentionOf } from "./webhook.js";
 import { appConfig } from "./setup.js";
-import { MARKER, createEffects } from "./effects.js";
+import { MARKER, createEffects, isRefusal } from "./effects.js";
 import { config } from "./config.js";
 import { report } from "./report.js";
 import { capacity, draftChain } from "./providers.js";
 import { findingIdOf, nitpickFinding } from "./addressed.js";
 import { parseHeader } from "./labels.js";
 import { ACCEPTED, MAX_RUN_LIFE_MS, REOPENED, RUN, RUN_META, SUMMARY_BASE, SUMMARY_KEY, SUMMARY_NOTICE, withNotice, acceptThreads, acceptedSet, activeRun, clearOpenFindings, clearPrefix, dropRun, listOpenFindings, reopenMark, startRun, stepRun } from "./review-run.js";
+
+// Resolves one of the App's threads for a writer's command. GitHub refusing
+// the App the permission (isRefusal) counts as resolved here: the command
+// vouches for the thread, and asking again would be refused again.
+async function resolveOrRefused(fx, repo, id) {
+  try {
+    return await fx.resolveThread(repo, id);
+  } catch (e) {
+    if (isRefusal(e)) return true;
+    throw e;
+  }
+}
 
 const JOB_TTL_MS = 2 * 3600_000;
 // When a job last showed life: its claim, dispatch or creation.
@@ -1554,7 +1566,10 @@ export class PrState {
       const own = (await fx.ownThreads(key.repo, key.pr, slug)).filter((t) => !nitpickFinding(t.body)); // a nitpick never holds back approval (CodeRabbit's rule)
       const byOthers = [];
       for (const t of own) {
-        if (!t.resolved) open.push({ ...t, why: "unresolved" });
+        // Unresolved but accepted: a review found it fixed, or a writer
+        // vouched for it, and GitHub would not let the App resolve it (it
+        // needs Contents: write). It waits for a person, without blocking.
+        if (!t.resolved) { if (!accepted.has(t.id)) open.push({ ...t, why: "unresolved" }); }
         // Resolved by the App while a person's reopen still stands (its mark
         // goes only when a writer resolves it): a command's race, not a fix.
         // The reviewer never resolves a reopened thread, and a command that
@@ -1877,7 +1892,10 @@ export class PrState {
     // (resolved by the App, decide would count it as resolved).
     const newer = (await reopenMark(this.ctx.storage, t.id)) > (Number.isInteger(item.seq) ? item.seq : Infinity);
     if (!newer) {
-      if (!t.resolved && !(await fx.resolveThread(key.repo, t.id))) throw new Error("the thread could not be resolved");
+      // Refused (the App cannot resolve threads without Contents: write): the
+      // writer still vouched for it, so it is accepted below, and stays open
+      // on GitHub for a person to resolve.
+      if (!t.resolved && !(await resolveOrRefused(fx, key.repo, t.id))) throw new Error("the thread could not be resolved");
       // Read again: a reopen can land during GitHub's call.
       if (!((await reopenMark(this.ctx.storage, t.id)) > (Number.isInteger(item.seq) ? item.seq : Infinity))) await acceptThreads(this.ctx.storage, [t.id]);
     }
@@ -1905,7 +1923,8 @@ export class PrState {
     for (const t of open.slice(0, RESOLVE_PER_STEP)) {
       // Read again: a reopen can land during an earlier thread's call.
       if ((await reopenMark(this.ctx.storage, t.id)) > seq) { done++; continue; }
-      if (await fx.resolveThread(key.repo, t.id)) done++;
+      // A refusal counts as done: the writer vouched for it (accepted below).
+      if (await resolveOrRefused(fx, key.repo, t.id)) done++;
     }
     // Nothing moved: an attempt that counts, so it cannot spin for ever.
     if (open.length && !done) throw new Error("no thread could be resolved");

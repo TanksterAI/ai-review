@@ -534,6 +534,11 @@ export function createEffects(env, deps = {}) {
       return { checks, statuses, runs, missing, truncated };
     },
 
+    // Throws with refused set when GitHub will not let the App resolve the
+    // thread: resolveReviewThread needs the App's Contents permission to be
+    // write, and Pull requests: write alone is refused ("Resource not
+    // accessible by integration"). Callers treat that as final, never as a
+    // failure to retry.
     async resolveThread(repoFull, threadId) {
       const name = nameOf(repoFull);
       if (!/^[A-Za-z0-9_-]{1,100}$/.test(String(threadId))) throw new Error("not a thread id");
@@ -588,7 +593,11 @@ export function createEffects(env, deps = {}) {
       if (fatal.length || !out?.data) {
         const e0 = fatal[0] ?? out.errors[0];
         const where = Array.isArray(e0?.path) ? ` (at ${e0.path.join(".").slice(0, 120)})` : "";
-        throw new Error(`GitHub GraphQL failed: ${String(e0?.message ?? "error").slice(0, 120)}${where}`);
+        const err = new Error(`GitHub GraphQL failed: ${String(e0?.message ?? "error").slice(0, 120)}${where}`);
+        // GitHub refused the App this field or mutation for want of a
+        // permission: asking again cannot change the answer (isRefusal).
+        if (e0?.type === "FORBIDDEN" || /not accessible by integration/i.test(String(e0?.message ?? ""))) err.refused = true;
+        throw err;
       }
       if (skipped) for (const e of out.errors) skipped.push(e.path);
     }
@@ -602,6 +611,9 @@ const DECISIONS = new Set(["APPROVED", "CHANGES_REQUESTED", "DISMISSED"]);
 // The resolver of a thread GitHub would not show: never a writer (hasLevel
 // refuses a login of this shape without asking GitHub).
 export const UNKNOWN_RESOLVER = "(unreadable)";
+// Whether an error is GitHub refusing the App a permission (graphql above):
+// final, so not retried.
+export const isRefusal = (e) => e?.refused === true;
 // repository.pullRequest.reviewThreads.nodes.<i>.resolvedBy, and nothing else.
 const RESOLVER_FIELD = (p) => p.length === 6 && p[0] === "repository" && p[1] === "pullRequest" && p[2] === "reviewThreads"
   && p[3] === "nodes" && Number.isInteger(p[4]) && p[5] === "resolvedBy";

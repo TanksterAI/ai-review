@@ -155,8 +155,13 @@ export function addressedNote(body, sha, first = null) {
   const from = first && first !== sha ? String(first).slice(0, 7) : null;
   const note = from ? `${ADDRESSED_MARK} Addressed in commits ${from} to ${last}` : `${ADDRESSED_MARK} Addressed in commit ${last}`;
   const text = String(body ?? "");
-  return text.includes(note) ? text : `${text}\n\n${note}`;
+  if (text.endsWith(note)) return text;
+  // An earlier note of this kind (a commit since) is replaced, not stacked:
+  // one line saying the range up to the latest commit checked.
+  const kept = text.split("\n").filter((l) => !EARLIER_NOTE.test(l)).join("\n").replace(/\n+$/, "");
+  return `${kept}\n\n${note}`;
 }
+const EARLIER_NOTE = new RegExp(`^${ADDRESSED_MARK} Addressed in (?:commit [0-9a-f]{7}|commits [0-9a-f]{7} to [0-9a-f]{7})$`);
 
 /**
  * Asks the first model of ADDRESSED_CHAIN that can answer; items marked

@@ -45,6 +45,7 @@ import { groundFindings } from "./grounding.js";
 import { applyVerdicts, verifyFindings } from "./verify.js";
 import { SEVERITIES, buildPrompt, classifyFindings, codeSpan, placeComments, priority, renderReview, titleLine } from "./review.js";
 import { ADDRESSED_MARK, addressedNote, findingIdOf, judgeAddressed, nearHunks, nitpickFinding, severeFinding } from "./addressed.js";
+import { isRefusal } from "./effects.js";
 import { DEFAULT_SLUG } from "./webhook.js";
 import { createMemory, searchTerms } from "./memory.js";
 import { buildContext, cleanBody, renderContext } from "./conversation.js";
@@ -1187,6 +1188,7 @@ async function stageThreads(ctx, run, save) {
     };
     const items = [];
     let earlier = 0;
+    let leftForPerson = 0;
     // The resolved threads this review looked at, and how it judged each
     // resolver: the other half of the approval decision's approval_withheld
     // line, so a disagreement between the two can be seen in the logs.
@@ -1198,6 +1200,9 @@ async function stageThreads(ctx, run, save) {
       if (t.resolved && judged.length < 10) judged.push({ thread: t.commentId ?? null, resolvedBy: t.resolvedBy ?? null, accepted: accepted.has(t.id), writer: writers.has(t.resolvedBy) ? writers.get(t.resolvedBy) : null, stranger });
       if (t.resolved && !stranger) continue;
       earlier++;
+      // Found fixed by an earlier review, which GitHub would not let the App
+      // resolve: accepted, waiting for a person. Not judged again.
+      if (!t.resolved && accepted.has(t.id)) { leftForPerson++; continue; }
       if (!t.path || reopened.has(t.id)) continue;
       // The item's id is the thread's own: one finding can have two threads.
       items.push({ kind: stranger ? "accept" : "thread", id: `t:${t.id}`, threadId: t.id, commentId: t.commentId, body: t.body, path: t.path, line: t.originalLine, original: t.diffHunk, since: t.originalCommit, severe: severeFinding(t.body), state: "new" });
@@ -1231,7 +1236,7 @@ async function stageThreads(ctx, run, save) {
       }
     }
     if (judged.length) ctx.deps.log?.({ ev: "threads_judged", repository: run.repo.full, pr: run.pr, threads: judged });
-    th = { items, open: earlier + inBody.length, resolved: 0, unchecked: null, peers };
+    th = { items, open: earlier + inBody.length, resolved: 0, unchecked: null, peers, ...(leftForPerson ? { refused: leftForPerson } : {}) };
     if (!items.length) return done(th);
     return again(th);
   }
@@ -1315,7 +1320,22 @@ async function stageThreads(ctx, run, save) {
     if (x.kind === "thread") {
       await fx.editReviewComment(run.repo.full, x.commentId, addressedNote(x.body, run.headSha, x.first));
       if (await reopenedNow(x.threadId)) { x.state = "open"; continue; }
-      await fx.resolveThread(run.repo.full, x.threadId);
+      try {
+        await fx.resolveThread(run.repo.full, x.threadId);
+      } catch (e) {
+        if (!isRefusal(e)) throw e;
+        // GitHub will not let the App resolve threads (it needs Contents:
+        // write). The note says the finding is addressed, so the thread is
+        // accepted, as one an outsider resolved would be: it no longer holds
+        // back approval, and it stays open for a person to resolve. Asking
+        // again would be refused again, and would fail the review.
+        ctx.deps.log?.({ ev: "resolve_refused", repository: run.repo.full, pr: run.pr, thread: x.threadId, error: String(e?.message ?? e).slice(0, 160) });
+        if (await reopenedNow(x.threadId)) { x.state = "open"; continue; }
+        await acceptThreads(ctx.storage, [x.threadId]);
+        th.refused = (th.refused ?? 0) + 1;
+        x.state = "resolved";
+        continue;
+      }
     } else if (x.kind === "peer") {
       // Another bot's thread: a reply saying why, then resolved. Never two
       // replies: the reply is remembered before the thread is resolved.
@@ -1330,7 +1350,8 @@ async function stageThreads(ctx, run, save) {
       } catch (e) {
         // One bad thread (deleted comment, no permission) must not stop the review:
         // retried a couple of times in case it is transient, then left open.
-        x.fails = (x.fails ?? 0) + 1;
+        // A refusal (no permission) is final: it is not retried.
+        x.fails = isRefusal(e) ? 3 : (x.fails ?? 0) + 1;
         ctx.deps.log?.({ ev: "peer_apply_failed", peer: x.peer, fails: x.fails, error: String(e?.message ?? e).slice(0, 160) });
         if (x.fails < 3) { await ctx.storage.put(threadsKey(run.id), th); throw e; }
         x.state = "open";
@@ -1390,8 +1411,9 @@ export function summaryText({ headSha, summary, about, shown, actionable = shown
   if (threads) {
     const parts = [];
     if (threads.resolved) parts.push(`${plural(threads.resolved, "earlier finding")} addressed and resolved`);
+    if (threads.refused) parts.push(`${plural(threads.refused, "earlier finding")} addressed, left for a person to resolve (GitHub did not let the App resolve ${threads.refused === 1 ? "its thread" : "their threads"})`);
     if (threads.peersResolved) parts.push(`${plural(threads.peersResolved, "thread")} of other reviewers addressed and resolved`);
-    const stillOpen = Math.max(0, threads.open - threads.resolved);
+    const stillOpen = Math.max(0, threads.open - threads.resolved - (threads.refused ?? 0));
     if (stillOpen) parts.push(`${stillOpen} still open`);
     if (parts.length) lines.push(`Earlier findings: ${parts.join("; ")}.`, "");
     if (threads.unchecked) lines.push(`Some open threads could not be checked this time (${threads.unchecked}); they stay open.`, "");
