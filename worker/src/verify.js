@@ -385,9 +385,11 @@ export async function verifyFindings({ classified, prepared, title = "", body = 
         by: [v.id, e.id], severity: worst(f.severity, said.severity, said2.severity),
         suggestionOk: said.suggestionOk && said2.suggestionOk, promptOk: said.promptOk && said2.promptOk, ...(weak ? { weak: true } : {}),
       };
+      // The second checker's own reason, as on the first pass (private).
+      const note2 = said2.note ? { note: said2.note } : {};
       if (said2.verdict === "confirmed") verdicts.set(f.id, { ...base, status: "confirmed", why: `confirmed by ${modelOf(v.id)} and ${modelOf(e.id)}` });
-      else if (said2.verdict === "refuted") verdicts.set(f.id, { ...base, status: "unconfirmed", why: `${modelOf(v.id)} confirmed it; ${modelOf(e.id)} refuted it` });
-      else verdicts.set(f.id, { ...base, status: "unconfirmed", why: `${modelOf(v.id)} confirmed it; ${modelOf(e.id)} could not` });
+      else if (said2.verdict === "refuted") verdicts.set(f.id, { ...base, ...note2, status: "unconfirmed", why: `${modelOf(v.id)} confirmed it; ${modelOf(e.id)} refuted it` });
+      else verdicts.set(f.id, { ...base, ...note2, status: "unconfirmed", why: `${modelOf(v.id)} confirmed it; ${modelOf(e.id)} could not` });
     }
   }
   return result({ kind: "ok" });

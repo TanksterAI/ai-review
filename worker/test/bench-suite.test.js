@@ -286,3 +286,19 @@ test("through benchTick with the checker on: a real bug it refutes is counted as
   assert.match(out.summary.refusedReal[0].reason, /guards the divisor/);
   assert.equal(out.summary.refusedReal[0].case, "c0");
 });
+
+test("through benchTick: a major real bug the first checker confirms and the second refutes keeps the second checker's reason", async () => {
+  const split = async (url, init) => {
+    const req = JSON.parse(init.body);
+    const text = req.messages[0].content;
+    const ids = [...text.matchAll(/"id":\s*"([^"]+)"/g)].map((m) => m[1]);
+    const second = String(req.model).includes("opus");
+    const verdicts = ids.map((id) => ({ id, verdict: second ? "refuted" : "confirmed", severity: "major", suggestion_ok: true, prompt_ok: true, reason: second ? "the loop never reaches zero" : "real" }));
+    return { ok: true, status: 200, headers: { get: () => null }, async json() { return { content: [{ type: "text", text: JSON.stringify({ verdicts }) }], stop_reason: "end_turn", usage: { input_tokens: 4000, output_tokens: 100 } }; } };
+  };
+  const e = env(aiWith([finding(3)]), { VERIFY: undefined, ANTHROPIC_API_KEY: "sk", VERIFY_CHAIN: "anthropic:claude-haiku-5-5", ESCALATE_CHAIN: "anthropic:claude-opus-5-5" });
+  const out = await benchTick(e, { effects: repoFiles('{"id":"r1"}', suite(1)), now: () => NOW, sleep: (ms) => (ms >= 60_000 ? new Promise(() => {}) : Promise.resolve()), fetch: split });
+  assert.ok(out.summary, JSON.stringify(out));
+  assert.equal(out.summary.lostChecker, 1);
+  assert.match(out.summary.refusedReal[0].reason, /refuted it: the loop never reaches zero/);
+});
