@@ -18,7 +18,7 @@ import { capacity, draftChain } from "./providers.js";
 import { findingIdOf, nitpickFinding } from "./addressed.js";
 import { parseHeader } from "./labels.js";
 import { summariseCi } from "./conversation.js";
-import { ACCEPTED, LEFT_OPEN, MAX_RUN_LIFE_MS, REOPENED, RUN, RUN_META, SUMMARY_BASE, SUMMARY_KEY, SUMMARY_NOTICE, withNotice, acceptThreads, acceptedSet, activeRun, clearOpenFindings, clearPrefix, dropRun, leaveOpen, leftOpenSet, listOpenFindings, reopenMark, startRun, stepRun } from "./review-run.js";
+import { ACCEPTED, LEFT_OPEN, MAX_RUN_LIFE_MS, REOPENED, RUN, RUN_META, SUMMARY_BASE, SUMMARY_KEY, SUMMARY_NOTICE, withNotice, acceptThreads, acceptedSet, activeRun, clearOpenFindings, clearPrefix, dropRun, leaveOpen, leftOpenSet, listOpenFindings, refusedForGood, reopenMark, startRun, stepRun } from "./review-run.js";
 
 // Resolves one of the App's threads for a writer's command: true, false, or
 // REFUSED when GitHub will not let the App resolve it (isRefusal). The
@@ -29,7 +29,7 @@ async function resolveOrRefused(fx, repo, id) {
   try {
     return await fx.resolveThread(repo, id);
   } catch (e) {
-    if (isRefusal(e)) return REFUSED;
+    if (isRefusal(e) || refusedForGood(e)) return REFUSED;
     throw e;
   }
 }
@@ -1970,8 +1970,9 @@ export class PrState {
     const st = await this.state();
     if (st.lastCompleteReviewed !== head) { await say(`the latest commit (\`${head.slice(0, 7)}\`) has no complete review yet.`); return undefined; }
     const threads = typeof fx.ownThreads === "function" ? await fx.ownThreads(key.repo, key.pr, slug) : [];
-    const accepted = await acceptedSet(this.ctx.storage);
-    const open = threads.filter((t) => !t.resolved && !accepted.has(t.id)).length + (await listOpenFindings(this.ctx.storage)).length;
+    // As decide: an unresolved thread counts as open unless it was left open.
+    const leftOpen = await leftOpenSet(this.ctx.storage);
+    const open = threads.filter((t) => !t.resolved && !leftOpen.has(t.id)).length + (await listOpenFindings(this.ctx.storage)).length;
     if (open) { await say(`${open === 1 ? "1 finding is" : `${open} findings are`} still open.`); return undefined; }
     if (typeof fx.ciState !== "function") { await say("the checks on the latest commit could not be read."); return undefined; }
     const raw = await fx.ciState(key.repo, head);
