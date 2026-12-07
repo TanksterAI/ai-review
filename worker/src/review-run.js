@@ -884,7 +884,7 @@ async function stageDraft(ctx, run, save) {
     const tag = randomTag();
     const { instructions, input } = buildPrompt({ repository: run.repo.full, title: run.title, body: run.body, prepared, tag, pass: { index: i + 1, total: batches.length }, context, refute: ctx.env.REFUTE_CHECKS === "on", conversation: renderContext(conversationBuilt, { tag, max: ctx.cfg.conversationChars }).text });
     const chars = instructions.length + input.length;
-    const providers = createProviders(bctx.env, ctx.cfg, rotatedChain(chain, i + (b.stalls ?? 0) + (b.blips ?? 0), demoted), bctx.deps);
+    const providers = createProviders(bctx.env, ctx.cfg, rotatedChain(chain, i + (b.stalls ?? 0), demoted), bctx.deps);
     const d = await draftWithChain({ providers, instructions, modelInput: input, chars, cfg: ctx.cfg, deps: bctx.deps, started, repository: run.repo.full, pr: run.pr, budget: mine });
     run.spend.neurons += d.neurons;
     run.spend.usd += d.usd;
@@ -934,7 +934,10 @@ async function stageDraft(ctx, run, save) {
         b.waitUntil = wait;
         b.stallWait = false;
         // A blip still going keeps its count: resetting it here would restart
-        // the retry ramp at every per-minute quota reset.
+        // the retry ramp at every per-minute quota reset. So while every step
+        // ends on a blip or a quota with a reset to wait for, no try is counted
+        // and the run's 3-day cap is what ends it; each step waits for a real
+        // reset, so that is slow, not a hot loop.
         if (!blip) b.blips = 0;
       }
       else if ((b.draftTries = (b.draftTries ?? 0) + 1) >= MAX_TRIES) { b.status = "failed"; b.reason = d.outcomes.at(-1)?.reason ?? "no model could review it"; }
