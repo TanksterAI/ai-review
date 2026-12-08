@@ -668,6 +668,7 @@ test("ciState: the line annotations of up to two failing checks are read, ten ea
       { start_line: 2, annotation_level: "failure", message: "no path" },
       { path: 5, start_line: 2, annotation_level: "failure", message: "not a path" },
       { path: "src/z.js", start_line: 4, annotation_level: "warning", title: " ", message: "" },
+      { path: ".github/workflows/ci.yml", start_line: 3, annotation_level: "failure", message: "bad workflow key" },
       { path: "src/a.js", start_line: 7, end_line: 9, annotation_level: "failure", title: "no-undef", message: "'x' is not defined" },
       { path: "src/b.js", start_line: null, annotation_level: "weird", message: "whole file" },
       ...Array.from({ length: 10 }, (_, i) => ({ path: `src/n${i}.js`, start_line: 1, annotation_level: "notice", message: `n${i}` })),
@@ -681,12 +682,14 @@ test("ciState: the line annotations of up to two failing checks are read, ten ea
   const ci = await createEffects({}, { app }).ciState("TanksterAI/x", sha);
   // The runner's own ".github" note, one with no path and one with no text
   // are left out; the line is where it starts; an unknown level is a notice;
-  // ten are read at most (so n4 and later never arrive).
-  assert.deepEqual(ci.annotations.slice(0, 2), [
+  // ten are read at most (so n3 and later never arrive).
+  // A workflow file's own annotation is about code in the repository: kept.
+  assert.deepEqual(ci.annotations[0], { check: "lint", at: 1, path: ".github/workflows/ci.yml", line: 3, level: "failure", message: "bad workflow key" });
+  assert.deepEqual(ci.annotations.slice(1, 3), [
     { check: "lint", at: 1, path: "src/a.js", line: 7, level: "failure", message: "no-undef: 'x' is not defined" },
     { check: "lint", at: 1, path: "src/b.js", line: null, level: "notice", message: "whole file" },
   ]);
-  assert.deepEqual(ci.annotations.slice(2).map((a) => a.path), ["src/n0.js", "src/n1.js", "src/n2.js", "src/n3.js"]);
+  assert.deepEqual(ci.annotations.slice(3).map((a) => a.path), ["src/n0.js", "src/n1.js", "src/n2.js"]);
   // Two failing checks at most, and never a passing one.
   const asked = app.log.calls.filter((c) => c.path.includes("/annotations")).map((c) => c.path);
   assert.deepEqual(asked, ["/repos/TanksterAI/x/check-runs/11/annotations?per_page=10", "/repos/TanksterAI/x/check-runs/12/annotations?per_page=10"]);
