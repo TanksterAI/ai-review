@@ -11,6 +11,8 @@
 //     nothing is posted, no status or approval is touched.
 //   - get_eval_and_calibration: the nightly evaluation, read-only.
 //   - a usage skill over the Skills extension (skills/list, skills/get).
+//   - the review status card (mcp-view.js): get_review_status renders as an MCP App view in hosts
+//     that support MCP Apps; its text answer is unchanged.
 // No tool approves, merges, sets a status, dismisses a finding or changes a
 // budget, lesson or provider: docs/adr/0001-mcp-review-tools.md.
 //
@@ -25,6 +27,7 @@ import { SKILL_TEXT, SKILL_URI, SKILL_NAME, skillEntry } from "./mcp-skill.js";
 import { utcDay } from "./budget.js";
 import { evalHealth } from "./eval-run.js";
 import { config } from "./config.js";
+import { MCP_APP_MIME, STATUS_VIEW_HTML, STATUS_VIEW_URI } from "./mcp-view.js";
 
 export const INSTRUCTIONS = [
   "Tankster AI Review reviews a pull request by itself: when it is opened, when a draft is marked ready for review, and a few minutes after the last push.",
@@ -49,6 +52,7 @@ export const TOOLS = [
     description: "Where the review of a pull request stands, and what to do next (`next_action`). Call this before requesting anything.",
     inputSchema: { type: "object", properties: { ...PR_ARGS }, required: ["repository", "pull_number"], additionalProperties: false },
     annotations: { title: "Review status", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: { ui: { resourceUri: STATUS_VIEW_URI }, "ui/resourceUri": STATUS_VIEW_URI },
   },
   {
     name: "list_review_threads",
@@ -248,7 +252,13 @@ async function run(name, args, token, deps) {
     t.repo = { full: canonical, name: n };
   }
   const slug = deps.slug;
-  if (name === "get_review_status") return content(await deps.ask(t.repo.full, t.pr, { op: "status", slug, repo: t.repo, pr: t.pr }));
+  if (name === "get_review_status") {
+    const status = await deps.ask(t.repo.full, t.pr, { op: "status", slug, repo: t.repo, pr: t.pr });
+    // The card reads structuredContent; the text stays the status exactly as before.
+    return status && typeof status === "object" && !Array.isArray(status)
+      ? { ...content(status), structuredContent: { ...status, repository: t.repo.full, pull_number: t.pr } }
+      : content(status);
+  }
   if (name === "list_review_threads") return content(await deps.ask(t.repo.full, t.pr, { op: "threads", slug, repo: t.repo, pr: t.pr, include_resolved: args.include_resolved === true }));
   // request_review: write access, as a slash command needs.
   const info = await gh(deps.fetch, token, `/repos/${t.repo.full}`);
@@ -290,8 +300,9 @@ export async function handleMcp(request, env, deps) {
       if (msg.params?.uri !== SKILL_URI) return fail(msg.id, -32602, "Unknown skill");
       return reply(msg.id, { resultType: "complete", skill: await skillEntry(), ttlMs: 300_000, cacheScope: "public" });
     }
-    case "resources/list": return reply(msg.id, { resources: [{ uri: SKILL_URI, name: SKILL_NAME, mimeType: "text/markdown" }] });
+    case "resources/list": return reply(msg.id, { resources: [{ uri: SKILL_URI, name: SKILL_NAME, mimeType: "text/markdown" }, { uri: STATUS_VIEW_URI, name: "Review status card", mimeType: MCP_APP_MIME, description: "The interactive view of get_review_status: where the review stands, what to do next, and the open threads." }] });
     case "resources/read": {
+      if (msg.params?.uri === STATUS_VIEW_URI) return reply(msg.id, { resultType: "complete", contents: [{ uri: STATUS_VIEW_URI, mimeType: MCP_APP_MIME, text: STATUS_VIEW_HTML, _meta: { ui: { prefersBorder: true } } }], ttlMs: 300_000, cacheScope: "public" });
       if (msg.params?.uri !== SKILL_URI) return fail(msg.id, -32602, "Unknown resource");
       return reply(msg.id, { resultType: "complete", contents: [{ uri: SKILL_URI, mimeType: "text/markdown", text: SKILL_TEXT }], ttlMs: 300_000, cacheScope: "public" });
     }

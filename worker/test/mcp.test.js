@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { handleMcp, TOOLS, INSTRUCTIONS } from "../src/mcp.js";
+import { SKILL_URI } from "../src/mcp-skill.js";
+import { STATUS_VIEW_HTML, STATUS_VIEW_URI } from "../src/mcp-view.js";
 
 // A GitHub that knows one token: who it is, and what it may do on one repo.
 function github({ login = "rishitank", push = true, read = true } = {}) {
@@ -170,4 +172,45 @@ test("a pull request whose base repository is not in the organisation is refused
 test("the instructions say a writer's request_review is incremental by default, not only a full re-review", () => {
   assert.match(INSTRUCTIONS, /commits since the last one, or with full=true of every file again/);
   assert.doesNotMatch(INSTRUCTIONS, /full re-review only/);
+});
+
+test("the MCP App: get_review_status names the review status card, served as one ui:// resource beside the skill; no other tool has a view", async () => {
+  const deps = { fetch: github().fetchImpl, ...stub() };
+  const tools = (await (await handleMcp(post(rpc("tools/list")), {}, deps)).json()).result.tools;
+  const withView = tools.filter((t) => t._meta?.ui);
+  assert.deepEqual(withView.map((t) => [t.name, t._meta.ui.resourceUri, t._meta.ui.visibility]), [["get_review_status", STATUS_VIEW_URI, undefined]]);
+  const list = (await (await handleMcp(post(rpc("resources/list")), {}, deps)).json()).result.resources;
+  assert.deepEqual(list.map((r) => [r.uri, r.mimeType]), [[SKILL_URI, "text/markdown"], [STATUS_VIEW_URI, "text/html;profile=mcp-app"]]);
+  const read = (await (await handleMcp(post(rpc("resources/read", { uri: STATUS_VIEW_URI })), {}, deps)).json()).result;
+  assert.equal(read.contents.length, 1);
+  assert.deepEqual([read.contents[0].uri, read.contents[0].mimeType, read.contents[0].text === STATUS_VIEW_HTML, read.contents[0]._meta?.ui?.prefersBorder], [STATUS_VIEW_URI, "text/html;profile=mcp-app", true, true]);
+  // the control: an unknown resource is still refused
+  assert.equal((await (await handleMcp(post(rpc("resources/read", { uri: "ui://tankster-ai-review/other.html" })), {}, deps)).json()).error.code, -32602);
+});
+
+test("get_review_status: the text answer is unchanged; structuredContent adds which pull request it is for", async () => {
+  const status = { state: "open", head: "a".repeat(40), reviewed_head: "a".repeat(40), next_action: "read_threads", can_request_review: false, reason: "Already reviewed." };
+  const { ask } = stub({ status });
+  const res = await handleMcp(post(call("get_review_status", { repository: "TanksterAI/agent-os", pull_number: 3 })), {}, { fetch: github().fetchImpl, ask });
+  const r = (await res.json()).result;
+  assert.equal(r.content[0].text, JSON.stringify(status));
+  assert.deepEqual(r.structuredContent, { ...status, repository: "TanksterAI/agent-os", pull_number: 3 });
+  // the control: a refusal carries no structuredContent, so the card shows its text
+  const refused = (await (await handleMcp(post(call("get_review_status", { repository: "elsewhere/x", pull_number: 3 })), {}, { fetch: github().fetchImpl, ask })).json()).result;
+  assert.equal(refused.isError, true);
+  assert.equal(refused.structuredContent, undefined);
+});
+
+test("the card is one self-contained document: no network, host theming, text only through textContent, and only read-only tools called", () => {
+  const h = STATUS_VIEW_HTML;
+  assert.ok(STATUS_VIEW_URI.startsWith("ui://"));
+  assert.ok(h.startsWith("<!DOCTYPE html>") && h.trimEnd().endsWith("</html>"));
+  for (const banned of ["fetch(", "XMLHttpRequest", "WebSocket", "EventSource", " src=", "href=", "@import", "url(", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "srcdoc", "'ui/message'", "'ui/update-model-context'", "'request_review'", "'review_diff'", "'get_eval_and_calibration'"]) {
+    assert.ok(!h.includes(banned), `no ${banned}`);
+  }
+  for (const needed of ["'ui/initialize'", "'ui/notifications/initialized'", "'ui/notifications/tool-result'", "'ui/notifications/host-context-changed'", "'ui/notifications/size-changed'", "'list_review_threads'", "--color-background-primary", "--color-text-primary", "color-scheme", ".textContent="]) {
+    assert.ok(h.includes(needed), `has ${needed}`);
+  }
+  const tools = h.match(/name:'[a-z_]+'/g) ?? [];
+  assert.deepEqual([...new Set(tools)], ["name:'list_review_threads'"], "the card calls only list_review_threads");
 });
