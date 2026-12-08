@@ -32,6 +32,7 @@
 //
 // Only totals reach /healthz (lastBench): no path, title or finding text.
 
+import { CAUSES } from "./verify.js";
 import { runBench, cleanChain } from "./bench.js";
 import { isKvDailyLimit } from "./kv-limit.js";
 
@@ -157,7 +158,16 @@ export function stageLosses(defects, body) {
   const hit = (f, d) => f.path === d.path && Number.isInteger(f.line) && f.line >= d.from - LINE_SLACK && f.line <= d.to + LINE_SLACK;
   const refusedReal = hidden.filter((f) => defects.some((d) => hit(f, d)) && !shown.some((g) => defects.some((d) => hit(f, d) && hit(g, d))))
     .slice(0, 3).map((f) => ({ path: f.path, line: f.line, status: f.status, reason: String(f.reason ?? "").slice(0, 160) }));
-  return { draftedFound: drafted, lostGrounding: drafted - grounded, lostChecker: grounded - kept, ...(refusedReal.length ? { refusedReal } : {}) };
+  // Each real bug the checker refused, by the cause of its first refusal (a fixed word, never model text).
+  const lostWhy = {};
+  for (const d of defects) {
+    if (shown.some((f) => hit(f, d))) continue;
+    const h = hidden.find((f) => hit(f, d));
+    if (!h) continue;
+    const why = CAUSES.includes(h.cause) ? h.cause : "other";
+    lostWhy[why] = (lostWhy[why] ?? 0) + 1;
+  }
+  return { draftedFound: drafted, lostGrounding: drafted - grounded, lostChecker: grounded - kept, ...(Object.keys(lostWhy).length ? { lostWhy } : {}), ...(refusedReal.length ? { refusedReal } : {}) };
 }
 
 export function totals(results) {
@@ -166,6 +176,7 @@ export function totals(results) {
     if (!r.ok) { t.failed += 1; continue; }
     t.defects += r.defects; t.found += r.found; t.shown += r.shown; t.tp += r.tp; t.fp += r.fp;
     if (Number.isFinite(r.draftedFound)) { t.draftedFound = (t.draftedFound ?? 0) + r.draftedFound; t.lostGrounding = (t.lostGrounding ?? 0) + r.lostGrounding; t.lostChecker = (t.lostChecker ?? 0) + r.lostChecker; }
+    for (const [k, n] of Object.entries(r.lostWhy ?? {})) if ((CAUSES.includes(k) || k === "other") && Number.isFinite(n)) { t.lostWhy ??= {}; t.lostWhy[k] = (t.lostWhy[k] ?? 0) + n; }
   }
   for (const r of results) { t.usd += num(r.usd); t.neurons += num(r.neurons); }
   t.usd = Math.round(t.usd * 10_000) / 10_000;
@@ -195,7 +206,7 @@ export function summarise(results, nCases, repeats) {
     const rs = results.filter((r) => r.rep === rep);
     if (rs.length === nCases && rs.every((r) => r.ok)) complete.push(totals(rs));
   }
-  const pick = (t) => ({ defects: t.defects, found: t.found, shown: t.shown, tp: t.tp, recall: t.recall, precision: t.precision, ...(t.draftedFound !== undefined ? { draftedFound: t.draftedFound, lostGrounding: t.lostGrounding, lostChecker: t.lostChecker } : {}) });
+  const pick = (t) => ({ defects: t.defects, found: t.found, shown: t.shown, tp: t.tp, recall: t.recall, precision: t.precision, ...(t.draftedFound !== undefined ? { draftedFound: t.draftedFound, lostGrounding: t.lostGrounding, lostChecker: t.lostChecker } : {}), ...(t.lostWhy ? { lostWhy: t.lostWhy } : {}) });
   // A few of the checker's refusals of real bugs, to read why it refused them.
   // Kept in the stored summary only: /healthz is public and shows totals,
   // never paths or the checker's words (lastBench's keep list leaves it out).
@@ -292,7 +303,7 @@ export async function lastBench(env) {
     const last = readJson(await env.LEDGER.get(LAST));
     const run = readJson(await env.LEDGER.get(RUN));
     if (!last && !run) return null;
-    const keep = (o) => Object.fromEntries(["id", "refute", "at", "stopped", "of", "cases", "failed", "defects", "found", "shown", "tp", "fp", "usd", "neurons", "recall", "precision", "draftedFound", "lostGrounding", "lostChecker", "incomplete", "repeats", "completeRepeats", "spread", "splits"].filter((k) => o?.[k] !== undefined).map((k) => [k, o[k]]));
+    const keep = (o) => Object.fromEntries(["id", "refute", "at", "stopped", "of", "cases", "failed", "defects", "found", "shown", "tp", "fp", "usd", "neurons", "recall", "precision", "draftedFound", "lostGrounding", "lostChecker", "lostWhy", "incomplete", "repeats", "completeRepeats", "spread", "splits"].filter((k) => o?.[k] !== undefined).map((k) => [k, o[k]]));
     return { ...keep(last), ...(run ? { running: { id: run.id, done: run.next, of: run.of } } : {}) };
   } catch (e) {
     // The daily KV limit is the route's to report (503), not a missing value.

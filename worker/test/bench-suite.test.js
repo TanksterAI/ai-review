@@ -341,4 +341,41 @@ test("labels in bench/suite.json are narrow, so a nearby finding cannot stand in
   const wide = [];
   for (const c of suite.cases) for (const d of c.defects ?? []) if (d.to - d.from + 1 > MAX_WIDTH) wide.push(`${c.id} ${d.path}:${d.from}-${d.to}`);
   assert.deepEqual(wide, [], `a label over ${MAX_WIDTH} lines lets any finding near it count as finding the defect`);
+
+test("stageLosses: each real bug the checker refused is counted by its cause", async () => {
+  const { stageLosses, totals, summarise } = await import("../src/bench-suite.js");
+  const defects = [{ path: "a.js", from: 10, to: 10 }, { path: "a.js", from: 40, to: 40 }, { path: "b.js", from: 5, to: 5 }, { path: "c.js", from: 9, to: 9 }];
+  const body = {
+    shown: [{ path: "a.js", line: 10 }],
+    hidden: [
+      { path: "a.js", line: 40, status: "unconfirmed", cause: "unsure", reason: "x" },
+      { path: "a.js", line: 41, status: "refuted", cause: "refuted", reason: "x" },
+      { path: "b.js", line: 5, status: "unconfirmed", cause: "second-refuted", reason: "x" },
+      { path: "c.js", line: 9, status: "unconfirmed", reason: "x" },
+      // A refusal of a bug that was also shown is no loss.
+      { path: "a.js", line: 10, status: "refuted", cause: "refuted", reason: "x" },
+    ],
+  };
+  const l = stageLosses(defects, body);
+  assert.equal(l.lostChecker, 3);
+  // One cause per lost bug: the first hidden finding on it; none given is "other".
+  assert.deepEqual(l.lostWhy, { unsure: 1, "second-refuted": 1, other: 1 });
+  const r1 = { id: "k1", rep: 0, split: "tune", ok: true, defects: 4, found: 1, shown: 1, tp: 1, fp: 0, ...l };
+  const r2 = { ...r1, id: "k2", split: "holdout", lostWhy: { unsure: 2 } };
+  assert.deepEqual(totals([r1, r2]).lostWhy, { unsure: 3, "second-refuted": 1, other: 1 });
+  const s = summarise([r1, r2], 2, 1);
+  assert.deepEqual(s.splits.holdout.lostWhy, { unsure: 2 });
+  // A cause that is not one of the fixed words (model text, say) is "other", never kept.
+  assert.deepEqual(stageLosses([{ path: "a.js", from: 3, to: 3 }], { shown: [], hidden: [{ path: "a.js", line: 3, cause: "the model says so" }] }).lostWhy, { other: 1 });
+  assert.deepEqual(totals([{ ...r1, lostWhy: { "free text": 4, unsure: 1 } }]).lostWhy, { unsure: 1 });
+  // Nothing lost: no lostWhy.
+  assert.equal(stageLosses(defects, { shown: [], hidden: [] }).lostWhy, undefined);
+});
+
+test("the checker's loss causes are counts only, and reach /healthz", async () => {
+  const store = new Map();
+  const e = { LEDGER: { async get(k) { return store.get(k) ?? null; }, async put(k, v) { store.set(k, v); }, async delete(k) { store.delete(k); } } };
+  await e.LEDGER.put("bench:last", JSON.stringify({ id: "r9", at: "x", recall: 0.5, lostChecker: 2, lostWhy: { unsure: 2 }, splits: { tune: { lostChecker: 2, lostWhy: { unsure: 2 } } } }));
+  const h = await lastBench(e);
+  assert.deepEqual(h.lostWhy, { unsure: 2 });
 });

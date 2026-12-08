@@ -19,9 +19,10 @@
 //     then is unconfirmed.
 //   - VERIFY=off confirms everything unchecked: for tests and emergencies only.
 //
-// A verdict is {status, by, why, severity, suggestionOk, promptOk, weak?}:
+// A verdict is {status, by, why, cause?, severity, suggestionOk, promptOk, weak?}:
 // status is confirmed, refuted or unconfirmed; by the provider ids that
-// decided; why the Worker's own account of it. Nothing a verifier writes in
+// decided; why the Worker's own account of it; cause, for any verdict but
+// confirmed, one of CAUSES (which step stopped it), for the benchmark to count. Nothing a verifier writes in
 // its own words is kept.
 
 import { nextUtcMidnight } from "./budget.js";
@@ -38,6 +39,9 @@ export const VERIFY_BUDGET_MS = 150_000;
 // The whole review's limit (drafting and verifying), from when it started.
 export const REVIEW_DEADLINE_MS = 270_000;
 export const VERDICTS = ["confirmed", "refuted", "uncertain"];
+// Why a finding was not confirmed: refuted or unsure on the first check; on
+// the second (critical and major), refuted, unsure or no verifier; or no verdict in time.
+export const CAUSES = ["refuted", "unsure", "second-refuted", "second-unsure", "second-missing", "no-verdict"];
 const SEVERE = new Set(["critical", "major"]);
 
 // Structured output for the Anthropic API (output_config.format). The reason
@@ -340,7 +344,7 @@ export async function verifyFindings({ classified, prepared, title = "", body = 
     const first = answers[i];
     for (const f of files.flatMap((x) => x.findings)) {
       if (!first) {
-        verdicts.set(f.id, { status: "unconfirmed", by: [], why: "no verdict in time", severity: f.severity, suggestionOk: false, promptOk: false });
+        verdicts.set(f.id, { status: "unconfirmed", by: [], why: "no verdict in time", cause: "no-verdict", severity: f.severity, suggestionOk: false, promptOk: false });
         continue;
       }
       const v = first.provider;
@@ -351,8 +355,8 @@ export async function verifyFindings({ classified, prepared, title = "", body = 
       const said = first.found.get(f.id) ?? UNSURE;
       const base = { by: [v.id], severity: worst(f.severity, said.severity), suggestionOk: said.suggestionOk, promptOk: said.promptOk, ...(weak ? { weak: true } : {}) };
       const note = said.note ? { note: said.note } : {};
-      if (said.verdict === "refuted") verdicts.set(f.id, { ...base, ...note, status: "refuted", why: `refuted by ${modelOf(v.id)}` });
-      else if (said.verdict !== "confirmed") verdicts.set(f.id, { ...base, ...note, status: "unconfirmed", why: `${modelOf(v.id)} could not confirm it` });
+      if (said.verdict === "refuted") verdicts.set(f.id, { ...base, ...note, status: "refuted", why: `refuted by ${modelOf(v.id)}`, cause: "refuted" });
+      else if (said.verdict !== "confirmed") verdicts.set(f.id, { ...base, ...note, status: "unconfirmed", why: `${modelOf(v.id)} could not confirm it`, cause: "unsure" });
       else if (SEVERE.has(f.severity) || SEVERE.has(said.severity)) severe.push({ f, v, said, weak, key: f.path && prepared.fileText?.has(f.path) ? f.path : "" });
       else verdicts.set(f.id, { ...base, status: "confirmed", why: `confirmed by ${modelOf(v.id)}` });
     }
@@ -373,7 +377,7 @@ export async function verifyFindings({ classified, prepared, title = "", body = 
     for (const { f, v, said, weak: weakV } of severe) {
       if (!second || second === LATE) {
         const why = second === LATE ? `${modelOf(v.id)} confirmed it; no second verdict in time` : `${modelOf(v.id)} confirmed it; no second verifier could run`;
-        verdicts.set(f.id, { by: [v.id], status: "unconfirmed", why, severity: worst(f.severity, said.severity), suggestionOk: false, promptOk: false, ...(weakV ? { weak: true } : {}) });
+        verdicts.set(f.id, { by: [v.id], status: "unconfirmed", why, cause: "second-missing", severity: worst(f.severity, said.severity), suggestionOk: false, promptOk: false, ...(weakV ? { weak: true } : {}) });
         continue;
       }
       const e = second.provider;
@@ -388,8 +392,8 @@ export async function verifyFindings({ classified, prepared, title = "", body = 
       // The second checker's own reason, as on the first pass (private).
       const note2 = said2.note ? { note: said2.note } : {};
       if (said2.verdict === "confirmed") verdicts.set(f.id, { ...base, status: "confirmed", why: `confirmed by ${modelOf(v.id)} and ${modelOf(e.id)}` });
-      else if (said2.verdict === "refuted") verdicts.set(f.id, { ...base, ...note2, status: "unconfirmed", why: `${modelOf(v.id)} confirmed it; ${modelOf(e.id)} refuted it` });
-      else verdicts.set(f.id, { ...base, ...note2, status: "unconfirmed", why: `${modelOf(v.id)} confirmed it; ${modelOf(e.id)} could not` });
+      else if (said2.verdict === "refuted") verdicts.set(f.id, { ...base, ...note2, status: "unconfirmed", why: `${modelOf(v.id)} confirmed it; ${modelOf(e.id)} refuted it`, cause: "second-refuted" });
+      else verdicts.set(f.id, { ...base, ...note2, status: "unconfirmed", why: `${modelOf(v.id)} confirmed it; ${modelOf(e.id)} could not`, cause: "second-unsure" });
     }
   }
   return result({ kind: "ok" });
@@ -407,8 +411,8 @@ export function applyVerdicts(classified, dropped, verdicts) {
   const hidden = [];
   for (const group of ["inline", "general"]) {
     for (const f of classified[group]) {
-      const v = verdicts.get(f.id) ?? { status: "unconfirmed", by: [], why: "no verdict" };
-      const base = { ...f, status: v.status, verifiedBy: v.by, weak: Boolean(v.weak), reason: v.why, ...(v.note ? { checkerNote: v.note } : {}) };
+      const v = verdicts.get(f.id) ?? { status: "unconfirmed", by: [], why: "no verdict", cause: "no-verdict" };
+      const base = { ...f, status: v.status, verifiedBy: v.by, weak: Boolean(v.weak), reason: v.why, ...(v.cause ? { verdictCause: v.cause } : {}), ...(v.note ? { checkerNote: v.note } : {}) };
       if (v.status !== "confirmed") { hidden.push(base); continue; }
       shown[group].push({
         ...base,
