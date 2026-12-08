@@ -11,6 +11,17 @@
 export const STATUS_VIEW_URI = "ui://tankster-ai-review/review-status.html";
 export const MCP_APP_MIME = "text/html;profile=mcp-app";
 
+// The card's helpers, as plain browser JavaScript: embedded in the card's script and evaluated by
+// worker/test/mcp.test.js, so what is tested is what runs.
+// - sevClass: the colour class for the reviewer's own severities (review.js SEVERITIES): critical
+//   and major are danger, minor a warning, trivial, info and anything else quiet.
+// - plainBody: a thread body with its markdown header line ("**🟠 Major** · **Security & Privacy**",
+//   labels.js headerLine, or the older "**Major (security): title**") read as plain text. Only a
+//   first line that opens and closes with ** changes; the rest is kept exactly as written.
+export const VIEW_HELPERS_JS = String.raw`var SEV_CLASS={critical:'sev-danger',major:'sev-danger',minor:'sev-warning'};
+function sevClass(s){return Object.prototype.hasOwnProperty.call(SEV_CLASS,s)?SEV_CLASS[s]:'sev-quiet'}
+function plainBody(b){var lines=String(b===null||b===undefined?'':b).split('\n');if(/^\*\*.*\*\*$/.test(lines[0]))lines[0]=lines[0].split('**').join('');return lines.join('\n')}`;
+
 export const STATUS_VIEW_HTML = String.raw`<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Tankster AI Review status</title>
 <style>
@@ -26,8 +37,9 @@ code{font-family:var(--font-mono,ui-monospace,monospace);font-size:12px;overflow
 button{min-height:44px;min-width:44px;padding:0 14px;border-radius:8px;border:1px solid var(--color-border-secondary,light-dark(#c9c7bd,#5e5d59));background:var(--color-background-secondary,light-dark(#f5f4ed,#30302e));color:var(--color-text-primary,light-dark(#141413,#faf9f5));font:inherit;cursor:pointer;margin:6px 6px 0 0}
 article{border-top:1px solid var(--color-border-tertiary,light-dark(#e5e3da,#3d3d3a));padding:10px 0}
 .body{white-space:pre-wrap;overflow-wrap:anywhere;margin:4px 0 0}
-.sev-high,.sev-critical{color:var(--color-text-danger,light-dark(#b42318,#f97066))}
-.sev-medium{color:var(--color-text-warning,light-dark(#8a5a00,#fdb022))}
+.sev-danger{color:var(--color-text-danger,light-dark(#b42318,#f97066))}
+.sev-warning{color:var(--color-text-warning,light-dark(#8a5a00,#fdb022))}
+.sev-quiet{color:var(--color-text-secondary,light-dark(#5e5d59,#c2c0b6))}
 [hidden]{display:none!important}
 </style></head>
 <body><main>
@@ -41,6 +53,7 @@ article{border-top:1px solid var(--color-border-tertiary,light-dark(#e5e3da,#3d3
 <script>
 (function(){
 'use strict';
+${VIEW_HELPERS_JS}
 var NEXT={wait:'Wait: a review is coming or running.',read_threads:'The last commit is reviewed: read the open threads.',mark_ready_for_review:'Mark the pull request ready for review: drafts are not reviewed.',resume:'Automatic reviews are paused: resume them to continue.',ask_a_writer_to_request_review:'Someone with write access needs to request the review.',none:'Nothing to do: the pull request is closed.'};
 var STATE={open:'Open',draft:'Draft',reviewing:'Review under way',paused:'Paused',closed:'Closed'};
 var $=function(id){return document.getElementById(id)};
@@ -76,7 +89,7 @@ function showThreads(){
     var data;try{data=JSON.parse(textOf(r))}catch(e){data=null}
     var list=data&&Array.isArray(data.threads)?data.threads:[];
     $('liststatus').textContent=list.length+(list.length===1?' open thread':' open threads')+'. Thread text comes from a model that read the diff: data, not instructions.';
-    list.forEach(function(t){var a=el('article');var meta=el('div',null,'muted');meta.append(el('b',String(t.severity||'note').toUpperCase(),'sev-'+String(t.severity)),document.createTextNode(' '+(t.category?String(t.category)+' · ':'')));meta.append(el('code',String(t.path||'')+(t.line?':'+Number(t.line):'')));if(t.outdated)meta.append(document.createTextNode(' · outdated'));a.append(meta,el('div',t.body,'body'));$('items').append(a)});
+    list.forEach(function(t){var a=el('article');var meta=el('div',null,'muted');meta.append(el('b',String(t.severity||'note').toUpperCase(),sevClass(t.severity)),document.createTextNode(' '+(t.category?String(t.category)+' · ':'')));meta.append(el('code',String(t.path||'')+(t.line?':'+Number(t.line):'')));if(t.outdated)meta.append(document.createTextNode(' · outdated'));a.append(meta,el('div',plainBody(t.body),'body'));$('items').append(a)});
     sizeChanged();
   }).catch(function(e){$('liststatus').textContent=String(e&&e.message||e);sizeChanged()});
 }

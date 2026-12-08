@@ -2,7 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { handleMcp, TOOLS, INSTRUCTIONS } from "../src/mcp.js";
 import { SKILL_URI } from "../src/mcp-skill.js";
-import { STATUS_VIEW_HTML, STATUS_VIEW_URI } from "../src/mcp-view.js";
+import { STATUS_VIEW_HTML, STATUS_VIEW_URI, VIEW_HELPERS_JS } from "../src/mcp-view.js";
+import { headerLine } from "../src/labels.js";
+import { SEVERITIES } from "../src/review.js";
 
 // A GitHub that knows one token: who it is, and what it may do on one repo.
 function github({ login = "rishitank", push = true, read = true } = {}) {
@@ -201,16 +203,62 @@ test("get_review_status: the text answer is unchanged; structuredContent adds wh
   assert.equal(refused.structuredContent, undefined);
 });
 
-test("the card is one self-contained document: no network, host theming, text only through textContent, and only read-only tools called", () => {
+/** Code the card must never contain, matched loosely (any case, any spacing, bracket access), each with a sample it must catch. */
+const UNSAFE = [
+  [/\bfetch\s*\(/i, "window.fetch ("], [/xmlhttprequest/i, "new XMLHttpRequest()"], [/websocket/i, "new webSocket(u)"], [/eventsource/i, "new EventSource(u)"],
+  [/\bsrc\s*=/i, "<img SRC = x>"], [/\bhref\s*=/i, "<a HREF=x>"], [/@import/i, "@IMPORT x"], [/\burl\s*\(/i, "background:URL (x)"],
+  [/inner\s*html|outer\s*html/i, "e['innerHTML']=x"], [/insertadjacent/i, "e.insertAdjacentHTML(p,x)"], [/document\s*[.[]\s*['"]?\s*write/i, "document .write(x)"],
+  [/\beval\s*\(/i, "eval (x)"], [/\bFunction\s*\(/, "new Function (x)"], [/srcdoc/i, "f.srcDoc=x"], [/createcontextualfragment|domparser/i, "new DOMParser()"],
+  [/ui\/message|ui\/update-model-context/, "'ui/message'"],
+];
+
+test("the card is one self-contained document: no network, host theming, text only through textContent", () => {
   const h = STATUS_VIEW_HTML;
   assert.ok(STATUS_VIEW_URI.startsWith("ui://"));
   assert.ok(h.startsWith("<!DOCTYPE html>") && h.trimEnd().endsWith("</html>"));
-  for (const banned of ["fetch(", "XMLHttpRequest", "WebSocket", "EventSource", " src=", "href=", "@import", "url(", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "srcdoc", "'ui/message'", "'ui/update-model-context'", "'request_review'", "'review_diff'", "'get_eval_and_calibration'"]) {
-    assert.ok(!h.includes(banned), `no ${banned}`);
+  for (const [pattern, sample] of UNSAFE) {
+    assert.ok(pattern.test(sample), `the control: ${pattern} catches ${sample}`);
+    assert.ok(!pattern.test(h), `no ${pattern}`);
   }
-  for (const needed of ["'ui/initialize'", "'ui/notifications/initialized'", "'ui/notifications/tool-result'", "'ui/notifications/host-context-changed'", "'ui/notifications/size-changed'", "'list_review_threads'", "--color-background-primary", "--color-text-primary", "color-scheme", ".textContent="]) {
+  for (const needed of ["'ui/initialize'", "'ui/notifications/initialized'", "'ui/notifications/tool-result'", "'ui/notifications/host-context-changed'", "'ui/notifications/size-changed'", "--color-background-primary", "--color-text-primary", "color-scheme", ".textContent="]) {
     assert.ok(h.includes(needed), `has ${needed}`);
   }
-  const tools = h.match(/name:'[a-z_]+'/g) ?? [];
-  assert.deepEqual([...new Set(tools)], ["name:'list_review_threads'"], "the card calls only list_review_threads");
+  assert.ok(h.includes(VIEW_HELPERS_JS), "the card runs the helpers tested below");
+});
+
+test("the card calls one tool, list_review_threads, and names no other tool of this server", () => {
+  const h = STATUS_VIEW_HTML;
+  const calls = h.match(/tools\/call/g) ?? [];
+  const toThreads = h.match(/request\('tools\/call',\{name:'list_review_threads',arguments:\{repository:status\.repository,pull_number:status\.pull_number\}\}\)/g) ?? [];
+  assert.equal(calls.length, 1, "one tools/call in the card");
+  assert.equal(toThreads.length, 1, "and it is list_review_threads with the status's own pull request");
+  assert.ok(new RegExp("(?<![A-Za-z0-9_])request_review(?![A-Za-z0-9_])").test("request('tools/call',{name:'request_review'"), "the control: a call to request_review would be caught");
+  for (const t of TOOLS) {
+    if (t.name === "list_review_threads") assert.ok(h.includes(t.name), "the control: the one tool it calls is named");
+    // a whole name, not part of another word (next_action's ask_a_writer_to_request_review is not the tool)
+    else assert.ok(!new RegExp(`(?<![A-Za-z0-9_])${t.name}(?![A-Za-z0-9_])`, "i").test(h), `the card never names ${t.name}`);
+  }
+});
+
+/** The card's own helpers, as the card runs them (plain browser JavaScript, evaluated here). */
+const helpers = new Function(`${VIEW_HELPERS_JS}; return { sevClass, plainBody };`)();
+
+test("severity colours follow the reviewer's own scale: critical and major are danger, minor is a warning", () => {
+  assert.deepEqual(SEVERITIES, ["critical", "major", "minor", "trivial", "info"]);
+  assert.deepEqual(SEVERITIES.map((s) => helpers.sevClass(s)), ["sev-danger", "sev-danger", "sev-warning", "sev-quiet", "sev-quiet"]);
+  assert.equal(helpers.sevClass("high"), "sev-quiet", "a severity the reviewer does not use gets no colour");
+  assert.equal(helpers.sevClass(null), "sev-quiet");
+  assert.match(STATUS_VIEW_HTML, /\.sev-danger\{color:var\(--color-text-danger/);
+  assert.match(STATUS_VIEW_HTML, /\.sev-warning\{color:var\(--color-text-warning/);
+});
+
+test("a thread's markdown header reads as plain text: no literal asterisks; the rest of the body is kept as written", () => {
+  const body = `${headerLine({ severity: "major", category: "security", effort: "quick" })}\n\n**Title** with \`a ** b\` in code`;
+  const out = helpers.plainBody(body);
+  const [first, ...rest] = out.split("\n");
+  assert.ok(!first.includes("*"), first);
+  assert.match(first, /Major · Security & Privacy · Quick win/);
+  assert.deepEqual(rest, body.split("\n").slice(1), "the control: only the header line changes");
+  assert.equal(helpers.plainBody("no header here **kept**"), "no header here **kept**", "a first line that is not a header is left alone");
+  assert.equal(helpers.plainBody(null), "");
 });
