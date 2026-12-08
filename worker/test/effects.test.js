@@ -600,11 +600,21 @@ test("resolveThread mints a contents:write token for that one repository (GitHub
   const lacking = fakeApp((m, p) => (p === "/graphql" ? { errors: [{ message: "Resource not accessible by integration" }] } : {}));
   lacking.installationToken = async (repos, permissions) => {
     lacking.log.tokens.push({ repos, permissions });
-    if (permissions.contents === "write") { const e = new Error("The permissions requested are not granted to this installation."); e.status = 422; throw e; }
+    if (permissions.contents === "write") { const e = new Error("GitHub POST /app/installations/1/access_tokens failed: 422"); e.status = 422; throw e; }
     return "tok";
   };
   const fx2 = createEffects({}, { app: lacking, log: (e) => logs.push(e) });
   await assert.rejects(fx2.resolveThread("TanksterAI/x", "PRRT_abc"), /Resource not accessible/);
   assert.deepEqual(lacking.log.tokens.map((t) => t.permissions.contents), ["write", "read"]);
   assert.ok(logs.some((e) => e.ev === "resolve_scope_not_granted"), "the missing permission is logged");
+  // An outage minting the token is not a refusal: it is thrown for the caller to retry.
+  const down = fakeApp(() => ({}));
+  down.installationToken = async (repos, permissions) => { down.log.tokens.push({ repos, permissions }); const e = new Error("GitHub POST /app/installations/1/access_tokens failed: 503"); e.status = 503; throw e; };
+  const logs3 = [];
+  await assert.rejects(createEffects({}, { app: down, log: (e) => logs3.push(e) }).resolveThread("TanksterAI/x", "PRRT_abc"), /503/);
+  assert.deepEqual(down.log.tokens.map((t) => t.permissions.contents), ["write"], "no fallback on an outage");
+  assert.equal(logs3.length, 0, "and nothing logged as not granted");
+  // GitHub answering that the thread is still open is false, not true.
+  const notDone = fakeApp((m, p) => (p === "/graphql" ? { data: { resolveReviewThread: { thread: { isResolved: false } } } } : {}));
+  assert.equal(await createEffects({}, { app: notDone, log: () => {} }).resolveThread("TanksterAI/x", "PRRT_abc"), false);
 });

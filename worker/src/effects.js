@@ -558,9 +558,12 @@ export function createEffects(env, deps = {}) {
       try {
         token = await app.installationToken([name], RESOLVE_SCOPE);
       } catch (e) {
-        // An installation without contents:write: say so, and try with the
-        // thread scope (GitHub then refuses, which the caller handles).
-        log({ ev: "resolve_scope_not_granted", repo: repoFull, error: String(e?.message ?? e).slice(0, 200) });
+        // Only GitHub refusing the permission (422, or 403) means the
+        // installation lacks contents:write: say so, and try with the thread
+        // scope (GitHub then refuses, which the caller handles as final). An
+        // outage or a timeout is thrown as it is, so the caller retries it.
+        if (e?.status !== 422 && e?.status !== 403) throw e;
+        log({ ev: "resolve_scope_not_granted", repo: repoFull, status: e.status });
         token = await app.installationToken([name], THREAD_SCOPE);
       }
       const data = await graphql(token, RESOLVE_MUTATION, { id: threadId });
