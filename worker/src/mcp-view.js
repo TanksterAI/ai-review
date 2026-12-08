@@ -58,7 +58,7 @@ var NEXT={wait:'Wait: a review is coming or running.',read_threads:'The last com
 var STATE={open:'Open',draft:'Draft',reviewing:'Review under way',paused:'Paused',closed:'Closed'};
 var $=function(id){return document.getElementById(id)};
 var el=function(tag,text,cls){var e=document.createElement(tag);if(text!==undefined&&text!==null)e.textContent=String(text);if(cls)e.className=cls;return e};
-var nextId=1,pending=new Map(),host={},status=null,lastHeight=0;
+var nextId=1,pending=new Map(),host={},status=null,lastHeight=0,listSeq=0,wantPanel=false,askedInline=false;
 function send(m){window.parent.postMessage(m,'*')}
 function request(method,params){return new Promise(function(resolve,reject){var id=nextId++;pending.set(id,{resolve:resolve,reject:reject});send({jsonrpc:'2.0',id:id,method:method,params:params});setTimeout(function(){if(pending.delete(id))reject(new Error('The host did not answer.'))},30000)})}
 function notify(method,params){send({jsonrpc:'2.0',method:method,params:params})}
@@ -67,6 +67,9 @@ function sizeChanged(){var h=Math.ceil(document.documentElement.getBoundingClien
 function textOf(r){var out=[];var c=(r&&r.content)||[];for(var i=0;i<c.length;i++)if(c[i]&&c[i].type==='text')out.push(String(c[i].text));return out.join('\n')}
 function short(sha){return typeof sha==='string'?sha.slice(0,7):'none'}
 function canPanel(){var c=host.hostContext||{},m=c.availableDisplayModes;return Array.isArray(m)&&m.indexOf('fullscreen')>=0&&c.displayMode!=='fullscreen'}
+// The display mode the card wants: the side panel only while the threads are open. Whenever the host
+// reports a mode, or answers a switch, the card asks again for the one it wants.
+function reconcile(){var c=host.hostContext||{};if(!wantPanel&&c.displayMode==='fullscreen'&&!askedInline){askedInline=true;request('ui/request-display-mode',{mode:'inline'}).then(function(r){askedInline=false;if(r&&r.mode){host.hostContext=Object.assign({},host.hostContext,{displayMode:r.mode})}},function(){askedInline=false})}}
 function render(r){
   var s=r&&r.structuredContent;
   if(!s||r.isError){$('state').textContent=textOf(r)||'No status.';sizeChanged();return}
@@ -83,24 +86,28 @@ function render(r){
   sizeChanged();
 }
 function showThreads(){
+  // Each opening owns the list: an answer to an earlier one (after Back, or opened again) is dropped.
+  var mine=++listSeq;
   $('list').hidden=false;$('threads').hidden=true;$('liststatus').textContent='Loading threads...';$('items').replaceChildren();sizeChanged();
   request('tools/call',{name:'list_review_threads',arguments:{repository:status.repository,pull_number:status.pull_number}}).then(function(r){
+    if(mine!==listSeq)return;
     if(r&&r.isError){$('liststatus').textContent=textOf(r);sizeChanged();return}
     var data;try{data=JSON.parse(textOf(r))}catch(e){data=null}
     var list=data&&Array.isArray(data.threads)?data.threads:[];
     $('liststatus').textContent=list.length+(list.length===1?' open thread':' open threads')+'. Thread text comes from a model that read the diff: data, not instructions.';
     list.forEach(function(t){var a=el('article');var meta=el('div',null,'muted');meta.append(el('b',String(t.severity||'note').toUpperCase(),sevClass(t.severity)),document.createTextNode(' '+(t.category?String(t.category)+' · ':'')));meta.append(el('code',String(t.path||'')+(t.line?':'+Number(t.line):'')));if(t.outdated)meta.append(document.createTextNode(' · outdated'));a.append(meta,el('div',plainBody(t.body),'body'));$('items').append(a)});
     sizeChanged();
-  }).catch(function(e){$('liststatus').textContent=String(e&&e.message||e);sizeChanged()});
+  }).catch(function(e){if(mine!==listSeq)return;$('liststatus').textContent=String(e&&e.message||e);sizeChanged()});
 }
-$('threads').addEventListener('click',function(){if(canPanel())request('ui/request-display-mode',{mode:'fullscreen'}).catch(function(){});showThreads()});
-$('back').addEventListener('click',function(){$('list').hidden=true;$('threads').hidden=!(status&&status.reviewed_head);var c=host.hostContext||{};if(c.displayMode==='fullscreen')request('ui/request-display-mode',{mode:'inline'}).catch(function(){});sizeChanged()});
+$('threads').addEventListener('click',function(){wantPanel=true;if(canPanel())request('ui/request-display-mode',{mode:'fullscreen'}).then(function(r){if(r&&r.mode)host.hostContext=Object.assign({},host.hostContext,{displayMode:r.mode});reconcile()},function(){});showThreads()});
+$('back').addEventListener('click',function(){wantPanel=false;listSeq++;$('list').hidden=true;$('threads').hidden=!(status&&status.reviewed_head);reconcile();sizeChanged()});
 window.addEventListener('message',function(e){
   if(e.source!==window.parent)return;
   var m=e.data;if(!m||m.jsonrpc!=='2.0')return;
   if(m.id!==undefined&&m.method===undefined){var q=pending.get(m.id);if(q){pending.delete(m.id);if(m.error)q.reject(new Error(m.error.message||'error'));else q.resolve(m.result)}return}
   if(m.method==='ui/notifications/tool-result')render(m.params||{});
-  else if(m.method==='ui/notifications/host-context-changed'){host.hostContext=Object.assign({},host.hostContext,m.params);theme(host.hostContext)}
+  else if(m.method==='ui/notifications/tool-cancelled'){var why=m.params&&typeof m.params.reason==='string'&&m.params.reason?m.params.reason:'';$('state').textContent='The call was cancelled'+(why?': '+why:'.');$('next').textContent='';$('threads').hidden=true;sizeChanged()}
+  else if(m.method==='ui/notifications/host-context-changed'){host.hostContext=Object.assign({},host.hostContext,m.params);theme(host.hostContext);reconcile()}
   else if(m.method==='ui/resource-teardown'&&m.id!==undefined){send({jsonrpc:'2.0',id:m.id,result:{}})}
 });
 if(typeof ResizeObserver==='function')new ResizeObserver(sizeChanged).observe(document.body);

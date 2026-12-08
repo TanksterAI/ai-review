@@ -4,6 +4,7 @@ import { handleMcp, TOOLS, INSTRUCTIONS } from "../src/mcp.js";
 import { SKILL_URI } from "../src/mcp-skill.js";
 import { STATUS_VIEW_HTML, STATUS_VIEW_URI, VIEW_HELPERS_JS } from "../src/mcp-view.js";
 import { headerLine } from "../src/labels.js";
+import { loadView } from "./view-dom.js";
 import { SEVERITIES } from "../src/review.js";
 
 // A GitHub that knows one token: who it is, and what it may do on one repo.
@@ -209,6 +210,8 @@ const UNSAFE = [
   [/\bsrc\s*=/i, "<img SRC = x>"], [/\bhref\s*=/i, "<a HREF=x>"], [/@import/i, "@IMPORT x"], [/\burl\s*\(/i, "background:URL (x)"],
   [/inner\s*html|outer\s*html/i, "e['innerHTML']=x"], [/insertadjacent/i, "e.insertAdjacentHTML(p,x)"], [/document\s*[.[]\s*['"]?\s*write/i, "document .write(x)"],
   [/\beval\s*\(/i, "eval (x)"], [/\bFunction\s*\(/, "new Function (x)"], [/srcdoc/i, "f.srcDoc=x"], [/createcontextualfragment|domparser/i, "new DOMParser()"],
+  [/\bwindow\s*[.[]\s*['"]?\s*open\b/i, "window.open(u)"], [/\bopen\s*\(/, "open(u)"], [/\blocation\s*[.=[]/i, "location.href=u"], [/\bnavigator\s*\.\s*sendbeacon/i, "navigator.sendBeacon(u)"],
+  [/\.\s*src\s*=/i, "img.src=x"], [/\.\s*href\s*=/i, "a.href=x"],
   [/ui\/message|ui\/update-model-context/, "'ui/message'"],
 ];
 
@@ -261,4 +264,131 @@ test("a thread's markdown header reads as plain text: no literal asterisks; the 
   assert.deepEqual(rest, body.split("\n").slice(1), "the control: only the header line changes");
   assert.equal(helpers.plainBody("no header here **kept**"), "no header here **kept**", "a first line that is not a header is left alone");
   assert.equal(helpers.plainBody(null), "");
+});
+
+// The card's own script, run against a stand-in DOM and host (test/view-dom.js): what it renders,
+// and what it asks of the host.
+const STATUS = { state: "open", head: "a".repeat(40), reviewed_head: "a".repeat(40), next_action: "read_threads", can_request_review: false, reason: null, repository: "TanksterAI/agent-os", pull_number: 12 };
+const THREAD = { id: 1, resolved: false, outdated: false, path: "src/a.ts", line: 42, severity: "major", category: "security", body: `${headerLine({ severity: "major", category: "security", effort: "quick" })}\n\n<script>x</script> **kept** as written` };
+const threadsAnswer = (threads) => ({ content: [{ type: "text", text: JSON.stringify({ threads }) }] });
+
+async function openCard() {
+  const view = loadView(STATUS_VIEW_HTML);
+  await view.connect();
+  view.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { content: [{ type: "text", text: JSON.stringify(STATUS) }], structuredContent: STATUS } });
+  await view.settle();
+  return view;
+}
+
+test("the rendered card: the status in words, and the threads with the reviewer's severity colours and plain headers", async () => {
+  const view = await openCard();
+  assert.equal(view.byId("title").textContent, "TanksterAI/agent-os #12");
+  assert.match(view.byId("next").textContent, /read the open threads/);
+  assert.equal(view.byId("threads").hidden, false);
+  view.byId("threads").click();
+  await view.settle();
+  const call = view.last("tools/call");
+  assert.deepEqual(call.params, { name: "list_review_threads", arguments: { repository: "TanksterAI/agent-os", pull_number: 12 } });
+  view.answer("tools/call", threadsAnswer([THREAD, { ...THREAD, id: 2, severity: "minor" }, { ...THREAD, id: 3, severity: "trivial" }]));
+  await view.settle();
+  const items = view.byId("items");
+  const articles = items.find((e) => e.tagName === "article");
+  assert.equal(articles.length, 3);
+  const badges = articles.map((a) => a.find((e) => e.tagName === "b")[0]);
+  assert.deepEqual(badges.map((b) => [b.textContent, b.className]), [["MAJOR", "sev-danger"], ["MINOR", "sev-warning"], ["TRIVIAL", "sev-quiet"]], "the rendered colours are the reviewer's scale");
+  const body = articles[0].find((e) => e.className === "body")[0].textContent;
+  assert.equal(body.split("\n")[0], "🟠 Major · Security & Privacy · Quick win", "the header reads as plain text");
+  assert.match(body, /<script>x<\/script> \*\*kept\*\* as written$/, "the control: the rest is kept as written, as text");
+  assert.ok(view.byId("liststatus").textContent.startsWith("3 open threads."));
+});
+
+test("threads asked for again before the first answer render once: a stale answer, or a stale error, is ignored", async () => {
+  const view = await openCard();
+  const open = async () => { view.byId("threads").click(); await view.settle(); return view.last("tools/call"); };
+  const first = await open();
+  view.byId("back").click();
+  const second = await open();
+  assert.notEqual(first.id, second.id);
+  view.deliver({ jsonrpc: "2.0", id: second.id, result: threadsAnswer([THREAD]) });
+  await view.settle();
+  view.deliver({ jsonrpc: "2.0", id: first.id, result: threadsAnswer([THREAD, { ...THREAD, id: 2 }, { ...THREAD, id: 3 }]) });
+  await view.settle();
+  assert.equal(view.byId("items").find((e) => e.tagName === "article").length, 1, "the current answer, once; the stale one is dropped");
+  assert.ok(view.byId("liststatus").textContent.startsWith("1 open thread."));
+  // a stale error does not replace the current list either
+  view.byId("back").click();
+  const third = await open();
+  view.byId("back").click();
+  const fourth = await open();
+  view.deliver({ jsonrpc: "2.0", id: fourth.id, result: threadsAnswer([THREAD, { ...THREAD, id: 2 }]) });
+  view.deliver({ jsonrpc: "2.0", id: third.id, error: { message: "late" } });
+  await view.settle();
+  assert.equal(view.byId("items").find((e) => e.tagName === "article").length, 2);
+  assert.ok(!view.byId("liststatus").textContent.includes("late"), view.byId("liststatus").textContent);
+  // the control: an answer to the current opening is shown
+  view.byId("back").click();
+  const fifth = await open();
+  view.deliver({ jsonrpc: "2.0", id: fifth.id, error: { message: "GitHub refused" } });
+  await view.settle();
+  assert.equal(view.byId("liststatus").textContent, "GitHub refused");
+});
+
+test("Back while the switch to the side panel is still on its way still returns the card inline", async () => {
+  const view = await openCard();
+  view.byId("threads").click();
+  await view.settle();
+  const toPanel = view.last("ui/request-display-mode");
+  assert.deepEqual(toPanel.params, { mode: "fullscreen" });
+  view.byId("back").click(); // the host has not switched yet
+  await view.settle();
+  view.deliver({ jsonrpc: "2.0", id: toPanel.id, result: { mode: "fullscreen" } });
+  view.deliver({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { displayMode: "fullscreen" } });
+  await view.settle();
+  assert.deepEqual(view.last("ui/request-display-mode").params, { mode: "inline" }, "it asks to go back inline");
+  assert.equal(view.byId("list").hidden, true);
+  // the host may report the switch before (or without) answering the request: that alone sends it back too
+  const early = await openCard();
+  early.byId("threads").click();
+  await early.settle();
+  early.byId("back").click();
+  early.deliver({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { displayMode: "fullscreen" } });
+  await early.settle();
+  assert.deepEqual(early.last("ui/request-display-mode").params, { mode: "inline" });
+  // and an answer to the switch alone does too
+  const answered = await openCard();
+  answered.byId("threads").click();
+  await answered.settle();
+  answered.byId("back").click();
+  answered.answer("ui/request-display-mode", { mode: "fullscreen" });
+  await answered.settle();
+  assert.deepEqual(answered.last("ui/request-display-mode").params, { mode: "inline" });
+  // the control: opened and left open, the panel is not sent back
+  const view2 = await openCard();
+  view2.byId("threads").click();
+  await view2.settle();
+  const req = view2.last("ui/request-display-mode");
+  view2.deliver({ jsonrpc: "2.0", id: req.id, result: { mode: "fullscreen" } });
+  view2.deliver({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { displayMode: "fullscreen" } });
+  await view2.settle();
+  assert.equal(view2.sent.filter((m) => m.method === "ui/request-display-mode").length, 1);
+});
+
+test("a cancelled tool call stops the card waiting, and says so", async () => {
+  const view = loadView(STATUS_VIEW_HTML);
+  await view.connect();
+  assert.match(view.byId("state").textContent, /Waiting/);
+  view.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-cancelled", params: { reason: "The user stopped it." } });
+  await view.settle();
+  assert.equal(view.byId("state").textContent, "The call was cancelled: The user stopped it.");
+  const bare = loadView(STATUS_VIEW_HTML);
+  await bare.connect();
+  bare.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-cancelled", params: {} });
+  await bare.settle();
+  assert.equal(bare.byId("state").textContent, "The call was cancelled.");
+  // the control: a message from anywhere but the host is ignored
+  const other = loadView(STATUS_VIEW_HTML);
+  await other.connect();
+  other.deliverFromElsewhere({ jsonrpc: "2.0", method: "ui/notifications/tool-cancelled", params: {} });
+  await other.settle();
+  assert.match(other.byId("state").textContent, /Waiting/);
 });
