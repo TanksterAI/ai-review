@@ -5,10 +5,11 @@
 // verified, and by severity.
 //
 // When a review posts its inline findings, each one's drafter, verifiers and
-// severity are kept in the PR's object (POSTED + the finding's base id, the
-// first post's drafter keeping it). When the PR merges, its own threads are
+// severity are kept in the PR's object (POSTED + the finding's base id and
+// line, keyOf; the first post's drafter keeping it). When the PR merges, its own threads are
 // read once and each kept finding is counted, over every thread of its id
-// (a re-review can post it again; a collision suffix, -2, is the same one):
+// (a re-review can post it again on its line; a collision suffix, -2, on the
+// same line is the same one, and the same title on another line is another):
 //   fixed     a thread carries this App's "✅ Addressed in …" note (a later
 //             commit fixed it, and a second model agreed), and no person
 //             reopened that thread after;
@@ -67,26 +68,37 @@ export function outcomeOf(thread, reopened = new Set()) {
 // Over all of a finding's threads: fixed beats open beats byPerson.
 const RANK = { fixed: 0, open: 1, byPerson: 2, unknown: 3 };
 
-/** Counts for one merged pull request, from the kept {d, v, s} by finding id: { bucket: { posted, fixed, byPerson, open, unknown } }. */
+/** Where a finding was posted: its base id and line (keyOf). */
+export const keyOf = (id, line) => `${baseIdOf(id)}@${Number.isInteger(line) && line > 0 ? line : "?"}`;
+
+/**
+ * Counts for one merged pull request, from the kept {d, v, s} by key
+ * (base id @ line: the same title on two lines is two findings, posted
+ * again on its line is one): { bucket: { posted, fixed, byPerson, open, unknown } }.
+ * A key kept without a line (an older version) matches any thread of its id.
+ */
 export function tallyMerge(posted, threads, reopened = new Set()) {
-  const byId = new Map();
+  const byKey = new Map();
+  const byBase = new Map();
+  const better = (map, k, o) => { if (!map.has(k) || RANK[o] < RANK[map.get(k)]) map.set(k, o); };
   for (const t of threads ?? []) {
     if (!t?.findingId) continue;
-    const id = baseIdOf(t.findingId);
     const o = outcomeOf(t, reopened);
-    if (!byId.has(id) || RANK[o] < RANK[byId.get(id)]) byId.set(id, o);
+    better(byKey, keyOf(t.findingId, t.originalLine ?? t.line), o);
+    better(byBase, baseIdOf(t.findingId), o);
   }
   const rows = {};
   const seen = new Set();
-  for (const [rawId, kept] of posted) {
-    const id = baseIdOf(rawId);
-    if (seen.has(id)) continue;
-    seen.add(id);
+  for (const [rawKey, kept] of posted) {
+    const [id, line] = String(rawKey).split("@");
+    const key = line === undefined ? baseIdOf(id) : `${baseIdOf(id)}@${line}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
     // As keepPosted stored it ({d, v, s}), checked again: it came back from storage.
     const m = postedMeta({ draftedBy: kept?.d, verifiedBy: kept?.v, severity: kept?.s });
     const row = (rows[bucketOf(m)] ??= { posted: 0, fixed: 0, byPerson: 0, open: 0, unknown: 0 });
     row.posted += 1;
-    row[byId.get(id) ?? "unknown"] += 1;
+    row[(line === undefined ? byBase.get(key) : byKey.get(key)) ?? "unknown"] += 1;
   }
   return rows;
 }

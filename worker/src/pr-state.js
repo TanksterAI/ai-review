@@ -19,6 +19,9 @@ import { findingIdOf, nitpickFinding } from "./addressed.js";
 import { parseHeader } from "./labels.js";
 import { summariseCi } from "./conversation.js";
 import { POSTED, RESOLUTION_KEY, addTally, tallyMerge } from "./resolution.js";
+// A thread reopened at any time before merge (see the thread event).
+const EVER_REOPENED = "everReopened:";
+const idsUnderPrefix = async (storage, prefix) => [...(await storage.list({ prefix })).keys()].map((k) => k.slice(prefix.length));
 import { ACCEPTED, LEFT_OPEN, MAX_RUN_LIFE_MS, REOPENED, RUN, RUN_META, SUMMARY_BASE, SUMMARY_KEY, SUMMARY_NOTICE, withNotice, acceptThreads, acceptedSet, activeRun, clearOpenFindings, clearPrefix, dropRun, leaveOpen, leftOpenSet, listOpenFindings, refusedForGood, reopenMark, reopenedSet, startRun, stepRun } from "./review-run.js";
 
 // Resolves one of the App's threads for a writer's command: true, false, or
@@ -542,13 +545,14 @@ export class PrState {
       // later still counts them.
       const posted = ev.merged ? await this.ctx.storage.list({ prefix: POSTED }) : new Map();
       if (posted.size) {
-        const reopened = [...(await reopenedSet(this.ctx.storage))];
+        const reopened = [...new Set([...(await reopenedSet(this.ctx.storage)), ...(await idsUnderPrefix(this.ctx.storage, EVER_REOPENED))])];
         await this.outbox({ type: "resolution", posted: [...posted].map(([k, v]) => [k.slice(POSTED.length), v]), reopened });
         await this.deleteAll([...posted.keys()]);
       }
       if (ev.merged) {
         await this.ctx.storage.delete([SUMMARY_KEY, SUMMARY_BASE, SUMMARY_NOTICE, "reopenSeq"]);
         await clearPrefix(this.ctx.storage, REOPENED);
+        await clearPrefix(this.ctx.storage, EVER_REOPENED);
         await clearPrefix(this.ctx.storage, ACCEPTED);
         await clearPrefix(this.ctx.storage, LEFT_OPEN);
         await clearOpenFindings(this.ctx.storage);
@@ -653,6 +657,10 @@ export class PrState {
     }
 
     if (ev.kind === "thread") {
+      // Reopened at all, ever (cleared only at merge, never by a resolve):
+      // a fix note on that thread no longer counts as fixed at merge
+      // (resolution.js). Kept while the PR is closed too.
+      if (ev.threadId && ev.action === "unresolved") await this.ctx.storage.put(`${EVER_REOPENED}${ev.threadId}`, 1);
       if (st.closed) return { action: "closed" };
       // A thread reopened by hand is that person's: the reviewer never
       // resolves it again (review-run.js stageThreads).

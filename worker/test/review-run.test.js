@@ -2245,15 +2245,16 @@ test("keepPosted: by base id, the first post keeps its drafter, and at most 300 
   const S = "anthropic:claude-sonnet-5-5", G = "gemini:gemini-3.5-flash-lite";
   const body = (id) => `**Minor**\n<sub>Potential issue · finding \`${id}\`</sub>\n\ntext`;
   const storage = memoryStorage();
-  const f = (id, d) => ({ id, draftedBy: d, verifiedBy: [], severity: "minor" });
-  assert.equal(await keepPosted(storage, [body("aaaaaaaa"), body("bbbbbbbb-2")].map((b) => ({ body: b })), [f("aaaaaaaa", S), f("bbbbbbbb-2", S)]), 2);
-  assert.deepEqual([...(await storage.list({ prefix: "posted:" })).keys()], ["posted:aaaaaaaa", "posted:bbbbbbbb"]);
-  // A full review posts aaaaaaaa again, drafted by another model: unchanged.
+  const f = (id, d, line = 5) => ({ id, line, draftedBy: d, verifiedBy: [], severity: "minor" });
+  // bbbbbbbb-2: the same title on another line (review.js): another finding.
+  assert.equal(await keepPosted(storage, [body("aaaaaaaa"), body("bbbbbbbb"), body("bbbbbbbb-2")].map((b) => ({ body: b })), [f("aaaaaaaa", S), f("bbbbbbbb", S, 3), f("bbbbbbbb-2", S, 9)]), 3);
+  assert.deepEqual([...(await storage.list({ prefix: "posted:" })).keys()], ["posted:aaaaaaaa@5", "posted:bbbbbbbb@3", "posted:bbbbbbbb@9"]);
+  // A full review posts aaaaaaaa again on its line, drafted by another model: unchanged.
   assert.equal(await keepPosted(storage, [{ body: body("aaaaaaaa") }], [f("aaaaaaaa", G)]), 0);
-  assert.equal((await storage.get("posted:aaaaaaaa")).d, S);
-  // The cap counts new findings only: 298 more fill it, re-posts never use a slot.
+  assert.equal((await storage.get("posted:aaaaaaaa@5")).d, S);
+  // The cap counts new findings only: 297 more fill it, re-posts never use a slot.
   const many = Array.from({ length: 300 }, (_, i) => `d${i.toString(16).padStart(7, "0")}`);
-  assert.equal(await keepPosted(storage, [body("aaaaaaaa"), ...many.map(body)].map((b) => ({ body: b })), [f("aaaaaaaa", G), ...many.map((id) => f(id, S))]), 298);
+  assert.equal(await keepPosted(storage, [body("aaaaaaaa"), ...many.map(body)].map((b) => ({ body: b })), [f("aaaaaaaa", G), ...many.map((id) => f(id, S))]), 297);
   assert.equal((await storage.list({ prefix: "posted:" })).size, 300);
 });
 
@@ -2286,7 +2287,7 @@ test("a posted inline finding is kept with its drafter, verifiers and severity, 
   const kept = await s.storage.list({ prefix: "posted:" });
   assert.equal(kept.size, 1);
   const [[key, meta]] = [...kept];
-  assert.equal(key, `posted:${findingIdOf(comments[0].body)}`);
+  assert.equal(key, `posted:${findingIdOf(comments[0].body)}@${comments[0].line}`);
   assert.equal(meta.d, "gemini:gemini-3.5-flash-lite");
   assert.ok(meta.v.length >= 1 && meta.v.every((x) => /^[a-z]+:/.test(x)), JSON.stringify(meta));
   assert.equal(meta.s, "minor");

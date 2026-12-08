@@ -417,9 +417,9 @@ The verifier sees the same guidelines as the drafter and, for the file a finding
 
 The bench and the nightly eval measure fixed cases. Resolution at merge measures every merged pull request on every repository. It is the same idea as Cursor Bugbot's resolution rate and Graphite's acceptance rate.
 
-- **What is kept.** When a review posts its inline findings, each one's drafter, verifiers and severity are kept in the PR's object (`posted:` plus the finding's base id, without a collision suffix such as `-2`; provider ids and fixed words only; at most 300 new findings a PR). A finding posted again by a later or full review keeps the drafter of its first post.
+- **What is kept.** When a review posts its inline findings, each one's drafter, verifiers and severity are kept in the PR's object (`posted:` plus the finding's base id, without a collision suffix such as `-2`, and its line, so the same title on two lines is two findings; provider ids and fixed words only; at most 300 new findings a PR). A finding posted again on its line by a later or full review keeps the drafter of its first post; one posted again on a line that has moved since counts twice.
 - **What is counted.** When the PR merges, its own threads are read once (through the outbox, so a failed read is retried) and each kept finding is counted once, over every thread of its id, as one of:
-  - **fixed**: a thread carries the "✅ Addressed in …" note exactly as the App writes it, meaning a later commit fixed it and a second model agreed, and no person reopened that thread afterwards;
+  - **fixed**: a thread carries the "✅ Addressed in …" note exactly as the App writes it, meaning a later commit fixed it and a second model agreed, and that thread was never reopened by a person before merge (even if it was resolved again later, and even while the PR was closed);
   - **open at merge**: otherwise, a thread is still open;
   - **resolved by a person**: otherwise, its threads were resolved without that note, by hand or by a writer's `resolve` command, so it was fixed by hand or set aside;
   - **unknown**: no thread of it is left.

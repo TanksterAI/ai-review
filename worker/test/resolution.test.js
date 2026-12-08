@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { addTally, baseIdOf, bucketOf, isBucket, outcomeOf, postedMeta, resolutionHealth, tallyMerge } from "../src/resolution.js";
+import { addTally, baseIdOf, keyOf, bucketOf, isBucket, outcomeOf, postedMeta, resolutionHealth, tallyMerge } from "../src/resolution.js";
 
 const BOT = "tankster-ai-review";
 const S = "anthropic:claude-sonnet-5-5", H = "anthropic:claude-haiku-5-5", O = "anthropic:claude-opus-5-5";
@@ -63,6 +63,18 @@ test("tallyMerge counts each finding once, over all its threads, by its base id"
   });
   // A reopened thread's note does not count.
   assert.deepEqual(tallyMerge(new Map([["aaaaaaaa", { d: S, v: [H], s: "minor" }]]), [threads[1]], new Set(["t2"]))[`${S}|${H}|minor`], { posted: 1, fixed: 0, byPerson: 1, open: 0, unknown: 0 });
+  // Kept by base id and line: the same title on two lines of one file (the
+  // -2 review.js gives the second) is two findings, each counted by its own
+  // thread; posted again on its line, one.
+  const two = new Map([[keyOf("abababab", 3), { d: S, v: [H], s: "minor" }], [keyOf("abababab-2", 9), { d: S, v: [H], s: "minor" }]]);
+  const twoThreads = [
+    { id: "u1", findingId: "abababab", originalLine: 3, body: "x\n\n✅ Addressed in commit 1234567", resolved: true },
+    { id: "u2", findingId: "abababab-2", originalLine: 9, body: "x", resolved: false },
+    { id: "u3", findingId: "abababab", originalLine: 9, body: "x", resolved: false },
+  ];
+  assert.deepEqual(tallyMerge(two, twoThreads)[`${S}|${H}|minor`], { posted: 2, fixed: 1, byPerson: 0, open: 1, unknown: 0 });
+  assert.equal(keyOf("abababab-2-2", 9), "abababab@9");
+  assert.equal(keyOf("abababab", null), "abababab@?");
   assert.equal(baseIdOf("aaaaaaaa-2-2"), "aaaaaaaa");
   assert.equal(baseIdOf("aaaaaaaa"), "aaaaaaaa");
 });

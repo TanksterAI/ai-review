@@ -2352,13 +2352,20 @@ test("at merge, its posted findings are counted from their threads into one KV r
   // A person reopened t3 after its note: it is not fixed. The mark is
   // cleared at merge, so it must travel with the count.
   await m.storage.put("reopened:t3", 1);
+  // t1 was reopened and then resolved again by a writer: the resolve clears
+  // its reopened mark, but not that it was ever reopened. Not fixed either.
+  await m.obj.onEvent({ delivery: "r1", ev: { kind: "thread", action: "unresolved", repo, pr: 39, threadId: "t1", sender: { login: "rishitank", bot: false } } });
+  await m.obj.onEvent({ delivery: "r2", ev: { kind: "thread", action: "resolved", repo, pr: 39, threadId: "t1", sender: { login: "rishitank", bot: false } } });
+  await drain(m.obj);
+  assert.equal(await m.storage.get("reopened:t1"), undefined, "the writer's resolve cleared the mark");
   await m.obj.onEvent({ delivery: "m1", ev: { kind: "closed", repo, pr: 39, merged: true } });
   assert.equal((await m.storage.list({ prefix: "posted:" })).size, 0, "cleared at once");
   assert.equal((await m.storage.list({ prefix: "reopened:" })).size, 0, "marks cleared at once");
   await drain(m.obj);
   const doc = JSON.parse(kv.get("resolution:v1"));
   assert.equal(doc.prs, 1);
-  assert.deepEqual(doc.buckets[`${S}|${H}|minor`], { posted: 3, fixed: 1, byPerson: 0, open: 2, unknown: 0 });
+  assert.deepEqual(doc.buckets[`${S}|${H}|minor`], { posted: 3, fixed: 0, byPerson: 1, open: 2, unknown: 0 });
+  assert.equal((await m.storage.list({ prefix: "everReopened:" })).size, 0, "cleared at merge");
   // Closed without merging: not counted, but kept; reopened and merged, counted.
   const c = build();
   await c.storage.put("key", { repo: repo.full, pr: 41 });
@@ -2367,6 +2374,9 @@ test("at merge, its posted findings are counted from their threads into one KV r
   await drain(c.obj);
   assert.equal(c.fx.threadReads, 0);
   assert.equal((await c.storage.list({ prefix: "posted:" })).size, 1, "kept while closed");
+  // A thread reopened while the PR is closed is still marked.
+  await c.obj.onEvent({ delivery: "c1r", ev: { kind: "thread", action: "unresolved", repo, pr: 41, threadId: "t2", sender: { login: "rishitank", bot: false } } });
+  assert.equal(await c.storage.get("everReopened:t2"), 1);
   assert.equal(JSON.parse(kv.get("resolution:v1")).prs, 1);
   await c.obj.onEvent({ delivery: "c2", ev: { kind: "closed", repo, pr: 41, merged: true } });
   await drain(c.obj);
