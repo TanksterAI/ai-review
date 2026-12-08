@@ -333,3 +333,12 @@ test("through benchTick: a major real bug the first checker confirms and the sec
   assert.equal(out.summary.lostChecker, 1);
   assert.match(out.summary.refusedReal[0].reason, /refuted it: the loop never reaches zero/);
 });
+
+test("labels in bench/suite.json are narrow, so a nearby finding cannot stand in for a defect", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const suite = JSON.parse(await readFile(new URL("../../bench/suite.json", import.meta.url), "utf8"));
+  const MAX_WIDTH = 15;
+  const wide = [];
+  for (const c of suite.cases) for (const d of c.defects ?? []) if (d.to - d.from + 1 > MAX_WIDTH) wide.push(`${c.id} ${d.path}:${d.from}-${d.to}`);
+  assert.deepEqual(wide, [], `a label over ${MAX_WIDTH} lines lets any finding near it count as finding the defect`);
+});

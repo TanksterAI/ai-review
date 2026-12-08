@@ -849,8 +849,8 @@
    "defects": [
     {
      "path": "src/agent_os/improve/paired_gate.py",
-     "from": 105,
-     "to": 127,
+     "from": 122,
+     "to": 124,
      "source": "TanksterAI/agent-os#31 review 6123615113 #1 blocker: a rubber-stamp candidate passes when the baseline's false positives are already at the maximum"
     },
     {
@@ -921,8 +921,8 @@
     },
     {
      "path": "src/agent_os/control/delivery.py",
-     "from": 166,
-     "to": 186,
+     "from": 461,
+     "to": 466,
      "source": "TanksterAI/agent-os#33 review 6123736042 #3 blocker: undeclared project files are not bound to the order"
     },
     {
@@ -945,8 +945,8 @@
     },
     {
      "path": "src/agent_os/control/delivery.py",
-     "from": 446,
-     "to": 472,
+     "from": 452,
+     "to": 458,
      "source": "TanksterAI/agent-os#33 review 6123736042 #7 blocker: verification and order records unsigned; no submission required"
     },
     {
