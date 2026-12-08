@@ -237,6 +237,65 @@ test("addressedNote names a range when the fix came in more than one commit, as 
   assert.equal(addressedNote("body", head, null), "body\n\n✅ Addressed in commit 04130ba");
 });
 
+test("addressedNote replaces its earlier note on a later commit instead of stacking another (ai-review#62)", () => {
+  const body = "**Major**\n\nText.";
+  const first = "c207f9c" + "0".repeat(33);
+  const one = addressedNote(body, "4a75191" + "0".repeat(33), first);
+  const two = addressedNote(one, "9b5798d" + "0".repeat(33), first);
+  assert.equal(two, "**Major**\n\nText.\n\n✅ Addressed in commits c207f9c to 9b5798d");
+  // A body that already stacked several (as GitHub shows on tankster-skills#3) is cleaned up.
+  const stacked = `${body}\n\n✅ Addressed in commits c207f9c to 4a75191\n\n✅ Addressed in commits c207f9c to 9b5798d`;
+  assert.equal(addressedNote(stacked, "c6f12a0" + "0".repeat(33), first), `${body}\n\n✅ Addressed in commits c207f9c to c6f12a0`);
+  // Text that only looks like a note, inside the finding, is kept.
+  const quoted = `${body}\n\nSays "✅ Addressed in commit abc1234" in a sentence.`;
+  assert.match(addressedNote(quoted, "1111111" + "0".repeat(33)), /in a sentence\.\n\n✅ Addressed in commit 1111111$/);
+  // Edited on GitHub's web page (\r\n), and the same note again: one note, no blank runs.
+  const crlf = `${body.replace(/\n/g, "\r\n")}\r\n\r\n✅ Addressed in commits c207f9c to 4a75191`;
+  assert.equal(addressedNote(crlf, "c6f12a0" + "0".repeat(33), first), `${body}\n\n✅ Addressed in commits c207f9c to c6f12a0`);
+  const done = `${body}\n\n✅ Addressed in commits c207f9c to 4a75191\n\n✅ Addressed in commits c207f9c to c6f12a0`;
+  assert.equal(addressedNote(done, "c6f12a0" + "0".repeat(33), first), `${body}\n\n✅ Addressed in commits c207f9c to c6f12a0`);
+  assert.equal(addressedNote(addressedNote(body, "c6f12a0" + "0".repeat(33)), "c6f12a0" + "0".repeat(33)), `${body}\n\n✅ Addressed in commit c6f12a0`);
+  // A note-shaped line inside the finding (an example in a code block) is kept.
+  const example = "**Major**\n\n```md\n✅ Addressed in commit abc1234\n```";
+  assert.equal(addressedNote(example, "1111111" + "0".repeat(33)), `${example}\n\n✅ Addressed in commit 1111111`);
+  assert.equal(addressedNote(`${example}\n\n✅ Addressed in commit 1111111`, "2222222" + "0".repeat(33)), `${example}\n\n✅ Addressed in commit 2222222`);
+  // A code block left open at the end (edited by hand): its last line is kept,
+  // and the block is closed before the note, so the note stays replaceable.
+  const unclosed = "Finding\n\n```md\n✅ Addressed in commit abc1234";
+  const once = addressedNote(unclosed, "1111111" + "0".repeat(33));
+  assert.equal(once, `${unclosed}\n\`\`\`\n\n✅ Addressed in commit 1111111`);
+  // Called again with the same commit: unchanged; with a later one: replaced.
+  assert.equal(addressedNote(once, "1111111" + "0".repeat(33)), once);
+  assert.equal(addressedNote(once, "2222222" + "0".repeat(33)), `${unclosed}\n\`\`\`\n\n✅ Addressed in commit 2222222`);
+  // An info string with U+2028 or U+2029 still opens a fence.
+  for (const sep of ["\u2028", "\u2029"]) {
+    const odd = `Finding\n\n\`\`\`md${sep}info\n✅ Addressed in commit abc1234`;
+    assert.equal(addressedNote(odd, "1111111" + "0".repeat(33)), `${odd}\n\`\`\`\n\n✅ Addressed in commit 1111111`);
+  }
+  // A closing fence takes only spaces or tabs after it.
+  for (const sep of ["\u2028", "\u2029"]) {
+    const odd = `Finding\n\n\`\`\`md\n\`\`\`${sep}\n✅ Addressed in commit abc1234`;
+    const one = addressedNote(odd, "1111111" + "0".repeat(33));
+    assert.equal(one, `${odd}\n\`\`\`\n\n✅ Addressed in commit 1111111`);
+    assert.equal(addressedNote(one, "2222222" + "0".repeat(33)), `${odd}\n\`\`\`\n\n✅ Addressed in commit 2222222`, "one note, replaced");
+  }
+  // A fence closes only with its own marker, at least as long.
+  for (const [open, fence] of [["Finding\n\n```md\n~~~\n✅ Addressed in commit abc1234", "```"], ["Finding\n\n````md\n```\n✅ Addressed in commit abc1234", "````"], ["Finding\n\n```md\n``` not a close\n✅ Addressed in commit abc1234", "```"]]) {
+    assert.equal(addressedNote(open, "1111111" + "0".repeat(33)), `${open}\n${fence}\n\n✅ Addressed in commit 1111111`, open);
+  }
+  // A fence inside a list item is closed inside the item, at its indent.
+  const listed = "- Example:\n  ```md\n  sample";
+  const inList = addressedNote(listed, "1111111" + "0".repeat(33));
+  assert.equal(inList, `${listed}\n  \`\`\`\n\n✅ Addressed in commit 1111111`);
+  assert.equal(addressedNote(inList, "2222222" + "0".repeat(33)), `${listed}\n  \`\`\`\n\n✅ Addressed in commit 2222222`);
+  // Closed with a longer fence of the same marker: the trailing note is replaced.
+  const closed = "Finding\n\n```md\nx\n````\n\n✅ Addressed in commit abc1234";
+  assert.equal(addressedNote(closed, "1111111" + "0".repeat(33)), "Finding\n\n```md\nx\n````\n\n✅ Addressed in commit 1111111");
+  // Blank lines inside the finding (a code block) are kept as they are.
+  const code = "**Major**\n\n```js\na();\n\n\n\nb();\n```";
+  assert.equal(addressedNote(addressedNote(code, "4a75191" + "0".repeat(33)), "c6f12a0" + "0".repeat(33)), `${code}\n\n✅ Addressed in commit c6f12a0`);
+});
+
 test("addressedNote replaces its own earlier note on a thread left open, never adds another", async () => {
   const { addressedNote, ADDRESSED_MARK } = await import("../src/addressed.js");
   const once = addressedNote("finding", "a".repeat(40));
