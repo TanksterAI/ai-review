@@ -266,6 +266,25 @@ export function createEffects(env, deps = {}) {
       }
     },
 
+    // A file's blob id on the repository's default branch, or null when it
+    // is not there. Used for the canonical Tankster kit, which other
+    // repositories vendor byte for byte.
+    async defaultBranchFileSha(repoFull, path) {
+      const name = nameOf(repoFull);
+      const parts = String(path).split("/");
+      const file = parts.pop();
+      // The folder's listing carries each file's blob id without its content.
+      const dir = parts.map(encodeURIComponent).join("/");
+      try {
+        const out = await app.call("GET", `/repos/${ORG}/${name}/contents/${dir}`, { token: await app.installationToken([name], READ_SCOPE), timeoutMs: READ_TIMEOUT_MS });
+        const hit = Array.isArray(out) ? out.find((x) => x?.name === file && x?.type === "file") : null;
+        return typeof hit?.sha === "string" ? hit.sha : null;
+      } catch (e) {
+        if (e.status === 404) return null;
+        throw e;
+      }
+    },
+
     // Every file of a commit (a tree, recursive), for the review's context.
     // GitHub cuts a very large tree and says so (truncated).
     async tree(repoFull, sha) {

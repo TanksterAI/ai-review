@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkCoverage, classify, coverageLine, manifestsIn, MAX_READS } from "../src/sentry-coverage.js";
+import { checkCoverage, classify, coverageLine, KIT_HOME, manifestsIn, MAX_READS } from "../src/sentry-coverage.js";
 
 const pkg = (deps) => JSON.stringify({ dependencies: deps });
 const run = (paths, texts = {}, status = "unclassified", truncated = false) => {
@@ -137,4 +137,104 @@ test("checkCoverage: a tree with no file list, a cut tree, a manifest too large 
   assert.equal((await checkCoverage(req, "TanksterAI/x", sha)).state, "unchecked");
   assert.equal((await checkCoverage(base({ async blob() { throw new Error("502"); } }), "TanksterAI/x", sha)).state, "unchecked", "a failed read is unread");
   assert.equal((await checkCoverage(base({}), "TanksterAI/x", sha)).state, "missing", "control: read and found nothing");
+});
+
+test("the kit is known by its fingerprint at any path; a changed copy still covers but is named as differing", async () => {
+  const kitText = "// Tankster observability kit for Cloudflare Workers: scrubbing and Sentry options.\n// Canonical copy: TanksterAI/mcp-workers shared/observability.ts. Vendored copies stay identical\nexport const KIT_VERSION = '1.0.0';\n";
+  const C = "c".repeat(40), O = "0".repeat(40), X = "e".repeat(40);
+  const fx = (entries, { canonical = C, blobs = {}, failBlob = false } = {}) => ({
+    asked: [],
+    async defaultBranchFileSha(repo, path) { this.asked.push([repo, path]); if (canonical instanceof Error) throw canonical; return canonical; },
+    async tree() { return { tree: [{ path: "wrangler.toml", type: "blob", sha: "f".repeat(40) }, ...entries.map(([path, sha]) => ({ path, type: "blob", sha }))] }; },
+    async blob(_r, sha) { if (failBlob) throw new Error("502"); const t = blobs[sha] ?? ""; return { bytes: new TextEncoder().encode(t), size: t.length }; },
+    async repoProperty() { return null; },
+  });
+  // An exact copy at a path the old name rule never looked at.
+  const exact = fx([["worker/src/observability.ts", C]]);
+  const c1 = await checkCoverage(exact, "TanksterAI/x", "a".repeat(40));
+  assert.deepEqual(exact.asked, [[KIT_HOME.repo, KIT_HOME.path]]);
+  assert.equal(c1.state, "covered");
+  assert.equal(coverageLine(c1), "Sentry coverage: covered by the Tankster kit (Cloudflare Worker).");
+  // A copy that has fallen behind: covered, and the line says which file to update.
+  const c2 = await checkCoverage(fx([["src/observability.ts", O]], { blobs: { [O]: kitText } }), "TanksterAI/x", "a".repeat(40));
+  assert.equal(c2.state, "covered");
+  assert.deepEqual(c2.kitStale, ["src/observability.ts"]);
+  assert.match(coverageLine(c2), /`src\/observability\.ts` differs from the canonical kit: copy `shared\/observability\.ts` from TanksterAI\/mcp-workers\./);
+  // A file of that name that is not the kit covers nothing.
+  const c3 = await checkCoverage(fx([["src/observability.ts", X]], { blobs: { [X]: "export const metrics = 1;\n" } }), "TanksterAI/x", "a".repeat(40));
+  assert.equal(c3.state, "missing");
+  // A possible copy that cannot be read is never reported as a gap.
+  const c4 = await checkCoverage(fx([["src/observability.ts", X]], { failBlob: true }), "TanksterAI/x", "a".repeat(40));
+  assert.equal(c4.state, "unchecked");
+  // A copy under docs or examples does not count, exact or not.
+  const c5 = await checkCoverage(fx([["docs/observability.ts", C]]), "TanksterAI/x", "a".repeat(40));
+  assert.equal(c5.state, "missing");
+  // The canonical copy unreadable: the old rule (the name) still applies, and nothing is called out of date.
+  const c6 = await checkCoverage(fx([["worker/src/shared/observability.ts", O]], { canonical: new Error("404") }), "TanksterAI/x", "a".repeat(40));
+  assert.equal(c6.state, "covered");
+  assert.deepEqual(c6.kitStale ?? [], []);
+});
+
+test("the kit's content rule never turns a blind spot into a gap, and its own home is never out of step", async () => {
+  const C = "c".repeat(40), K = "1".repeat(40), N = "2".repeat(40);
+  const header = "// Tankster observability kit for Cloudflare Workers: scrubbing and Sentry options.\n// Canonical copy: TanksterAI/mcp-workers shared/observability.ts. Vendored copies stay identical\n";
+  const fx = (entries, blobs = {}, { tooLarge = [] } = {}) => ({
+    async defaultBranchFileSha() { return C; },
+    async tree() { return { tree: [{ path: "wrangler.toml", type: "blob", sha: "f".repeat(40) }, ...entries.map(([path, sha]) => ({ path, type: "blob", sha }))] }; },
+    async blob(_r, sha) { if (tooLarge.includes(sha)) return { bytes: new Uint8Array(0), size: Infinity, tooLarge: true }; const t = blobs[sha] ?? ""; return { bytes: new TextEncoder().encode(t), size: t.length }; },
+    async repoProperty() { return null; },
+  });
+  const at = (f) => checkCoverage(f, "TanksterAI/x", "a".repeat(40));
+  // A path with characters not shown is still read; the summary counts it without naming it.
+  const odd = await at(fx([["packages/@tankster/observability.ts", K]], { [K]: header }));
+  assert.equal(odd.state, "covered");
+  assert.match(coverageLine(odd), /1 other file differs from the canonical kit/);
+  // A leading line before the header still counts.
+  assert.equal((await at(fx([["src/observability.ts", K]], { [K]: `// @ts-nocheck\n${header}` }))).state, "covered");
+  // Three shallower lookalikes use up the reads: the deeper copy is unread, so unchecked, not missing.
+  const crowd = [["a/observability.ts", N], ["b/observability.ts", N], ["c/observability.ts", N], ["d/e/observability.ts", K]];
+  assert.equal((await at(fx(crowd, { [N]: "export {};\n", [K]: header }))).state, "unchecked");
+  // Too large to read is unread.
+  assert.equal((await at(fx([["src/observability.ts", K]], {}, { tooLarge: [K] }))).state, "unchecked");
+  // The Python kit still counts by name when the canonical copy is readable.
+  assert.equal((await at(fx([["svc/tankster_observability.py", N]]))).state, "covered");
+  // mcp-workers editing its own kit: covered, nothing named as out of step.
+  const own = await checkCoverage(fx([["shared/observability.ts", N]], { [N]: header }), "TanksterAI/mcp-workers", "a".repeat(40));
+  assert.equal(own.state, "covered");
+  assert.equal(own.kitStale, undefined);
+});
+
+test("a canonical copy that cannot be read is logged, and the name rule applies", async () => {
+  const logs = [];
+  const f = {
+    async defaultBranchFileSha() { throw Object.assign(new Error("installation not found"), { status: 422 }); },
+    async tree() { return { tree: [{ path: "wrangler.toml", type: "blob", sha: "f".repeat(40) }, { path: "src/observability.ts", type: "blob", sha: "1".repeat(40) }] }; },
+    async blob() { throw new Error("not read under the name rule"); },
+    async repoProperty() { return null; },
+  };
+  const c = await checkCoverage(f, "TanksterAI/x", "a".repeat(40), { log: (x) => logs.push(x) });
+  assert.equal(c.state, "missing");
+  assert.deepEqual(logs.map((l) => [l.ev, l.status]), [["kit_canonical_unread", 422]]);
+});
+
+test("possible copies are read shallowest first; the header needs both lines; the canonical id must be a blob id; plural wording", async () => {
+  const K = "1".repeat(40), N = "2".repeat(40), M = "3".repeat(40);
+  const header = "// Tankster observability kit for Cloudflare Workers: scrubbing and Sentry options.\n// Canonical copy: TanksterAI/mcp-workers shared/observability.ts. Vendored copies stay identical\n";
+  const fx = (entries, blobs = {}, canonical = "c".repeat(40)) => ({
+    async defaultBranchFileSha() { return canonical; },
+    async tree() { return { tree: [{ path: "wrangler.toml", type: "blob", sha: "f".repeat(40) }, ...entries.map(([path, sha]) => ({ path, type: "blob", sha }))] }; },
+    async blob(_r, sha) { const t = blobs[sha] ?? ""; return { bytes: new TextEncoder().encode(t), size: t.length }; },
+    async repoProperty() { return null; },
+  });
+  const at = (f) => checkCoverage(f, "TanksterAI/x", "a".repeat(40));
+  // The shallow copy is read before three deeper lookalikes that sort first by name.
+  const deep = [["a/b/observability.ts", N], ["a/c/observability.ts", N], ["a/d/observability.ts", N], ["z/observability.ts", K]];
+  assert.equal((await at(fx(deep, { [N]: "export {};\n", [K]: header }))).state, "covered");
+  // The first header line alone is not the kit.
+  assert.equal((await at(fx([["src/observability.ts", K]], { [K]: header.split("\n")[0] + "\nexport {};\n" }))).state, "missing");
+  // A canonical id that is not a blob id is no fingerprint: the name rule applies.
+  assert.equal((await at(fx([["src/observability.ts", "nope"]], {}, "nope"))).state, "missing");
+  // Two copies out of step: "differ".
+  const two = await at(fx([["a/observability.ts", K], ["b/observability.ts", M]], { [K]: header, [M]: header }));
+  assert.match(coverageLine(two), /`a\/observability\.ts`, `b\/observability\.ts` differ from the canonical kit/);
 });

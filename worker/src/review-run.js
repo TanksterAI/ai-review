@@ -1643,7 +1643,7 @@ async function stageSentry(ctx, run, save) {
   // run.sentry and the next stage are saved together, so a retry reads again only when neither was saved.
   if (ctx.env.SENTRY_COVERAGE !== "off" && run.headSha) {
     try {
-      run.sentry = await checkCoverage(ctx.fx, run.repo.full, run.headSha);
+      run.sentry = await checkCoverage(ctx.fx, run.repo.full, run.headSha, { log: ctx.deps?.log });
     } catch (e) {
       ctx.deps.log?.({ ev: "sentry_coverage_failed", error: String(e?.message ?? e).slice(0, 160) });
       run.sentry = { state: "unchecked", runtimes: [], why: "GitHub could not be read" };
