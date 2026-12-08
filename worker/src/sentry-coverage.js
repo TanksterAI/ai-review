@@ -45,7 +45,7 @@ function packageDeps(text) {
 // What runs, and whether Sentry is in it.
 // texts: path -> text for the manifests read (missing: not read).
 // status: the sentry_status property, or null when it could not be read.
-export function classify({ found, kit, texts, status, truncated = false }) {
+export function classify({ found, kit, texts, status, statusUnread = false, truncated = false }) {
   const runtimes = new Set();
   let sdk = false;
   let unread = 0;
@@ -80,6 +80,8 @@ export function classify({ found, kit, texts, status, truncated = false }) {
   // Not known to be missing: part of the tree or a manifest went unread.
   if (truncated || unread) return { state: "unchecked", runtimes: list, why: truncated ? "the repository's file list was cut short" : `${unread} manifest${unread === 1 ? "" : "s"} could not be read`, status: s };
   if (!list.length) return { state: "none", runtimes: list, status: s };
+  // An unread property may be "exempt": not a gap either.
+  if (statusUnread) return { state: "unchecked", runtimes: list, why: "the org property `sentry_status` could not be read", status: s };
   return { state: "missing", runtimes: list, status: s };
 }
 
@@ -118,12 +120,13 @@ export async function checkCoverage(fx, repoFull, sha) {
   }
   // Manifests past MAX_READS are unread too.
   let status = null;
+  let statusUnread = false;
   if (typeof fx.repoProperty === "function") {
     try {
       status = await fx.repoProperty(repoFull, "sentry_status");
     } catch {
-      status = null;
+      statusUnread = true;
     }
   }
-  return classify({ found, kit, texts, status: status ?? "unclassified", truncated: Boolean(tree?.truncated) });
+  return classify({ found, kit, texts, status: status ?? "unclassified", statusUnread, truncated: Boolean(tree?.truncated) });
 }

@@ -91,7 +91,7 @@ test("coverageLine: a gap is advisory and says how to exempt; the rest are one s
   assert.equal(coverageLine(null), null);
 });
 
-test("checkCoverage reads the tree, at most MAX_READS manifests by blob, and the property; a failed property read is unclassified", async () => {
+test("checkCoverage reads the tree, at most MAX_READS manifests by blob, and the property", async () => {
   const calls = [];
   const blobs = new Map([["b1", pkg({ hono: "4" })], ["b2", "[project]"]]);
   const fx = {
@@ -108,6 +108,21 @@ test("checkCoverage reads the tree, at most MAX_READS manifests by blob, and the
   assert.equal(c.state, "unchecked", "manifests past the limit went unread: not checked, never missing");
   const exempt = await checkCoverage({ ...fx, async repoProperty() { return "exempt"; } }, "TanksterAI/x", "a".repeat(40));
   assert.equal(exempt.state, "exempt");
+});
+
+test("a failed sentry_status read is never reported as a gap: it may be exempt, so not checked; a covered repository stays covered", async () => {
+  const fx = (pkgDeps, prop) => ({
+    async tree() { return { tree: [{ path: "wrangler.toml", type: "blob", sha: "w" }, { path: "package.json", type: "blob", sha: "p" }] }; },
+    async blob() { const t = pkg(pkgDeps); return { bytes: new TextEncoder().encode(t), size: t.length }; },
+    async repoProperty() { return prop(); },
+  });
+  const failed = await checkCoverage(fx({ hono: "4" }, () => { throw new Error("502"); }), "TanksterAI/x", "a".repeat(40));
+  assert.equal(failed.state, "unchecked", "the property may say exempt: not a gap");
+  assert.equal(coverageLine(failed), "Sentry coverage: not checked (the org property `sentry_status` could not be read).");
+  const unset = await checkCoverage(fx({ hono: "4" }, () => null), "TanksterAI/x", "a".repeat(40));
+  assert.equal(unset.state, "missing", "an unset property is a real gap");
+  const covered = await checkCoverage(fx({ hono: "4", "@sentry/cloudflare": "9" }, () => { throw new Error("502"); }), "TanksterAI/x", "a".repeat(40));
+  assert.equal(covered.state, "covered", "the property only matters to a gap");
 });
 
 test("checkCoverage: a tree with no file list, a cut tree, a manifest too large or failing to read: all not checked", async () => {
