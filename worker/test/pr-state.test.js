@@ -2324,3 +2324,44 @@ test("peek: a job a runner claimed recently is busy although it was created over
   await obj.ctx.storage.put("job:lost", { id: "lost", createdAt: now - 3 * 3600_000, claimedAt: now - 3 * 3600_000 });
   assert.equal((await obj.peek()).busy, false, "a claim from hours ago is a lost runner");
 });
+
+test("at merge, its posted findings are counted from their threads into one KV record; closed unmerged, none", async () => {
+  const S = "anthropic:claude-sonnet-5-5", H = "anthropic:claude-haiku-5-5";
+  const kv = new Map();
+  const LEDGER = { async get(k) { return kv.get(k) ?? null; }, async put(k, v) { kv.set(k, v); } };
+  const build = () => {
+    const storage = memoryStorage();
+    const fx = fakeEffects({ writers: ["rishitank"] });
+    fx.ownThreads = async () => [
+      { id: "t1", findingId: "aaaaaaaa", body: "**Minor**\n<sub>x</sub>\n\n✅ Addressed in commit 1234567", resolved: true, resolvedBy: "tankster-ai-review" },
+      { id: "t2", findingId: "bbbbbbbb", body: "**Minor**", resolved: false },
+    ];
+    const obj = new PrState(doCtx(storage), { ...RUNNER, LEDGER }, { now: () => NOW, effects: fx });
+    return { obj, storage };
+  };
+  const m = build();
+  await m.storage.put("key", { repo: repo.full, pr: 39 });
+  await m.storage.put("posted:aaaaaaaa", { d: S, v: [H], s: "minor" });
+  await m.storage.put("posted:bbbbbbbb", { d: S, v: [H], s: "minor" });
+  await m.obj.onEvent({ delivery: "m1", ev: { kind: "closed", repo, pr: 39, merged: true } });
+  assert.equal((await m.storage.list({ prefix: "posted:" })).size, 0, "cleared at once");
+  await drain(m.obj);
+  const doc = JSON.parse(kv.get("resolution:v1"));
+  assert.equal(doc.prs, 1);
+  assert.deepEqual(doc.buckets[`${S}|${H}|minor`], { posted: 2, fixed: 1, byPerson: 0, open: 1, unknown: 0 });
+  // A second merged PR adds to the same record.
+  const n = build();
+  await n.storage.put("key", { repo: repo.full, pr: 40 });
+  await n.storage.put("posted:aaaaaaaa", { d: S, v: [H], s: "minor" });
+  await n.obj.onEvent({ delivery: "m2", ev: { kind: "closed", repo, pr: 40, merged: true } });
+  await drain(n.obj);
+  assert.equal(JSON.parse(kv.get("resolution:v1")).buckets[`${S}|${H}|minor`].posted, 3);
+  // Closed without merging: dropped, not counted.
+  const c = build();
+  await c.storage.put("key", { repo: repo.full, pr: 41 });
+  await c.storage.put("posted:bbbbbbbb", { d: S, v: [H], s: "minor" });
+  await c.obj.onEvent({ delivery: "c1", ev: { kind: "closed", repo, pr: 41, merged: false } });
+  await drain(c.obj);
+  assert.equal((await c.storage.list({ prefix: "posted:" })).size, 0);
+  assert.equal(JSON.parse(kv.get("resolution:v1")).prs, 2);
+});

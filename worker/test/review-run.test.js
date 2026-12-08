@@ -1,3 +1,4 @@
+import { findingIdOf } from "../src/addressed.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { acceptThreads, leaveOpen, movedTo, DRAFT_PARALLEL, STALLS_AT_ONCE, STALLS_PER_TRY, STEP_SUBREQUESTS, stallBackoffMs, dropRun, summaryText, activeRun, keepOpenFindings, listOpenFindings, mergeResults, rotatedChain, startRun, stepRun } from "../src/review-run.js";
@@ -2238,4 +2239,18 @@ test("a quota wait after a stall is neutral again, with the quota wording", asyn
     if (last?.description?.startsWith("Review delayed: waiting for a model provider")) { assert.equal(last.state, "success"); return; }
   }
   assert.fail("the quota wait never wrote the neutral status: " + JSON.stringify(github.statuses.slice(-4)));
+});
+
+test("a posted inline finding is kept with its drafter, verifiers and severity, for the count at merge", async () => {
+  const s = setup();
+  await runAll(s);
+  const { comments } = s.github.posted[0];
+  assert.equal(comments.length, 1);
+  const kept = await s.storage.list({ prefix: "posted:" });
+  assert.equal(kept.size, 1);
+  const [[key, meta]] = [...kept];
+  assert.equal(key, `posted:${findingIdOf(comments[0].body)}`);
+  assert.equal(meta.d, "gemini:gemini-3.5-flash-lite");
+  assert.ok(meta.v.length >= 1 && meta.v.every((x) => /^[a-z]+:/.test(x)), JSON.stringify(meta));
+  assert.equal(meta.s, "minor");
 });
