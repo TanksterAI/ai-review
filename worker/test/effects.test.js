@@ -652,3 +652,30 @@ test("the canonical kit's blob id comes from its folder's listing on the default
   assert.equal(await createEffects({}, { app: fakeApp(() => ({ type: "file", sha: "f".repeat(40) })) }).defaultBranchFileSha("TanksterAI/mcp-workers", "shared/observability.ts"), null);
   await assert.rejects(createEffects({}, { app: fakeApp(() => err(500)) }).defaultBranchFileSha("TanksterAI/mcp-workers", "shared/a.ts"));
 });
+
+test("ciState: the line annotations of up to two failing checks are read, ten each; a failed read leaves them out", async () => {
+  const sha = "a".repeat(40);
+  const runs = [
+    { id: 10, name: "docs", status: "completed", conclusion: "success", output: { title: "", summary: "" } },
+    { id: 11, name: "lint", status: "completed", conclusion: "failure", output: { title: "2 errors", summary: "" } },
+    { id: 12, name: "test", status: "completed", conclusion: "failure", output: { title: "T", summary: "" } },
+    { id: 13, name: "types", status: "completed", conclusion: "timed_out", output: { title: "", summary: "" } },
+    { id: 14, name: "build", status: "completed", conclusion: "success", output: { title: "", summary: "" } },
+  ];
+  const app = fakeApp((m, path) => {
+    if (path.endsWith("/check-runs/11/annotations?per_page=10")) return [{ path: "src/a.js", start_line: 7, end_line: 7, annotation_level: "failure", title: "no-undef", message: "'x' is not defined" }];
+    if (path.endsWith("/check-runs/12/annotations?per_page=10")) return err(500);
+    if (path.includes("/check-runs")) return { check_runs: runs };
+    if (path.includes("/status")) return { statuses: [] };
+    if (path.includes("/actions/runs")) return { workflow_runs: [] };
+    return {};
+  });
+  const ci = await createEffects({}, { app }).ciState("TanksterAI/x", sha);
+  assert.deepEqual(ci.annotations, [{ check: "lint", path: "src/a.js", line: 7, level: "failure", message: "no-undef: 'x' is not defined" }]);
+  // Two failing checks at most, and never a passing one.
+  const asked = app.log.calls.filter((c) => c.path.includes("/annotations")).map((c) => c.path);
+  assert.deepEqual(asked, ["/repos/TanksterAI/x/check-runs/11/annotations?per_page=10", "/repos/TanksterAI/x/check-runs/12/annotations?per_page=10"]);
+  // The checks themselves keep their shape (no id, no annotations).
+  assert.deepEqual(Object.keys(ci.checks[0]), ["name", "status", "conclusion", "title", "summary"]);
+  assert.deepEqual(ci.missing, []);
+});

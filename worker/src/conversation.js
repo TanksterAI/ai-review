@@ -159,6 +159,8 @@ export function buildContext({ conv = null, ci = null, lessons = [], ourLogin })
 }
 
 // This App's own status is the review being run now: not news to itself.
+// A failing check's annotations shown, at most.
+const MAX_NOTES = 5;
 export function summariseCi(ci, ourLogin) {
   if (!ci) return null;
   const ours = (name) => /tankster ai review/i.test(String(name ?? "")) || bare(name) === bare(ourLogin);
@@ -167,7 +169,9 @@ export function summariseCi(ci, ourLogin) {
   for (const c of ci.checks ?? []) {
     if (ours(c.name)) continue;
     const state = c.status && c.status !== "completed" ? "pending" : failed(c.conclusion) ? "failing" : c.conclusion === "success" ? "passing" : "other";
-    items.push({ kind: "check", name: String(c.name ?? "").slice(0, 80), state, detail: state === "failing" ? snippet([c.title, c.summary].filter(Boolean).join(": "), 200) : "" });
+    // A failing check's own line annotations, where it says the problem is.
+    const notes = state === "failing" ? (ci.annotations ?? []).filter((a) => a?.check === c.name).slice(0, MAX_NOTES).map((a) => ({ path: snippet(a.path, 160), line: Number.isInteger(a.line) ? a.line : null, level: snippet(a.level, 20), message: snippet(a.message, 200) })) : [];
+    items.push({ kind: "check", name: String(c.name ?? "").slice(0, 80), state, detail: state === "failing" ? snippet([c.title, c.summary].filter(Boolean).join(": "), 200) : "", ...(notes.length ? { notes } : {}) });
   }
   for (const s of ci.statuses ?? []) {
     if (ours(s.context)) continue;
@@ -211,7 +215,10 @@ export function renderContext(built, { tag, max = DEFAULT_CONTEXT_CHARS }) {
     stats.pending = ci.pending;
     stats.passing = ci.passing;
     checks.push(`${ci.passing} passing, ${ci.failing} failing, ${ci.pending} still running${ci.other ? `, ${ci.other} other` : ""}.`);
-    for (const i of ci.items) checks.push(line(`- ${i.state}: ${i.kind} ${i.name}${i.detail ? ` (${i.detail})` : ""}`));
+    for (const i of ci.items) {
+      checks.push(line(`- ${i.state}: ${i.kind} ${i.name}${i.detail ? ` (${i.detail})` : ""}`));
+      for (const n of i.notes ?? []) checks.push(line(`  - ${n.path}${n.line ? `:${n.line}` : ""} ${n.level}: ${n.message}`));
+    }
   }
   const checksText = checks.length ? fence("CHECKS AND WORKFLOWS ON THE LATEST COMMIT", tag, checks.join("\n")) : "";
 
