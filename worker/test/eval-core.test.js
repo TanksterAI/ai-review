@@ -317,3 +317,18 @@ test("planning: a candidate's case scored false with no record of what was false
   const fresh = new Map([...cells, ["cand|c2", { at: now - 1000, rev: "r2", fp: 1 }]]);
   assert.deepEqual(planNight({ pairs, caseRevs, cells: fresh, now, maxPairs: 2, maxCells: 40, includePaid: true }).filter((x) => x.pair === "cand"), []);
 });
+
+test("planning: an unread candidate case runs even when another candidate pair, never run, takes the lead", () => {
+  const pairs = [{ id: "cand", paid: true, candidate: true }, { id: "cand2", paid: true, candidate: true }, { id: "p1", paid: false }];
+  const caseRevs = new Map([["c1", "r1"], ["c2", "r2"]]);
+  const now = 100 * 3600_000;
+  const day = 24 * 3600_000;
+  const cells = new Map([["cand|c1", { at: now - day, rev: "r1", fp: 0 }], ["cand|c2", { at: now - day, rev: "r2", fp: 2 }]]);
+  const plan = planNight({ pairs, caseRevs, cells, now, maxPairs: 2, maxCells: 40, includePaid: true });
+  assert.deepEqual(plan[0], { pair: "cand", caseId: "c2" }, "the unread case first");
+  assert.ok(plan.some((x) => x.pair === "cand2"), "the never-run candidate still leads the night");
+  assert.equal(plan.filter((x) => x.pair === "cand").length, 1);
+  // maxCells still bounds it, and an unpaid night runs no paid candidate.
+  assert.equal(planNight({ pairs, caseRevs, cells, now, maxPairs: 2, maxCells: 1, includePaid: true }).length, 1);
+  assert.deepEqual(planNight({ pairs, caseRevs, cells, now, maxPairs: 2, maxCells: 40, includePaid: false }).filter((x) => x.pair.startsWith("cand")), []);
+});

@@ -117,6 +117,10 @@ test("one cell: a trap's context reaches the drafter, and a finding the verifier
   const counted = countSubrequests({ env: s.env, deps: s.deps }, { left: STEP_SUBREQUESTS });
   const r = await runCell({ env: counted.env, cfg: config(s.env), deps: counted.deps, pair, kase, budget: counted.budget });
   assert.equal(r.fp, 1);
+  // What was false is kept, by place, title and why: the trap.
+  assert.equal(r.falseAt?.length, 1);
+  assert.equal(r.falseAt[0].why, "reject");
+  assert.equal(r.falseAt[0].path, kase.reject[0].path);
   assert.equal(r.tp, 0);
   const draft = s.models.calls.find((c) => !c.verify).text;
   assert.match(draft, /requireVerifiedToken/);

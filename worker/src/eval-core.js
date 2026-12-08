@@ -307,7 +307,7 @@ export function planNight({ pairs, caseRevs, cells, now, maxPairs, maxCells, sta
   // (cells from before falseAt was kept) is run once more, when it is no
   // longer fresh: a failed gate has to be readable.
   const unread = (p, id) => { const c = cells.get(`${p.id}|${id}`); return Boolean(c && !c.error && c.rev === caseRevs.get(id) && c.fp > 0 && !c.falseAt && !fresh(p, id)); };
-  const open = ranked.filter((x) => x.p.candidate && (x.have < ids.length || ids.some((id) => unread(x.p, id))));
+  const open = ranked.filter((x) => x.p.candidate && x.have < ids.length);
   // A pair whose only cases left have errored before goes after one with a
   // case never tried: a case that fails every night would otherwise hold the
   // lead for good and the next candidate pair would never start.
@@ -316,6 +316,16 @@ export function planNight({ pairs, caseRevs, cells, now, maxPairs, maxCells, sta
   const rest = ranked.filter((x) => x !== lead && !x.p.candidate).sort((a, b) => a.have - b.have || a.oldest - b.oldest || a.i - b.i);
   const order = [...(lead ? [lead] : []), ...rest].slice(0, maxPairs);
   const queue = [];
+  // Before the night's pairs: any candidate case still unread (1 or 2 cells,
+  // bounded by maxCells and the run's dollar cap like the rest). The one-lead
+  // rule would otherwise give the slot to a candidate pair never run.
+  for (const p of eligible.filter((q) => q.candidate)) {
+    for (const id of ids) {
+      if (!unread(p, id)) continue;
+      if (queue.length >= maxCells) return queue;
+      queue.push({ pair: p.id, caseId: id });
+    }
+  }
   for (const x of order) {
     const { p } = x;
     // A cell with no result (or a revised case) before one that is only stale,
@@ -327,7 +337,7 @@ export function planNight({ pairs, caseRevs, cells, now, maxPairs, maxCells, sta
       const c = cells.get(`${p.id}|${id}`);
       const current = Boolean(c && !c.error && c.rev === caseRevs.get(id));
       return { id, current, at: current ? c.at ?? 0 : 0 };
-    }).filter((d) => !(x === lead && d.current && !unread(p, d.id))).sort((a, b) => Number(a.current) - Number(b.current) || a.at - b.at);
+    }).filter((d) => !(x === lead && d.current)).sort((a, b) => Number(a.current) - Number(b.current) || a.at - b.at);
     for (const { id } of due) {
       if (queue.length >= maxCells) return queue;
       queue.push({ pair: p.id, caseId: id });
