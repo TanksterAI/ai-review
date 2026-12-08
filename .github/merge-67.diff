@@ -1,0 +1,113 @@
+diff --git b/README.md a/README.md
+index 330ba86..b904dac 100644
+--- b/README.md
++++ a/README.md
+@@ -152,7 +152,7 @@ The review used to put the whole diff in one prompt of at most 90,000 characters
+ - **Failures and retries.** The Durable Object performs one side effect per alarm. An item stays stored until its effect succeeds, and is retried up to five times.
+ - **Rate limits.** Replies to people without write access, and `help`, go out at most once an hour per person. Text that is not a command gets no reply.
+ - **What the App needs.** The manifest asks only for what it uses:
+-  - repository permissions: Metadata read, Contents read, Pull requests read and write (reviews, approvals, the summary comment; resolving its threads also needs Contents write, which the App does not have: see "Posting, threads and approval"), Issues read (for `issue_comment` events), Actions read and write (to start `runner.yml`), and Commit statuses read and write (the coverage status);
++  - repository permissions: Metadata read, Contents read and write (GitHub's `resolveReviewThread` needs write: the Worker mints a write token for one repository and uses it for that mutation alone; an installation created before 8 Dec 2026 must accept the change, and until then it logs `resolve_scope_not_granted`, GitHub refuses the resolve, and the thread is left open for a person without holding back approval: see "Posting, threads and approval"), Pull requests read and write (reviews, approvals, resolving its threads, the summary comment), Issues read (for `issue_comment` events), Actions read and write (to start `runner.yml`), and Commit statuses read and write (the coverage status);
+   - events: `pull_request`, `issue_comment`, `pull_request_review_comment`, `pull_request_review_thread` (a thread resolved or reopened by hand decides the approval; added to the existing App on 19 Nov 2026).
+ 
+   Later phases add permissions, and GitHub asks the owner to approve each addition. **Commit statuses** came with full coverage: the App created before it must be given it once (App settings → Permissions & events → Commit statuses: Read and write, then accept the request on the organisation's installation). Until then reviews are still posted, and the Worker logs `status_unavailable` instead of setting the status.
+diff --git b/worker/src/effects.js a/worker/src/effects.js
+index 97ee1e0..c1782c1 100644
+--- b/worker/src/effects.js
++++ a/worker/src/effects.js
+@@ -559,7 +559,18 @@ export function createEffects(env, deps = {}) {
+     async resolveThread(repoFull, threadId) {
+       const name = nameOf(repoFull);
+       if (!/^[A-Za-z0-9_-]{1,100}$/.test(String(threadId))) throw new Error("not a thread id");
+-      const token = await app.installationToken([name], THREAD_SCOPE);
++      let token;
++      try {
++        token = await app.installationToken([name], RESOLVE_SCOPE);
++      } catch (e) {
++        // Only GitHub refusing the permission (422, or 403) means the
++        // installation lacks contents:write: say so, and try with the thread
++        // scope (GitHub then refuses, which the caller handles as final). An
++        // outage or a timeout is thrown as it is, so the caller retries it.
++        if (e?.status !== 422 && e?.status !== 403) throw e;
++        log({ ev: "resolve_scope_not_granted", repo: repoFull, status: e.status });
++        token = await app.installationToken([name], THREAD_SCOPE);
++      }
+       let data;
+       try {
+         data = await graphql(token, RESOLVE_MUTATION, { id: threadId });
+diff --git b/worker/src/pr-state.js a/worker/src/pr-state.js
+index 60f7aa5..18dac02 100644
+--- b/worker/src/pr-state.js
++++ a/worker/src/pr-state.js
+@@ -11,7 +11,7 @@ import { createMemory } from "./memory.js";
+ import { codeSpan } from "./review.js";
+ import { DEFAULT_SLUG, mentionOf } from "./webhook.js";
+ import { appConfig } from "./setup.js";
+-import { MARKER, createEffects, isRefusal } from "./effects.js";
++import { MARKER, UNKNOWN_RESOLVER, createEffects, isRefusal } from "./effects.js";
+ import { config } from "./config.js";
+ import { report } from "./report.js";
+ import { capacity, draftChain } from "./providers.js";
+diff --git b/worker/src/review-run.js a/worker/src/review-run.js
+index bb4d652..6b94dc7 100644
+--- b/worker/src/review-run.js
++++ a/worker/src/review-run.js
+@@ -1388,6 +1388,9 @@ async function stageThreads(ctx, run, save) {
+       }
+     }
+     if (judged.length) ctx.deps.log?.({ ev: "threads_judged", repository: run.repo.full, pr: run.pr, threads: judged });
++    // The PR's files, for findings outside them: kept apart from the threads
++    // state (rewritten each step), only while one waits on its comparison.
++    if (prFiles && items.some((x) => x.outside)) await ctx.storage.put(prFilesKey(run.id), [...prFiles]);
+     th = { items, open: earlier + inBody.length, resolved: 0, unchecked: null, peers, gone: 0, ...(leftForPerson ? { refused: leftForPerson } : {}) };
+     if (!items.length) return done(th);
+     return again(th);
+diff --git b/worker/test/effects.test.js a/worker/test/effects.test.js
+index 243a7b5..85db798 100644
+--- b/worker/test/effects.test.js
++++ a/worker/test/effects.test.js
+@@ -610,3 +610,32 @@ test("a GraphQL permission refusal is marked refused (final); other GraphQL erro
+   assert.equal(isRefusal(await fx.ownThreads("TanksterAI/x", 3, "tankster-ai-review").catch((e) => e)), false);
+   assert.equal(isRefusal(undefined), false);
+ });
++
++test("resolveThread mints a contents:write token for that one repository (GitHub needs it to resolve); if the installation lacks it, it falls back and says why", async () => {
++  const app = fakeApp((m, p) => (p === "/graphql" ? { data: { resolveReviewThread: { thread: { isResolved: true } } } } : {}));
++  const logs = [];
++  const fx = createEffects({}, { app, log: (e) => logs.push(e) });
++  assert.equal(await fx.resolveThread("TanksterAI/x", "PRRT_abc"), true);
++  assert.deepEqual(app.log.tokens.at(-1), { repos: ["x"], permissions: { contents: "write", pull_requests: "write" } });
++  // An installation without contents:write: the mint is refused, the read scope is used, and the reason is logged.
++  const lacking = fakeApp((m, p) => (p === "/graphql" ? { errors: [{ message: "Resource not accessible by integration" }] } : {}));
++  lacking.installationToken = async (repos, permissions) => {
++    lacking.log.tokens.push({ repos, permissions });
++    if (permissions.contents === "write") { const e = new Error("GitHub POST /app/installations/1/access_tokens failed: 422"); e.status = 422; throw e; }
++    return "tok";
++  };
++  const fx2 = createEffects({}, { app: lacking, log: (e) => logs.push(e) });
++  await assert.rejects(fx2.resolveThread("TanksterAI/x", "PRRT_abc"), /Resource not accessible/);
++  assert.deepEqual(lacking.log.tokens.map((t) => t.permissions.contents), ["write", "read"]);
++  assert.ok(logs.some((e) => e.ev === "resolve_scope_not_granted"), "the missing permission is logged");
++  // An outage minting the token is not a refusal: it is thrown for the caller to retry.
++  const down = fakeApp(() => ({}));
++  down.installationToken = async (repos, permissions) => { down.log.tokens.push({ repos, permissions }); const e = new Error("GitHub POST /app/installations/1/access_tokens failed: 503"); e.status = 503; throw e; };
++  const logs3 = [];
++  await assert.rejects(createEffects({}, { app: down, log: (e) => logs3.push(e) }).resolveThread("TanksterAI/x", "PRRT_abc"), /503/);
++  assert.deepEqual(down.log.tokens.map((t) => t.permissions.contents), ["write"], "no fallback on an outage");
++  assert.equal(logs3.length, 0, "and nothing logged as not granted");
++  // GitHub answering that the thread is still open is false, not true.
++  const notDone = fakeApp((m, p) => (p === "/graphql" ? { data: { resolveReviewThread: { thread: { isResolved: false } } } } : {}));
++  assert.equal(await createEffects({}, { app: notDone, log: () => {} }).resolveThread("TanksterAI/x", "PRRT_abc"), false);
++});
+diff --git b/worker/test/review-run.test.js a/worker/test/review-run.test.js
+index a5e9bec..f05f07a 100644
+--- b/worker/test/review-run.test.js
++++ a/worker/test/review-run.test.js
+@@ -1,6 +1,6 @@
+ import { test } from "node:test";
+ import assert from "node:assert/strict";
+-import { acceptThreads, leaveOpen, DRAFT_PARALLEL, STALLS_AT_ONCE, STALLS_PER_TRY, STEP_SUBREQUESTS, stallBackoffMs, dropRun, summaryText, activeRun, keepOpenFindings, listOpenFindings, mergeResults, rotatedChain, startRun, stepRun } from "../src/review-run.js";
++import { acceptThreads, leaveOpen, movedTo, DRAFT_PARALLEL, STALLS_AT_ONCE, STALLS_PER_TRY, STEP_SUBREQUESTS, stallBackoffMs, dropRun, summaryText, activeRun, keepOpenFindings, listOpenFindings, mergeResults, rotatedChain, startRun, stepRun } from "../src/review-run.js";
+ import { config } from "../src/config.js";
+ import { parseFindingsBlock } from "../src/review.js";
+ import { askedFindings, memoryKv, memoryStorage, testSleep } from "./helpers.js";

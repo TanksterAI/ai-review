@@ -1,0 +1,52 @@
+# One-off: merges main (a142dbf) into this branch and removes itself. Its
+# conflicts are taken from this branch first (-X ours), then
+# .github/merge-67.diff applies the hand resolution: main's contents:write
+# token for resolveThread (#90) and #79's files key, kept beside this PR's
+# refusal handling. Both trees are checked before anything is pushed.
+name: merge-main-67
+
+on:
+  push:
+    branches: [fix/resolve-refusal-62]
+    paths: [.github/merge-67.diff]
+
+permissions:
+  contents: write
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest # hosted-only: public repository
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: fix/resolve-refusal-62
+          fetch-depth: 0
+      - name: Merge main and apply the resolution
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          cp .github/merge-67.diff "$RUNNER_TEMP/merge-67.diff"
+          git rm -q .github/merge-67.diff .github/workflows/merge-main-67.yml
+          git commit -q -m "chore: remove the one-off merge workflow"
+          git merge --no-commit -X ours a142dbf5ad8e9028ab38dfacf3eca559ade6955b || true
+          test -z "$(git diff --name-only --diff-filter=U)"
+          step=$(git write-tree)
+          echo "after ours-merge: $step"
+          test "$step" = "e23547831f3f7a83de501fe8dc45f357e63bff35"
+          git apply --index "$RUNNER_TEMP/merge-67.diff"
+          final=$(git write-tree)
+          echo "final: $final"
+          test "$final" = "5256feef2c47b36e3e3f296f7f4d7e60c42254d1"
+      - name: Test
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            await exec.exec(process.execPath, ["--test", "--test-concurrency=1", "worker/test/*.test.js"]);
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+          git commit -q -m "merge main (#77, #79, #81, #82, #84, #88, #90, #35) into fix/resolve-refusal-62" \
+            -m "#90 resolves with a contents:write token; this branch's refusal handling stays as the fallback when an installation has not accepted that permission. Resolved from .github/merge-67.diff by a one-off workflow, now removed."
+          git push origin HEAD:fix/resolve-refusal-62
