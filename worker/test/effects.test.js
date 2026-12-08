@@ -699,6 +699,8 @@ test("ciState: the line annotations of up to two failing checks are read, ten ea
 test("ciState: a timed-out or never-started check is failing too; a refused or odd answer is named once and fails nothing", async () => {
   const sha = "a".repeat(40);
   const runs = [
+    // This App's own failing check is never read: it is not shown.
+    { id: 20, name: "Tankster AI Review", status: "completed", conclusion: "failure", output: {} },
     { id: 21, name: "slow", status: "completed", conclusion: "timed_out", output: {} },
     { id: 22, name: "broken", status: "completed", conclusion: "startup_failure", output: {} },
   ];
@@ -714,6 +716,6 @@ test("ciState: a timed-out or never-started check is failing too; a refused or o
     assert.deepEqual(app.log.calls.filter((c) => c.path.includes("/annotations")).map((c) => c.path), ["/repos/TanksterAI/x/check-runs/21/annotations?per_page=10", "/repos/TanksterAI/x/check-runs/22/annotations?per_page=10"]);
     assert.deepEqual(ci.annotations, []);
     assert.deepEqual(ci.missing, ["annotations"]);
-    assert.equal(ci.checks.length, 2);
+    assert.equal(ci.checks.length, 3);
   }
 });

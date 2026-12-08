@@ -568,7 +568,9 @@ export function createEffects(env, deps = {}) {
       const checks = await read("checks", `${base}/commits/${sha}/check-runs?per_page=100`, (r) => {
         if ((r?.total_count ?? 0) > 100) truncated = true;
         return (r?.check_runs ?? []).map((c, at) => {
-          if (FAILED_CHECK.has(c.conclusion) && Number.isSafeInteger(c.id)) failingIds.push([c.id, c.name, at]);
+          // Not this App's own check: summariseCi never shows it, so it must
+          // not use one of the two annotation reads.
+          if (FAILED_CHECK.has(c.conclusion) && Number.isSafeInteger(c.id) && !OWN_CHECK.test(String(c.name ?? ""))) failingIds.push([c.id, c.name, at]);
           return { name: c.name, status: c.status, conclusion: c.conclusion, title: c.output?.title ?? "", summary: String(c.output?.summary ?? "").slice(0, 400) };
         });
       });
@@ -705,6 +707,8 @@ const RESOLVER_FIELD = (p) => p.length === 6 && p[0] === "repository" && p[1] ==
 const FAILED_CHECK = new Set(["failure", "timed_out", "startup_failure"]);
 const MAX_ANNOTATED_CHECKS = 2;
 const MAX_ANNOTATIONS = 10;
+// This App's own check run, by name (as conversation.js summariseCi tells it).
+const OWN_CHECK = /tankster ai review/i;
 const ANNOTATION_LEVELS = new Set(["failure", "warning", "notice"]);
 
 const THREADS_QUERY = `query($owner: String!, $name: String!, $pr: Int!, $after: String) {
