@@ -145,6 +145,22 @@ export function scoreCell(posted, kase) {
   return out;
 }
 
+/**
+ * The findings scoreCell counts as false (fp), by place and title only, so a
+ * pair that fails the gate can be read: at a `reject` label (a trap), or any
+ * other finding of an exhaustive case. At most five, titles cut to 120.
+ */
+export function falseFindings(posted, kase) {
+  const out = [];
+  for (const f of posted) {
+    if (kase.expect.some((l) => near(f, l))) continue;
+    const why = kase.reject.some((l) => near(f, l)) ? "reject" : kase.exhaustive ? "exhaustive" : null;
+    if (!why) continue;
+    out.push({ path: String(f.path ?? ""), line: Number.isInteger(f.line) ? f.line : null, title: String(f.title ?? "").slice(0, 120), why });
+  }
+  return out.slice(0, 5);
+}
+
 const ratio = (a, b) => (b > 0 ? a / b : null);
 
 /**
@@ -161,11 +177,13 @@ export function standing(cells) {
     sum.cases++;
     for (const k of Object.keys(sum)) if (k !== "cases") sum[k] += c[k] ?? 0;
   }
+  // The false findings behind the precision, with their case (kept in KV, never on /healthz).
+  const falseAt = cells.filter((c) => !c.error).flatMap((c) => (c.falseAt ?? []).map((x) => ({ case: c.caseId, ...x }))).slice(0, 20);
   const judged = sum.tp + sum.fp;
   const precision = ratio(sum.tp, judged);
   const recall = ratio(sum.tp, sum.expected);
   const status = judged < MIN_JUDGED || precision === null ? "insufficient" : precision >= PRECISION_GATE ? "pass" : "fail";
-  return { ...sum, judged, precision, recall, status };
+  return { ...sum, judged, precision, recall, status, ...(falseAt.length ? { falseAt } : {}) };
 }
 
 /** Every pair's standing, from the stored cells: [{pair, drafter, verifier, ...standing}]. */
@@ -285,6 +303,10 @@ export function planNight({ pairs, caseRevs, cells, now, maxPairs, maxCells, sta
   // pair. The one furthest along that still has cases to run, so a pair is
   // finished (and reaches the gate's count) before the next is started; on a
   // tie, list order (the live verifier first). The other slots go as before.
+  // A candidate's result that counted false findings without saying which
+  // (cells from before falseAt was kept) is run once more, when it is no
+  // longer fresh: a failed gate has to be readable.
+  const unread = (p, id) => { const c = cells.get(`${p.id}|${id}`); return Boolean(c && !c.error && c.rev === caseRevs.get(id) && c.fp > 0 && !c.falseAt && !fresh(p, id)); };
   const open = ranked.filter((x) => x.p.candidate && x.have < ids.length);
   // A pair whose only cases left have errored before goes after one with a
   // case never tried: a case that fails every night would otherwise hold the
@@ -294,6 +316,16 @@ export function planNight({ pairs, caseRevs, cells, now, maxPairs, maxCells, sta
   const rest = ranked.filter((x) => x !== lead && !x.p.candidate).sort((a, b) => a.have - b.have || a.oldest - b.oldest || a.i - b.i);
   const order = [...(lead ? [lead] : []), ...rest].slice(0, maxPairs);
   const queue = [];
+  // Before the night's pairs: any candidate case still unread (1 or 2 cells,
+  // bounded by maxCells and the run's dollar cap like the rest). The one-lead
+  // rule would otherwise give the slot to a candidate pair never run.
+  for (const p of eligible.filter((q) => q.candidate)) {
+    for (const id of ids) {
+      if (!unread(p, id)) continue;
+      if (queue.length >= maxCells) return queue;
+      queue.push({ pair: p.id, caseId: id });
+    }
+  }
   for (const x of order) {
     const { p } = x;
     // A cell with no result (or a revised case) before one that is only stale,

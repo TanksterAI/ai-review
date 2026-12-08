@@ -30,7 +30,7 @@ import { buildPrompt, classifyFindings } from "./review.js";
 import { applyVerdicts, verifyFindings } from "./verify.js";
 import { config } from "./config.js";
 import { isKvDailyLimit } from "./kv-limit.js";
-import { buildPairs, caseRev, demotedDrafters, freeEscalation, idOf, isPaidDay, newFailures, planNight, preparedFor, scoreCell, summarise, validateCase } from "./eval-core.js";
+import { buildPairs, caseRev, demotedDrafters, falseFindings, freeEscalation, idOf, isPaidDay, newFailures, planNight, preparedFor, scoreCell, summarise, validateCase } from "./eval-core.js";
 
 // The UTC hour at which the benchmark's cron (53 * * * *) also starts a run: 01:53, just after the
 // free neurons reset. It shares that cron because Workers Free allows 5 Cron Triggers an account.
@@ -175,7 +175,8 @@ export async function runCell({ env, cfg, deps, pair, kase, budget }) {
     const { shown } = applyVerdicts(grounded.classified, grounded.dropped, v.verdicts);
     posted = [...shown.inline, ...shown.general];
   }
-  return { ...scoreCell(posted, kase), neurons, usd };
+  const falseAt = falseFindings(posted, kase);
+  return { ...scoreCell(posted, kase), ...(falseAt.length ? { falseAt } : {}), neurons, usd };
 }
 
 // --- the Durable Object --------------------------------------------------------

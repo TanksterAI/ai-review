@@ -270,3 +270,65 @@ test("Sunday, UTC, is the paid day", () => {
   assert.equal(isPaidDay(Date.UTC(2026, 10, 23, 1)), false);
   assert.equal(isPaidDay(Date.UTC(2026, 10, 28, 23, 59)), false);
 });
+
+test("falseFindings: the findings scored as false are kept by place and title, so a failed gate can be read", async () => {
+  const { falseFindings } = await import("../src/eval-core.js");
+  const c = { id: "k", exhaustive: true, expect: [{ path: "a.js", line: 2 }], reject: [{ path: "a.js", line: 30 }] };
+  const f = (path, line, title) => ({ path, line, title, body: "long body not kept", suggestion: { code: "x" } });
+  const out = falseFindings([f("a.js", 2, "real"), f("a.js", 30, "the trap"), f("b.js", 7, "extra in an exhaustive case")], c);
+  assert.deepEqual(out, [{ path: "a.js", line: 30, title: "the trap", why: "reject" }, { path: "b.js", line: 7, title: "extra in an exhaustive case", why: "exhaustive" }]);
+  // Counted exactly as scoreCell counts fp.
+  assert.equal(out.length, scoreCell([f("a.js", 2, "real"), f("a.js", 30, "t"), f("b.js", 7, "e")], c).fp);
+  // Not exhaustive: an extra finding is unjudged, not false.
+  assert.deepEqual(falseFindings([f("b.js", 7, "x")], { ...c, exhaustive: false }), []);
+  // Titles are cut, and at most five are kept.
+  assert.equal(falseFindings([f("b.js", 7, "t".repeat(500))], c)[0].title.length, 120);
+  assert.equal(falseFindings(Array.from({ length: 9 }, (_, i) => f("b.js", 50 + 10 * i, "x")), c).length, 5);
+});
+
+test("standing gathers each pair's false findings with their case; /healthz never shows them", async () => {
+  const cells = [
+    { caseId: "k1", tp: 3, fp: 1, expected: 3, falseAt: [{ path: "a.js", line: 4, title: "t", why: "exhaustive" }] },
+    { caseId: "k2", tp: 2, fp: 0, expected: 2 },
+    { caseId: "k3", error: "busy", falseAt: [{ path: "z.js", line: 1, title: "stale", why: "reject" }] },
+  ];
+  const s = standing(cells);
+  assert.deepEqual(s.falseAt, [{ case: "k1", path: "a.js", line: 4, title: "t", why: "exhaustive" }]);
+  const { evalHealth } = await import("../src/eval-run.js");
+  const kv = { async get() { return JSON.stringify({ at: 1, gate: 0.95, minJudged: 20, cases: 2, pairs: [{ pair: "a>b", status: "fail", precision: 0.9, recall: 1, judged: 23, falseAt: s.falseAt }] }); } };
+  const h = await evalHealth(kv);
+  assert.ok(!JSON.stringify(h).includes("a.js") && !JSON.stringify(h).includes("falseAt"));
+});
+
+test("planning: a candidate's case scored false with no record of what was false runs once more, and only that case", () => {
+  const pairs = [{ id: "cand", paid: true, candidate: true }, { id: "p1", paid: false }];
+  const caseRevs = new Map([["c1", "r1"], ["c2", "r2"], ["c3", "r3"]]);
+  const now = 100 * 3600_000;
+  const day = 24 * 3600_000;
+  // Finished, stale: c2 had a false finding before falseAt was recorded.
+  const cells = new Map([["cand|c1", { at: now - day, rev: "r1", fp: 0 }], ["cand|c2", { at: now - day, rev: "r2", fp: 1 }], ["cand|c3", { at: now - day, rev: "r3", fp: 0 }]]);
+  const plan = planNight({ pairs, caseRevs, cells, now, maxPairs: 2, maxCells: 40, includePaid: true });
+  assert.deepEqual(plan.filter((x) => x.pair === "cand").map((x) => x.caseId), ["c2"]);
+  assert.equal(plan[0].pair, "cand", "it leads, as the candidate does");
+  // Once its false findings are recorded, the finished candidate takes no slot.
+  const read = new Map([...cells, ["cand|c2", { at: now - day, rev: "r2", fp: 1, falseAt: [{ path: "a.js", line: 1, title: "t", why: "exhaustive" }] }]]);
+  assert.deepEqual(planNight({ pairs, caseRevs, cells: read, now, maxPairs: 2, maxCells: 40, includePaid: true }).filter((x) => x.pair === "cand"), []);
+  // A fresh result is not run again the same night, readable or not.
+  const fresh = new Map([...cells, ["cand|c2", { at: now - 1000, rev: "r2", fp: 1 }]]);
+  assert.deepEqual(planNight({ pairs, caseRevs, cells: fresh, now, maxPairs: 2, maxCells: 40, includePaid: true }).filter((x) => x.pair === "cand"), []);
+});
+
+test("planning: an unread candidate case runs even when another candidate pair, never run, takes the lead", () => {
+  const pairs = [{ id: "cand", paid: true, candidate: true }, { id: "cand2", paid: true, candidate: true }, { id: "p1", paid: false }];
+  const caseRevs = new Map([["c1", "r1"], ["c2", "r2"]]);
+  const now = 100 * 3600_000;
+  const day = 24 * 3600_000;
+  const cells = new Map([["cand|c1", { at: now - day, rev: "r1", fp: 0 }], ["cand|c2", { at: now - day, rev: "r2", fp: 2 }]]);
+  const plan = planNight({ pairs, caseRevs, cells, now, maxPairs: 2, maxCells: 40, includePaid: true });
+  assert.deepEqual(plan[0], { pair: "cand", caseId: "c2" }, "the unread case first");
+  assert.ok(plan.some((x) => x.pair === "cand2"), "the never-run candidate still leads the night");
+  assert.equal(plan.filter((x) => x.pair === "cand").length, 1);
+  // maxCells still bounds it, and an unpaid night runs no paid candidate.
+  assert.equal(planNight({ pairs, caseRevs, cells, now, maxPairs: 2, maxCells: 1, includePaid: true }).length, 1);
+  assert.deepEqual(planNight({ pairs, caseRevs, cells, now, maxPairs: 2, maxCells: 40, includePaid: false }).filter((x) => x.pair.startsWith("cand")), []);
+});
