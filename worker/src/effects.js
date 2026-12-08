@@ -29,6 +29,11 @@ const STATUS_SCOPE = { statuses: "write" };
 // Reading threads through GraphQL names each comment's commit: Commit
 // objects need contents:read as well.
 const THREAD_SCOPE = { contents: "read", pull_requests: "write" };
+// GitHub's resolveReviewThread needs contents:write. A token with it is minted
+// for the one repository, used for that mutation alone and never handed to a
+// model (Rishi, 14 Nov: the installation holds contents:write for the
+// Worker's own deterministic actions; 8 Dec: resolve with it).
+const RESOLVE_SCOPE = { contents: "write", pull_requests: "write" };
 // The review's context reads (the file list, a file's text, a code search) are optional, so each has a deadline: one that gets no answer is skipped (review-run.js), and never holds the review's step open.
 export const READ_TIMEOUT_MS = 30_000;
 // Reading the pull request's conversation and the checks on its head: the
@@ -68,6 +73,7 @@ export function createEffects(env, deps = {}) {
   // Its own count of requests: the client (and its tokens) are shared by the
   // isolate, the 50 an invocation are not.
   if (typeof app.scope === "function") app = app.scope();
+  const log = deps.log ?? ((e) => console.log(JSON.stringify({ svc: "ai-review", ...e })));
 
   async function hasLevel(repoFull, login, levels) {
     if (!/^[A-Za-z0-9-]{1,39}$/.test(String(login))) return false;
@@ -278,6 +284,15 @@ export function createEffects(env, deps = {}) {
       return Array.isArray(out?.items) ? out.items : [];
     },
 
+    // A repository custom property's value (an org property such as
+    // sentry_status), or null when it is unset. Needs only metadata:read.
+    async repoProperty(repoFull, property) {
+      const name = nameOf(repoFull);
+      const out = await app.call("GET", `/repos/${ORG}/${name}/properties/values`, { token: await app.installationToken([name], READ_SCOPE), timeoutMs: READ_TIMEOUT_MS });
+      const hit = Array.isArray(out) ? out.find((p) => p?.property_name === property) : null;
+      return typeof hit?.value === "string" ? hit.value : null;
+    },
+
     // A text file on the repository's default branch (at most 1 MB, as the
     // contents API sends it), or null when it is not there or not a file.
     async file(repoFull, path) {
@@ -446,7 +461,9 @@ export function createEffects(env, deps = {}) {
             // are past 2^31 now, where the old Int databaseId fails.
             commentId: commentIdOf(c.fullDatabaseId ?? c.databaseId), body: String(c.body ?? ""), diffHunk: String(c.diffHunk ?? ""),
             originalCommit: c.originalCommit?.oid ?? null, findingId: findingIdOf(c.body),
-            resolvedBy: t.resolvedBy?.login ?? (unreadable.has(i) && t.isResolved ? UNKNOWN_RESOLVER : null),
+            // Resolved with no resolver to read (a deleted account, one GitHub
+            // won't show, or the field refused): unknown, never taken as a writer.
+            resolvedBy: t.resolvedBy?.login ?? (t.isResolved ? UNKNOWN_RESOLVER : null),
             // Has this App already answered in the thread (so a person may have reopened it)?
             repliedByUs: (t.tail?.nodes ?? []).some((n) => String(n?.body ?? "").includes(MARKER)),
           });
@@ -496,7 +513,7 @@ export function createEffects(env, deps = {}) {
             threads.push({
               id: t.id, resolved: Boolean(t.isResolved), outdated: Boolean(t.isOutdated), path: t.path ?? null,
               line: Number.isInteger(t.line) ? t.line : null, originalLine: Number.isInteger(t.originalLine) ? t.originalLine : null,
-              resolvedBy: t.resolvedBy?.login ?? null,
+              resolvedBy: t.resolvedBy?.login ?? (t.isResolved ? UNKNOWN_RESOLVER : null),
               comments: said.map((c) => ({ login: String(c?.author?.login ?? ""), type: c?.author?.__typename === "Bot" ? "Bot" : "User", association: c?.authorAssociation ?? null, body: String(c?.body ?? ""), at: c?.createdAt ?? null })),
             });
           }
@@ -542,7 +559,18 @@ export function createEffects(env, deps = {}) {
     async resolveThread(repoFull, threadId) {
       const name = nameOf(repoFull);
       if (!/^[A-Za-z0-9_-]{1,100}$/.test(String(threadId))) throw new Error("not a thread id");
-      const token = await app.installationToken([name], THREAD_SCOPE);
+      let token;
+      try {
+        token = await app.installationToken([name], RESOLVE_SCOPE);
+      } catch (e) {
+        // Only GitHub refusing the permission (422, or 403) means the
+        // installation lacks contents:write: say so, and try with the thread
+        // scope (GitHub then refuses, which the caller handles as final). An
+        // outage or a timeout is thrown as it is, so the caller retries it.
+        if (e?.status !== 422 && e?.status !== 403) throw e;
+        log({ ev: "resolve_scope_not_granted", repo: repoFull, status: e.status });
+        token = await app.installationToken([name], THREAD_SCOPE);
+      }
       let data;
       try {
         data = await graphql(token, RESOLVE_MUTATION, { id: threadId });

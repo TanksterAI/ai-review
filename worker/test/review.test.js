@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  annotatePatch, prepareFiles, SKIP, buildPrompt, extractText, parseAnswer, sanitize, classifyFindings, renderReview, MARKER, MAX_FINDINGS, ZWSP, codeSpan,
+  annotatePatch, prepareFiles, SKIP, buildPrompt, REFUTE_INSTRUCTIONS, extractText, parseAnswer, sanitize, classifyFindings, renderReview, MARKER, MAX_FINDINGS, ZWSP, codeSpan,
   findingId, findingsBlock, parseFindingsBlock, MAX_SUGGESTION_LINES, MAX_SUGGESTION_CHARS, MAX_PROMPT_CHARS, MAX_BLOCK_CHARS, MAX_BODY_CHARS, titleLine,
 } from "../src/review.js";
 import { PATCH, responsesResult } from "./helpers.js";
@@ -554,6 +554,22 @@ test("empty, placeholder and CRLF suggestions are refused; ids stay unique and s
   const cjk = classifyFindings({ findings: [{ path: "src/a.js", line: 3, title: "!!!", body: "body one" }, { path: "src/a.js", line: 2, title: "???", body: "body two" }] }, p.commentable, p.lineText).inline;
   assert.equal(cjk.find((f) => f.title === "!!!").id, findingId("src/a.js", "bug", "body one"));
   assert.notEqual(cjk[0].id, cjk[1].id);
+});
+
+test("the refutation pass is off unless asked for: off, the prompt is the same; on, it adds only its own lines", () => {
+  const p = shown();
+  const base = { repository: "TanksterAI/x", title: "t", body: "b", prepared: p, tag: "T" };
+  const plain = buildPrompt(base);
+  assert.deepEqual(buildPrompt({ ...base, refute: false }), plain);
+  assert.doesNotMatch(plain.instructions, /try to defeat it/);
+  const on = buildPrompt({ ...base, refute: true });
+  assert.equal(on.input, plain.input, "the data is unchanged");
+  assert.match(on.instructions, /try to defeat it/);
+  assert.match(on.instructions, /a baseline that errored/);
+  // Exactly its lines added, nothing else moved.
+  const added = on.instructions.split("\n").filter((l) => !plain.instructions.split("\n").includes(l));
+  assert.deepEqual(added, REFUTE_INSTRUCTIONS);
+  assert.equal(on.instructions.length, plain.instructions.length + REFUTE_INSTRUCTIONS.join("\n").length + 1);
 });
 
 test("the prompt asks for types, severities, suggestions and agent prompts", () => {

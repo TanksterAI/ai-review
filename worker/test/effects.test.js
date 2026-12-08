@@ -377,8 +377,10 @@ test("ownThreads: the tolerated resolver error is pinned to its own thread, its 
     page([thread({ id: "C", isResolved: true, resolvedBy: null }), thread({ id: "D", isResolved: true, resolvedBy: null }), thread({ id: "E", isResolved: false, resolvedBy: null })], [forbidden(at(1)), forbidden(at(2))]),
   ];
   const list = await createEffects({}, { app: fakeApp(() => pages.shift()) }).ownThreads("TanksterAI/x", 3, "tankster-ai-review");
-  assert.deepEqual(list.map((t) => [t.id, t.resolvedBy]), [["A", "rishitank"], ["B", null], ["C", null], ["D", UNKNOWN_RESOLVER], ["E", null]],
-    "page one's B and page two's C have no error of their own; an open thread (E) has no resolver to doubt");
+  // B and C have no error of their own, but are resolved with no resolver
+  // read (a deleted account, say): unknown too, never a writer (#59). An open
+  // thread (E) has no resolver to doubt.
+  assert.deepEqual(list.map((t) => [t.id, t.resolvedBy]), [["A", "rishitank"], ["B", UNKNOWN_RESOLVER], ["C", UNKNOWN_RESOLVER], ["D", UNKNOWN_RESOLVER], ["E", null]]);
   // A longer or shorter path, or no data at all, is not tolerated.
   for (const [errors, data] of [[[forbidden([...at(0), "login"])], true], [[forbidden(at(0).slice(0, 5))], true], [[forbidden(at(0))], false]]) {
     const body = data ? page([thread({ isResolved: true, resolvedBy: null })], errors) : { data: null, errors };
@@ -454,6 +456,15 @@ test("ownThreads never returns a partial list: past its page limit it fails", as
   assert.equal(app.log.calls.length, 20);
 });
 
+test("repoProperty: the property's value, null when unset; the read has a deadline", async () => {
+  const app = fakeApp(() => [{ property_name: "team", value: "x" }, { property_name: "sentry_status", value: "exempt" }]);
+  const fx = createEffects({}, { app });
+  assert.equal(await fx.repoProperty("TanksterAI/x", "sentry_status"), "exempt");
+  assert.equal(await fx.repoProperty("TanksterAI/x", "missing"), null);
+  assert.equal(app.log.calls[0].path, "/repos/TanksterAI/x/properties/values");
+  assert.equal(app.log.calls[0].timeoutMs, READ_TIMEOUT_MS);
+});
+
 test("the context reads (file list, file text, code search) each have a deadline, and the other reads keep none of their own", async () => {
   const app = fakeApp((m, path) => (path.includes("/git/blobs/") ? { content: btoa("hi\n"), size: 3 } : path.includes("/search/") ? { items: [] } : { tree: [] }));
   const fx = createEffects({}, { app });
@@ -465,6 +476,15 @@ test("the context reads (file list, file text, code search) each have a deadline
   assert.ok(READ_TIMEOUT_MS > 0 && READ_TIMEOUT_MS <= 60_000);
   await fx.pullRequest("TanksterAI/x", 7);
   assert.equal(app.log.calls[3].timeoutMs, undefined);
+});
+
+test("conversation: a thread resolved with no resolver read is resolved by someone unknown; an open one by no one (#59)", async () => {
+  const node = (id, isResolved, resolvedBy) => ({ id, isResolved, isOutdated: false, path: "a.js", line: 1, originalLine: 1, resolvedBy, head: { nodes: [] }, tail: { nodes: [] } });
+  const app = fakeApp((m, path) => (path === "/graphql"
+    ? { data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [node("R1", true, null), node("R2", true, { login: "rishitank" }), node("O1", false, null)] } } } } }
+    : []));
+  const conv = await createEffects({}, { app }).conversation("TanksterAI/x", 3);
+  assert.deepEqual(conv.threads.map((x) => [x.id, x.resolvedBy]), [["R1", UNKNOWN_RESOLVER], ["R2", "rishitank"], ["O1", null]]);
 });
 
 test("conversation: comments, reviews and every thread's replies, as who wrote them; bounded pages", async () => {
@@ -589,4 +609,33 @@ test("a GraphQL permission refusal is marked refused (final); other GraphQL erro
   answer.current = { errors: [{ type: "FORBIDDEN", path: ["repository"], message: "Resource not accessible by integration" }] };
   assert.equal(isRefusal(await fx.ownThreads("TanksterAI/x", 3, "tankster-ai-review").catch((e) => e)), false);
   assert.equal(isRefusal(undefined), false);
+});
+
+test("resolveThread mints a contents:write token for that one repository (GitHub needs it to resolve); if the installation lacks it, it falls back and says why", async () => {
+  const app = fakeApp((m, p) => (p === "/graphql" ? { data: { resolveReviewThread: { thread: { isResolved: true } } } } : {}));
+  const logs = [];
+  const fx = createEffects({}, { app, log: (e) => logs.push(e) });
+  assert.equal(await fx.resolveThread("TanksterAI/x", "PRRT_abc"), true);
+  assert.deepEqual(app.log.tokens.at(-1), { repos: ["x"], permissions: { contents: "write", pull_requests: "write" } });
+  // An installation without contents:write: the mint is refused, the read scope is used, and the reason is logged.
+  const lacking = fakeApp((m, p) => (p === "/graphql" ? { errors: [{ message: "Resource not accessible by integration" }] } : {}));
+  lacking.installationToken = async (repos, permissions) => {
+    lacking.log.tokens.push({ repos, permissions });
+    if (permissions.contents === "write") { const e = new Error("GitHub POST /app/installations/1/access_tokens failed: 422"); e.status = 422; throw e; }
+    return "tok";
+  };
+  const fx2 = createEffects({}, { app: lacking, log: (e) => logs.push(e) });
+  await assert.rejects(fx2.resolveThread("TanksterAI/x", "PRRT_abc"), /Resource not accessible/);
+  assert.deepEqual(lacking.log.tokens.map((t) => t.permissions.contents), ["write", "read"]);
+  assert.ok(logs.some((e) => e.ev === "resolve_scope_not_granted"), "the missing permission is logged");
+  // An outage minting the token is not a refusal: it is thrown for the caller to retry.
+  const down = fakeApp(() => ({}));
+  down.installationToken = async (repos, permissions) => { down.log.tokens.push({ repos, permissions }); const e = new Error("GitHub POST /app/installations/1/access_tokens failed: 503"); e.status = 503; throw e; };
+  const logs3 = [];
+  await assert.rejects(createEffects({}, { app: down, log: (e) => logs3.push(e) }).resolveThread("TanksterAI/x", "PRRT_abc"), /503/);
+  assert.deepEqual(down.log.tokens.map((t) => t.permissions.contents), ["write"], "no fallback on an outage");
+  assert.equal(logs3.length, 0, "and nothing logged as not granted");
+  // GitHub answering that the thread is still open is false, not true.
+  const notDone = fakeApp((m, p) => (p === "/graphql" ? { data: { resolveReviewThread: { thread: { isResolved: false } } } } : {}));
+  assert.equal(await createEffects({}, { app: notDone, log: () => {} }).resolveThread("TanksterAI/x", "PRRT_abc"), false);
 });

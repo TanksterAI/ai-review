@@ -51,17 +51,17 @@ test("initialize carries the instructions an agent follows, and the tools capabi
   assert.match(INSTRUCTIONS, /next_action/);
 });
 
-test("tools/list: three tools, annotated, with the read-only ones marked so", async () => {
+test("tools/list: five tools, annotated, with the read-only ones marked so", async () => {
   const res = await handleMcp(post(rpc("tools/list")), {}, { fetch: github().fetchImpl, ...stub() });
   const tools = (await res.json()).result.tools;
-  assert.deepEqual(tools.map((t) => t.name).sort(), ["get_review_status", "list_review_threads", "request_review"]);
+  assert.deepEqual(tools.map((t) => t.name).sort(), ["get_eval_and_calibration", "get_review_status", "list_review_threads", "request_review", "review_diff"]);
   const by = Object.fromEntries(tools.map((t) => [t.name, t]));
   assert.equal(by.get_review_status.annotations.readOnlyHint, true);
   assert.equal(by.list_review_threads.annotations.readOnlyHint, true);
   assert.equal(by.request_review.annotations.readOnlyHint, false);
   assert.equal(by.request_review.annotations.destructiveHint, false);
-  for (const t of tools) assert.deepEqual(t.inputSchema.required.slice(0, 2), ["repository", "pull_number"]);
-  assert.equal(TOOLS.length, 3);
+  for (const t of tools.filter((x) => x.name !== "review_diff" && x.name !== "get_eval_and_calibration")) assert.deepEqual(t.inputSchema.required.slice(0, 2), ["repository", "pull_number"]);
+  assert.equal(TOOLS.length, 5);
 });
 
 test("get_review_status: the token's own access is checked, then the PR's object answers", async () => {
@@ -128,7 +128,7 @@ test("list_review_threads passes the filter on; unknown tools and methods are JS
   assert.equal(s.asked[0].msg.include_resolved, true);
   const unk = await handleMcp(post(call("nope", {})), {}, { fetch: github().fetchImpl, ...stub() });
   assert.ok((await unk.json()).error);
-  const m = await handleMcp(post(rpc("resources/list")), {}, { fetch: github().fetchImpl, ...stub() });
+  const m = await handleMcp(post(rpc("prompts/list")), {}, { fetch: github().fetchImpl, ...stub() });
   assert.equal((await m.json()).error.code, -32601);
   const n = await handleMcp(post(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })), {}, { fetch: github().fetchImpl, ...stub() });
   assert.equal(n.status, 202);

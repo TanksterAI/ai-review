@@ -18,7 +18,7 @@
 // Run them one at a time.
 //
 //   body: {files: [{filename, status, patch, additions, deletions}], title?, body?,
-//          chain?: "kind:model,kind:model", verify_chain?: "kind:model", escalate_chain?: "kind:model", verify?: false}
+//          chain?: "kind:model,kind:model", verify_chain?: "kind:model", escalate_chain?: "kind:model", verify?: false, refute?: true}
 //   200 {status: "benched", drafted, grounded, verified?, shown, usage}
 
 import { buildPrompt, classifyFindings, prepareFiles } from "./review.js";
@@ -151,7 +151,7 @@ export async function runBench(env, input, deps = {}) {
   if (prepared.included.length === 0) return res(200, { status: "skipped", reason: "no reviewable text changes", omitted: prepared.omitted });
 
   const repository = "TanksterAI/bench";
-  const { instructions, input: modelInput } = buildPrompt({ repository, title: input.title, body: input.body, prepared, tag: randomTag() });
+  const { instructions, input: modelInput } = buildPrompt({ repository, title: input.title, body: input.body, prepared, tag: randomTag(), refute: input.refute === true });
   const chars = instructions.length + modelInput.length;
   const started = now();
   const d = { now, sleep, fetch: fetchImpl, log: () => {}, serial: createSerial(), waitUntil: deps.waitUntil };
@@ -172,6 +172,8 @@ export async function runBench(env, input, deps = {}) {
     drafted: { raw: raw.length, kept_after_grounding: grounded.classified.inline.length + grounded.classified.general.length, dropped_by_grounding: grounded.dropped.length },
     dropped: grounded.dropped.map((d) => gone("grounding", d.finding, d.reason)),
     usage: { drafting: { usd: drafted.usd, neurons: drafted.neurons } },
+    // What preparation left out or cut, so a caller never reads a partial review as complete.
+    prepared: { omitted: prepared.omitted.map((o) => ({ path: o.path, reason: o.reason })), truncated: [...(prepared.truncated ?? [])] },
   };
   if (input.verify === false || verifyOff(benchEnv)) {
     out.shown = [...grounded.classified.inline, ...grounded.classified.general].map(brief);

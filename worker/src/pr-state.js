@@ -11,7 +11,7 @@ import { createMemory } from "./memory.js";
 import { codeSpan } from "./review.js";
 import { DEFAULT_SLUG, mentionOf } from "./webhook.js";
 import { appConfig } from "./setup.js";
-import { MARKER, createEffects, isRefusal } from "./effects.js";
+import { MARKER, UNKNOWN_RESOLVER, createEffects, isRefusal } from "./effects.js";
 import { config } from "./config.js";
 import { report } from "./report.js";
 import { capacity, draftChain } from "./providers.js";
@@ -1616,7 +1616,9 @@ export class PrState {
         // The reviewer never resolves a reopened thread, and a command that
         // vouched for it accepted it.
         else if (t.resolvedBy === slug && !accepted.has(t.id) && (await reopenMark(this.ctx.storage, t.id)) !== undefined) open.push({ ...t, why: "reopened" });
-        else if (t.resolvedBy && t.resolvedBy !== slug && !accepted.has(t.id)) byOthers.push(t);
+        // A resolved thread with no resolver read is someone unknown's: checked
+        // like any other resolver's, so never taken as a writer's.
+        else if (t.resolvedBy !== slug && !accepted.has(t.id)) byOthers.push(t.resolvedBy ? t : { ...t, resolvedBy: UNKNOWN_RESOLVER });
       }
       // A kept finding that is a nitpick never blocks either. Only text that
       // carries the Worker's own comment header (its id line, as from the 422

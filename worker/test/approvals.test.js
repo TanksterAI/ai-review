@@ -47,7 +47,16 @@ async function drain(obj) {
 }
 const decide = async (m, item = {}) => { await m.obj.outbox({ type: "decide", ...item }); await drain(m.obj); };
 const approvals = (calls) => calls.filter((c) => c[0] === "approve");
-const thread = (id, resolved) => ({ id, resolved, findingId: id });
+// A resolved thread names who resolved it, as GitHub does: here a writer.
+const thread = (id, resolved) => ({ id, resolved, findingId: id, ...(resolved ? { resolvedBy: "rishitank" } : {}) });
+
+test("a thread resolved with no resolver read holds approval back: an unknown resolver is never a writer (#59)", async () => {
+  for (const resolvedBy of [null, undefined]) {
+    const m = await make({ threads: [{ id: "t1", resolved: true, findingId: "t1", resolvedBy }] });
+    await decide(m);
+    assert.equal(approvals(m.calls).length, 0, `resolvedBy ${resolvedBy}: not approved`);
+  }
+});
 
 test("approves when the latest commit was reviewed in full and every one of its threads is resolved", async () => {
   const m = await make({ threads: [thread("t1", true)] });
@@ -1321,6 +1330,7 @@ test("after a reopen dismisses the approval, the head is approved again only onc
   await decide(m);
   assert.equal(approvals(m.calls).length, 0, "still open");
   m.w.threads[0].resolved = true;
+  m.w.threads[0].resolvedBy = "rishitank";
   await decide(m);
   assert.equal(approvals(m.calls).length, 1);
 });
@@ -1904,6 +1914,7 @@ test("the summary comment says why approval is withheld, with links to the open 
   assert.equal(summaries.length, 1);
   // Resolved: approved, and the notice says so.
   m.w.threads[0].resolved = true;
+  m.w.threads[0].resolvedBy = "rishitank";
   await decide(m);
   assert.equal(approvals(m.calls).length, 1);
   assert.match(summaries.at(-1).body, /\*\*Automatic approval\*\*: approved at commit `[0-9a-f]{12}`\./);
@@ -2008,7 +2019,7 @@ test("a lower bound from one snapshot is not carried into the next", async () =>
     if (!bumped) {
       bumped = true;
       await m.storage.put("reopenSeq", ((await m.storage.get("reopenSeq")) ?? 0) + 1);
-      m.w.threads = [{ ...thread("t1", false), commentId: 1001 }, { ...thread("t2", true), commentId: 1002 }];
+      m.w.threads = [{ ...thread("t1", false), commentId: 1001 }, { ...thread("t2", true), resolvedBy: "tankster-ai-review", commentId: 1002 }];
     }
     return rd(...a);
   };
