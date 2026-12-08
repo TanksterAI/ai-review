@@ -123,6 +123,8 @@ export function prepareFiles(files, limits = {}) {
   const maxFileChars = limits.maxFileChars ?? 20_000;
   const included = [];
   const omitted = [];
+  // Files shown to the model only in part (cut to the size budget).
+  const truncatedPaths = [];
   const commentable = new Map();
   const lineText = new Map();
   // Each shown file's own annotated block, for a verifier that checks one
@@ -184,8 +186,9 @@ export function prepareFiles(files, limits = {}) {
     }
     lineText.set(path, content);
     included.push(path);
+    if (truncated) truncatedPaths.push(path);
   }
-  return { text: blocks.join("\n"), chars: used, included, omitted, commentable, lineText, fileText };
+  return { text: blocks.join("\n"), chars: used, included, omitted, truncated: truncatedPaths, commentable, lineText, fileText };
 }
 
 // Untrusted text goes inside tagged fences; anything that looks like a fence

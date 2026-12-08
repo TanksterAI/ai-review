@@ -39,7 +39,7 @@ import { DEFAULT_SLUG, normalise, prKey, verifySignature } from "./webhook.js";
 import { objectOfJob } from "./pr-state.js";
 import { createEffects } from "./effects.js";
 import { handleMcp } from "./mcp.js";
-import { handleBench } from "./bench.js";
+import { handleBench, runBench } from "./bench.js";
 import { appConfig, handleSetupCallback, handleSetupStart } from "./setup.js";
 import { report } from "./report.js";
 import { isKvDailyLimit } from "./kv-limit.js";
@@ -563,7 +563,7 @@ async function route(request, env, ctx) {
   if (url.pathname === "/v1/setup/github-app/callback" && request.method === "GET") return handleSetupCallback(request, env);
   if (url.pathname === "/mcp") {
     const app = await appConfig(env);
-    return handleMcp(request, env, { fetch: (...a) => fetch(...a), slug: app?.slug, ask: (repo, pr, msg) => askPr(env, prKey(repo, pr), msg) });
+    return handleMcp(request, env, { fetch: (...a) => fetch(...a), slug: app?.slug, bench: (input) => runBench(env, input, { waitUntil: (p) => ctx?.waitUntil?.(p) }), ask: (repo, pr, msg) => askPr(env, prKey(repo, pr), msg) });
   }
   if (url.pathname === "/v1/runner/session" && request.method === "POST") return handleRunnerSession(request, env);
   if (url.pathname === "/v1/runner/review" && request.method === "POST") return handleRunnerReview(request, env);
