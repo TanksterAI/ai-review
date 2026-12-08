@@ -44,7 +44,8 @@ function packageDeps(text) {
 
 // What runs, and whether Sentry is in it.
 // texts: path -> text for the manifests read (missing: not read).
-// status: the sentry_status property, or null when it could not be read.
+// status: the sentry_status property ("unclassified" when unset or unread).
+// statusUnread: the property read failed, so a would-be gap is "unchecked".
 export function classify({ found, kit, texts, status, statusUnread = false, truncated = false }) {
   const runtimes = new Set();
   let sdk = false;
