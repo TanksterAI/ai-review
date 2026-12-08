@@ -1,0 +1,53 @@
+diff --git a/worker/src/addressed.js b/worker/src/addressed.js
+index 9114b19..c9ed1ba 100644
+--- a/worker/src/addressed.js
++++ b/worker/src/addressed.js
+@@ -166,7 +166,9 @@ export function addressedNote(body, sha, first = null) {
+   // block is closed first, so the note sits outside it and the next call
+   // finds it at the end and replaces it.
+   const open = fenceOpenAfter(lines);
+-  if (open) return `${text}\n${open.ch.repeat(open.len)}\n\n${note}`;
++  // Closed at the opening fence's indent, so a fence inside a list item is
++  // closed inside that item.
++  if (open) return `${text}\n${open.indent}${open.ch.repeat(open.len)}\n\n${note}`;
+   let end = lines.length;
+   let notes = 0;
+   while (end > 0 && (lines[end - 1].trim() === "" || EARLIER_NOTE.test(lines[end - 1]))) {
+@@ -176,17 +178,17 @@ export function addressedNote(body, sha, first = null) {
+   if (!notes) return `${text}\n\n${note}`;
+   return `${lines.slice(0, end).join("\n")}\n\n${note}`;
+ }
+-// The fenced code block these lines leave open, {ch, len}, or null
++// The fenced code block these lines leave open, {ch, len, indent}, or null
+ // (CommonMark: a fence closes only with the same character, at least as long,
+ // and nothing but spaces or tabs after).
+ function fenceOpenAfter(lines) {
+   let open = null;
+   for (const l of lines) {
+     // [^\n]*, not .*: an info string may hold U+2028 or U+2029.
+-    const m = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/.exec(l);
++    const m = /^( {0,3})(`{3,}|~{3,})([^\n]*)$/.exec(l);
+     if (!m) continue;
+-    const [ch, len, rest] = [m[1][0], m[1].length, m[2]];
+-    if (!open) { if (!(ch === "`" && rest.includes("`"))) open = { ch, len }; }
++    const [indent, ch, len, rest] = [m[1], m[2][0], m[2].length, m[3]];
++    if (!open) { if (!(ch === "`" && rest.includes("`"))) open = { ch, len, indent }; }
+     else if (ch === open.ch && len >= open.len && /^[ \t]*$/.test(rest)) open = null;
+   }
+   return open;
+diff --git a/worker/test/addressed.test.js b/worker/test/addressed.test.js
+index 5f05ae8..550d1aa 100644
+--- a/worker/test/addressed.test.js
++++ b/worker/test/addressed.test.js
+@@ -278,6 +278,11 @@ test("addressedNote replaces its earlier note on a later commit instead of stack
+   for (const [open, fence] of [["Finding\n\n```md\n~~~\n✅ Addressed in commit abc1234", "```"], ["Finding\n\n````md\n```\n✅ Addressed in commit abc1234", "````"], ["Finding\n\n```md\n``` not a close\n✅ Addressed in commit abc1234", "```"]]) {
+     assert.equal(addressedNote(open, "1111111" + "0".repeat(33)), `${open}\n${fence}\n\n✅ Addressed in commit 1111111`, open);
+   }
++  // A fence inside a list item is closed inside the item, at its indent.
++  const listed = "- Example:\n  ```md\n  sample";
++  const inList = addressedNote(listed, "1111111" + "0".repeat(33));
++  assert.equal(inList, `${listed}\n  \`\`\`\n\n✅ Addressed in commit 1111111`);
++  assert.equal(addressedNote(inList, "2222222" + "0".repeat(33)), `${listed}\n  \`\`\`\n\n✅ Addressed in commit 2222222`);
+   // Closed with a longer fence of the same marker: the trailing note is replaced.
+   const closed = "Finding\n\n```md\nx\n````\n\n✅ Addressed in commit abc1234";
+   assert.equal(addressedNote(closed, "1111111" + "0".repeat(33)), "Finding\n\n```md\nx\n````\n\n✅ Addressed in commit 1111111");
