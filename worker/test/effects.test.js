@@ -589,3 +589,32 @@ test("installationTokenAll refuses anything but read permissions", async () => {
   const app = createGithubApp({ appId: 1, privateKeyPem: "x", fetcher: async () => { throw new Error("no network"); } });
   await assert.rejects(app.installationTokenAll({ contents: "write" }), /read-only/);
 });
+
+test("resolveThread mints a contents:write token for that one repository (GitHub needs it to resolve); if the installation lacks it, it falls back and says why", async () => {
+  const app = fakeApp((m, p) => (p === "/graphql" ? { data: { resolveReviewThread: { thread: { isResolved: true } } } } : {}));
+  const logs = [];
+  const fx = createEffects({}, { app, log: (e) => logs.push(e) });
+  assert.equal(await fx.resolveThread("TanksterAI/x", "PRRT_abc"), true);
+  assert.deepEqual(app.log.tokens.at(-1), { repos: ["x"], permissions: { contents: "write", pull_requests: "write" } });
+  // An installation without contents:write: the mint is refused, the read scope is used, and the reason is logged.
+  const lacking = fakeApp((m, p) => (p === "/graphql" ? { errors: [{ message: "Resource not accessible by integration" }] } : {}));
+  lacking.installationToken = async (repos, permissions) => {
+    lacking.log.tokens.push({ repos, permissions });
+    if (permissions.contents === "write") { const e = new Error("GitHub POST /app/installations/1/access_tokens failed: 422"); e.status = 422; throw e; }
+    return "tok";
+  };
+  const fx2 = createEffects({}, { app: lacking, log: (e) => logs.push(e) });
+  await assert.rejects(fx2.resolveThread("TanksterAI/x", "PRRT_abc"), /Resource not accessible/);
+  assert.deepEqual(lacking.log.tokens.map((t) => t.permissions.contents), ["write", "read"]);
+  assert.ok(logs.some((e) => e.ev === "resolve_scope_not_granted"), "the missing permission is logged");
+  // An outage minting the token is not a refusal: it is thrown for the caller to retry.
+  const down = fakeApp(() => ({}));
+  down.installationToken = async (repos, permissions) => { down.log.tokens.push({ repos, permissions }); const e = new Error("GitHub POST /app/installations/1/access_tokens failed: 503"); e.status = 503; throw e; };
+  const logs3 = [];
+  await assert.rejects(createEffects({}, { app: down, log: (e) => logs3.push(e) }).resolveThread("TanksterAI/x", "PRRT_abc"), /503/);
+  assert.deepEqual(down.log.tokens.map((t) => t.permissions.contents), ["write"], "no fallback on an outage");
+  assert.equal(logs3.length, 0, "and nothing logged as not granted");
+  // GitHub answering that the thread is still open is false, not true.
+  const notDone = fakeApp((m, p) => (p === "/graphql" ? { data: { resolveReviewThread: { thread: { isResolved: false } } } } : {}));
+  assert.equal(await createEffects({}, { app: notDone, log: () => {} }).resolveThread("TanksterAI/x", "PRRT_abc"), false);
+});

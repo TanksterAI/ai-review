@@ -29,6 +29,11 @@ const STATUS_SCOPE = { statuses: "write" };
 // Reading threads through GraphQL names each comment's commit: Commit
 // objects need contents:read as well.
 const THREAD_SCOPE = { contents: "read", pull_requests: "write" };
+// GitHub's resolveReviewThread needs contents:write. A token with it is minted
+// for the one repository, used for that mutation alone and never handed to a
+// model (Rishi, 14 Nov: the installation holds contents:write for the
+// Worker's own deterministic actions; 8 Dec: resolve with it).
+const RESOLVE_SCOPE = { contents: "write", pull_requests: "write" };
 // The review's context reads (the file list, a file's text, a code search) are optional, so each has a deadline: one that gets no answer is skipped (review-run.js), and never holds the review's step open.
 export const READ_TIMEOUT_MS = 30_000;
 // Reading the pull request's conversation and the checks on its head: the
@@ -68,6 +73,7 @@ export function createEffects(env, deps = {}) {
   // Its own count of requests: the client (and its tokens) are shared by the
   // isolate, the 50 an invocation are not.
   if (typeof app.scope === "function") app = app.scope();
+  const log = deps.log ?? ((e) => console.log(JSON.stringify({ svc: "ai-review", ...e })));
 
   async function hasLevel(repoFull, login, levels) {
     if (!/^[A-Za-z0-9-]{1,39}$/.test(String(login))) return false;
@@ -548,7 +554,18 @@ export function createEffects(env, deps = {}) {
     async resolveThread(repoFull, threadId) {
       const name = nameOf(repoFull);
       if (!/^[A-Za-z0-9_-]{1,100}$/.test(String(threadId))) throw new Error("not a thread id");
-      const token = await app.installationToken([name], THREAD_SCOPE);
+      let token;
+      try {
+        token = await app.installationToken([name], RESOLVE_SCOPE);
+      } catch (e) {
+        // Only GitHub refusing the permission (422, or 403) means the
+        // installation lacks contents:write: say so, and try with the thread
+        // scope (GitHub then refuses, which the caller handles as final). An
+        // outage or a timeout is thrown as it is, so the caller retries it.
+        if (e?.status !== 422 && e?.status !== 403) throw e;
+        log({ ev: "resolve_scope_not_granted", repo: repoFull, status: e.status });
+        token = await app.installationToken([name], THREAD_SCOPE);
+      }
       const data = await graphql(token, RESOLVE_MUTATION, { id: threadId });
       return data?.resolveReviewThread?.thread?.isResolved === true;
     },

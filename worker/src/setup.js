@@ -41,7 +41,7 @@ export function manifest(origin) {
     // approve each addition.
     default_permissions: {
       metadata: "read",
-      contents: "read",
+      contents: "write",
       pull_requests: "write",
       issues: "read",
       actions: "write",
