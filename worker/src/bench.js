@@ -18,7 +18,8 @@
 // Run them one at a time.
 //
 //   body: {files: [{filename, status, patch, additions, deletions}], title?, body?,
-//          chain?: "kind:model,kind:model", verify_chain?: "kind:model", escalate_chain?: "kind:model", verify?: false, refute?: true}
+//          chain?: "kind:model,kind:model", verify_chain?: "kind:model", escalate_chain?: "kind:model", verify?: false, refute?: true,
+//          unsure?: "show" (a finding the checker could not decide is shown, unverified)}
 //   200 {status: "benched", drafted, grounded, verified?, shown, usage}
 
 import { buildPrompt, classifyFindings, prepareFiles } from "./review.js";
@@ -84,7 +85,7 @@ async function readLimited(request, max) {
   return new TextDecoder().decode(all);
 }
 
-const brief = (f) => ({ path: f.path, line: f.line ?? null, severity: f.severity, title: f.title });
+const brief = (f) => ({ path: f.path, line: f.line ?? null, severity: f.severity, title: f.title, ...(f.unverified ? { unverified: true } : {}) });
 const gone = (stage, f, reason, status) => ({ stage, ...brief(f ?? {}), ...(status ? { status } : {}), ...(f?.verdictCause ? { cause: f.verdictCause } : {}), reason: String(reason ?? "").slice(0, 300) });
 
 export async function handleBench(request, env, deps = {}) {
@@ -188,7 +189,7 @@ export async function runBench(env, input, deps = {}) {
     const unconfirmed = [...grounded.classified.inline, ...grounded.classified.general].map((f) => gone("verification", f, reason || `verification stopped (${verified.outcome.kind})`, "unverified"));
     return res(200, { ...out, verified: { stopped: verified.outcome.kind, reason, calls: verified.calls, partial: true }, usage: { ...out.usage, verification: { usd: verified.usd, neurons: verified.neurons, partial: true } }, shown: [], hidden: unconfirmed });
   }
-  const { shown, hidden } = applyVerdicts(grounded.classified, grounded.dropped, verified.verdicts);
+  const { shown, hidden } = applyVerdicts(grounded.classified, grounded.dropped, verified.verdicts, { showUnsure: input.unsure === "show" });
   out.shown = [...shown.inline, ...shown.general].map(brief);
   // applyVerdicts also lists the grounding drops; those are reported above.
   const refused = hidden.filter((h) => h.status !== "dropped");

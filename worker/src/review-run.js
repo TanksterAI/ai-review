@@ -1109,7 +1109,7 @@ async function stageVerify(ctx, run, save) {
     run.spend.usd += v.usd ?? 0;
     const o = v.outcome;
     if (o.kind === "ok") {
-      const verdictsApplied = applyVerdicts(grounded.classified, grounded.dropped, v.verdicts);
+      const verdictsApplied = applyVerdicts(grounded.classified, grounded.dropped, v.verdicts, { showUnsure: ctx.env.UNSURE_FINDINGS === "show" });
       const hidden = verdictsApplied.hidden;
       // Each shown finding names its drafter, for the resolution count at merge.
       const draftedBy = typeof b.drafter?.id === "string" ? b.drafter.id : undefined;

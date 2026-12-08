@@ -35,6 +35,9 @@ import { SEVERITIES, fence, parseAnswer } from "./review.js";
 
 export { DEFAULT_ESCALATE_CHAIN, DEFAULT_VERIFY_CHAIN, DEFAULT_VERIFY_FALLBACK, VERIFY_MAX_OUTPUT };
 export const VERIFY_MAX_CALLS = 4;
+// The causes under which the checker said it could not decide (CAUSES):
+// shown unverified when UNSURE_FINDINGS=show or a bench request asks for it.
+export const UNSURE_CAUSES = new Set(["unsure", "second-unsure"]);
 export const VERIFY_BUDGET_MS = 150_000;
 // The whole review's limit (drafting and verifying), from when it started.
 export const REVIEW_DEADLINE_MS = 270_000;
@@ -408,13 +411,22 @@ export async function verifyFindings({ classified, prepared, title = "", body = 
  * and carries the Worker's own account of its verdict. dropped: the grounding
  * gate's [{finding, reason}].
  */
-export function applyVerdicts(classified, dropped, verdicts) {
+export function applyVerdicts(classified, dropped, verdicts, { showUnsure = false } = {}) {
   const shown = { inline: [], general: [] };
   const hidden = [];
   for (const group of ["inline", "general"]) {
     for (const f of classified[group]) {
       const v = verdicts.get(f.id) ?? { status: "unconfirmed", by: [], why: "no verdict", cause: "no-verdict" };
       const base = { ...f, status: v.status, verifiedBy: v.by, weak: Boolean(v.weak), reason: v.why, ...(v.cause ? { verdictCause: v.cause } : {}), ...(v.note ? { checkerNote: v.note } : {}) };
+      // showUnsure: a checker that could neither confirm nor refute a finding
+      // (it said so; no verdict in time is not that) does not hide it. It is
+      // shown marked unverified, at the drafter's severity, with no suggestion
+      // and no agent prompt, since nobody passed them. Only a refutation, or a
+      // second model's, hides it then.
+      if (v.status === "unconfirmed" && showUnsure && UNSURE_CAUSES.has(v.cause)) {
+        shown[group].push({ ...base, unverified: true, suggestion: null, prompt: "" });
+        continue;
+      }
       if (v.status !== "confirmed") { hidden.push(base); continue; }
       shown[group].push({
         ...base,

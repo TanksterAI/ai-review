@@ -229,6 +229,35 @@ test("applyVerdicts: confirmed are shown with the Worker's reason; the rest hidd
   ]);
 });
 
+test("applyVerdicts with showUnsure: a finding the checker could neither confirm nor refute is shown, marked unverified; a refutation or no verdict still hides it", () => {
+  const p = prepareFiles([{ filename: "src/a.js", patch: PATCH }]);
+  const titles = ["Unsure", "Second unsure", "Refuted", "Second refuted", "Second missing", "No verdict", "Confirmed"];
+  const c = classifyFindings({ findings: titles.map((title, i) => ({ path: "src/a.js", line: (i % 3) + 1, severity: "minor", title, body: "b", suggestion: "const y = x / 2;", agent_prompt: "p" })) }, p.commentable, p.lineText);
+  const [u, u2, r, r2, m, , ok] = c.inline;
+  const verdicts = new Map([
+    [u.id, { status: "unconfirmed", by: [HAIKU], why: "claude-haiku-5-5 could not confirm it", cause: "unsure", severity: "critical", suggestionOk: true, promptOk: true }],
+    [u2.id, { status: "unconfirmed", by: [HAIKU, SONNET], why: "claude-haiku-5-5 confirmed it; claude-sonnet-5-5 could not", cause: "second-unsure", severity: "major", suggestionOk: true, promptOk: true }],
+    [r.id, { status: "refuted", by: [HAIKU], why: "refuted by claude-haiku-5-5", cause: "refuted" }],
+    [r2.id, { status: "unconfirmed", by: [HAIKU, SONNET], why: "claude-haiku-5-5 confirmed it; claude-sonnet-5-5 refuted it", cause: "second-refuted" }],
+    [m.id, { status: "unconfirmed", by: [HAIKU], why: "no second verdict", cause: "second-missing" }],
+    [ok.id, { status: "confirmed", by: [HAIKU], why: "confirmed by claude-haiku-5-5", severity: "minor", suggestionOk: true, promptOk: true }],
+  ]);
+  const on = applyVerdicts(c, [], verdicts, { showUnsure: true });
+  // Unverified ones keep the drafter's severity and lose the suggestion and
+  // the agent prompt (nobody checked them); the confirmed one is unchanged.
+  assert.deepEqual(on.shown.inline.map((f) => [f.title, f.unverified === true, f.severity, Boolean(f.suggestion), f.prompt, f.status]), [
+    ["Unsure", true, "minor", false, "", "unconfirmed"],
+    ["Second unsure", true, "minor", false, "", "unconfirmed"],
+    ["Confirmed", false, "minor", true, "p", "confirmed"],
+  ]);
+  assert.deepEqual(on.hidden.map((f) => f.title), ["Refuted", "Second refuted", "Second missing", "No verdict"]);
+  // Off (the default): every unconfirmed one is hidden, as before.
+  const off = applyVerdicts(c, [], verdicts);
+  assert.deepEqual(off.shown.inline.map((f) => f.title), ["Confirmed"]);
+  assert.equal(off.hidden.length, 6);
+  assert.ok(off.shown.inline.every((f) => f.unverified === undefined));
+});
+
 test("no verifier can run: the outcome is deferred to the earliest reset, never ok", async () => {
   // Nothing configured that is not the drafter itself.
   const none = setup([minor], { ANTHROPIC_API_KEY: "", VERIFY_FALLBACK: "gemini:gemini-3.5-flash-lite", GEMINI_API_KEY: "g" });

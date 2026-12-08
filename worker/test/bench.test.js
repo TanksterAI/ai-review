@@ -137,6 +137,26 @@ test("with verification on, the verifier's verdicts decide what is shown, and it
   }
 });
 
+test("unsure: \"show\" shows a finding the checker could not decide, marked unverified; without it, it is hidden as unconfirmed", async () => {
+  const uncertain = async (url, init) => {
+    if (String(url).endsWith("/repos/TanksterAI/ai-review")) return github("admin")(url);
+    const text = JSON.parse(init.body).messages[0].content;
+    const ids = [...text.matchAll(/"id":\s*"([^"]+)"/g)].map((m) => m[1]);
+    const out = ids.map((id) => ({ id, verdict: "uncertain", severity: "minor", suggestion_ok: true, prompt_ok: true, reason: "not shown" }));
+    return { ok: true, status: 200, headers: { get: () => null }, async json() { return { content: [{ type: "text", text: JSON.stringify({ verdicts: out }) }], stop_reason: "end_turn", usage: { input_tokens: 4000, output_tokens: 100 } }; } };
+  };
+  for (const [extra, expected] of [[{ unsure: "show" }, 1], [{}, 0]]) {
+    const e = env(ai(answer), { VERIFY: undefined, ANTHROPIC_API_KEY: "sk", VERIFY_CHAIN: "anthropic:claude-haiku-5-5" });
+    const res = await handleBench(req({ ...body, ...extra }), e, { ...deps(), fetch: uncertain });
+    const out = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(out));
+    assert.equal(out.shown.length, expected);
+    assert.equal(out.hidden.length, 1 - expected);
+    if (expected) assert.equal(out.shown[0].unverified, true);
+    else assert.equal(out.hidden[0].status, "unconfirmed");
+  }
+});
+
 test("a finding the grounding gate drops is returned with its stage and reason, not only counted", async () => {
   const ungrounded = JSON.stringify({ summary: "x", findings: [{ path: "src/a.js", line: 3, severity: "major", category: "bug", title: "Invented", evidence: "this text is nowhere in the diff", body: "nope" }] });
   const out = await (await handleBench(req(body), env(ai(ungrounded)), deps())).json();

@@ -1702,6 +1702,22 @@ test("context and conversation: both reach the drafter and the verifier, each is
   assert.match(noCtx.github.posted[0].body, /- Conversation: read/);
 });
 
+test("UNSURE_FINDINGS=show posts a finding the checker could not decide, marked unverified; unset, it is hidden", async () => {
+  const uncertain = (_body, asked) => reply(200, { content: [{ type: "text", text: JSON.stringify({ verdicts: asked.map((f) => ({ id: f.id, verdict: "uncertain", severity: f.severity, suggestion_ok: true, prompt_ok: true, reason: "not shown" })) }) }], stop_reason: "end_turn", usage: { input_tokens: 10, output_tokens: 10 } });
+  const on = setup({ models: fakeModels({ anthropic: uncertain }), env: { UNSURE_FINDINGS: "show" } });
+  await runAll(on);
+  const posted = on.github.posted.at(-1);
+  assert.equal(posted.comments.length, 1);
+  assert.match(posted.comments[0].body, /_Unverified: the checker could neither confirm nor refute it/);
+  assert.match(posted.body, /1 not confirmed by the checker, shown marked unverified\./);
+  assert.match(posted.body, /"status":"unconfirmed","unverified":true/);
+  const off = setup({ models: fakeModels({ anthropic: uncertain }) });
+  await runAll(off);
+  // Hidden: no inline comment at all, and nothing says unverified anywhere.
+  assert.equal(off.github.posted.flatMap((r) => r.comments).length, 0);
+  assert.doesNotMatch(JSON.stringify(off.github), /Unverified|"unverified"/);
+});
+
 test("REFUTE_CHECKS=on adds the refutation pass to the drafting prompt; unset, it is not there", async () => {
   const on = contextScenario({ env: { REFUTE_CHECKS: "on" } });
   await runAll(on);

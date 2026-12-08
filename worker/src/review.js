@@ -535,6 +535,8 @@ export function classifyFindings(answer, commentable, lineText = null) {
 
 const LABEL = { critical: "Critical", major: "Major", minor: "Minor", trivial: "Trivial", info: "Info" };
 const TYPE_LABEL = { issue: "Potential issue", nitpick: "Nitpick", refactor: "Refactor suggestion" };
+// Under the title of a finding the checker could not decide (verify.js showUnsure).
+const UNVERIFIED_NOTE = "_Unverified: the checker could neither confirm nor refute it from the code shown. Check it before acting on it._";
 
 // A fence longer than any run of backticks in the text, so the text cannot
 // close it.
@@ -559,6 +561,7 @@ function where(f) {
 function commentBody(f, { withSuggestion = true } = {}) {
   // The header line, then the machine line (parsed back by addressed.js), then the title.
   const parts = [headerLine(f), `<sub>${TYPE_LABEL[f.type]} · finding \`${f.id}\`</sub>`, "", `**${f.title}**`];
+  if (f.unverified) parts.push(UNVERIFIED_NOTE);
   if (f.suggestion && withSuggestion) {
     const fence = fenceFor(f.suggestion.code);
     parts.push("", `${fence}suggestion`, f.suggestion.code, fence);
@@ -602,7 +605,8 @@ export function findingsBlock(classified, headSha, { hidden = [], inlineIds = nu
     title: f.title,
     prompt: f.prompt,
     suggestion: f.suggestion ? { start_line: f.suggestion.start, end_line: f.suggestion.end, original: f.suggestion.original, replacement: f.suggestion.code } : null,
-    status: "confirmed",
+    status: f.unverified ? "unconfirmed" : "confirmed",
+    ...(f.unverified ? { unverified: true } : {}),
     verified_by: Array.isArray(f.verifiedBy) ? f.verifiedBy.map(String).slice(0, 4) : [],
     ...(f.weak ? { weak: true } : {}),
     reason: reason(f.reason),
@@ -784,12 +788,15 @@ export function renderReview({ answer: _drafted, classified, prepared, meta, hid
     }
     return c;
   });
-  const confirmed = [...classified.inline, ...classified.general];
+  // Shown but not confirmed (verify.js showUnsure) is counted apart.
+  const all = [...classified.inline, ...classified.general];
+  const confirmed = all.filter((f) => !f.unverified);
+  const unsure = all.length - confirmed.length;
   const cov = prepared.coverage ?? null;
   const incomplete = cov && !cov.complete
     ? `**Incomplete review: ${cov.covered} of ${plural(cov.reviewable, "reviewable file")} were covered.** `
     : "";
-  const summary = incomplete + workerSummary(confirmed, prepared, verification);
+  const summary = incomplete + workerSummary(confirmed, prepared, verification) + (unsure ? ` ${unsure} not confirmed by the checker, shown marked unverified.` : "");
   const block = findingsBlock(classified, meta.headSha, { hidden, inlineIds: new Set(inline.map((f) => f.id)), included: prepared.included, coverage: cov });
   const lines = [MARKER, block, "### Tankster AI Review", "", summary, ""];
   const total = inline.length + nitpicks.length + outside.length;

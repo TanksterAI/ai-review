@@ -44,6 +44,13 @@ test("parseRequest: refute is a boolean, kept only when true; anything else refu
   assert.equal(parseRequest(JSON.stringify({ id: "r8", refute: "yes" })), null);
 });
 
+test("parseRequest: unsure is \"show\" or absent; anything else refuses the request", () => {
+  assert.equal(parseRequest(JSON.stringify({ id: "r8", unsure: "show" })).unsure, "show");
+  assert.equal(parseRequest(JSON.stringify({ id: "r8" })).unsure, undefined);
+  assert.equal(parseRequest(JSON.stringify({ id: "r8", unsure: "hide" })), null);
+  assert.equal(parseRequest(JSON.stringify({ id: "r8", unsure: true })), null);
+});
+
 test("parseRequest and parseSuite refuse anything unusable", () => {
   assert.equal(parseRequest("nope"), null);
   assert.equal(parseRequest('{"id":"a b"}'), null);
@@ -317,6 +324,23 @@ test("through benchTick with the checker on: a real bug it refutes is counted as
   assert.deepEqual(out.summary.lostWhy, { refuted: 1 }, "the cause travels from the checker through the bench response");
   assert.match(out.summary.refusedReal[0].reason, /guards the divisor/);
   assert.equal(out.summary.refusedReal[0].case, "c0");
+});
+
+test("through benchTick: unsure \"show\" counts a real bug the checker could not decide as found; without it, it is lost as unsure", async () => {
+  const uncertain = async (url, init) => {
+    const text = JSON.parse(init.body).messages[0].content;
+    const ids = [...text.matchAll(/"id":\s*"([^"]+)"/g)].map((m) => m[1]);
+    const verdicts = ids.map((id) => ({ id, verdict: "uncertain", severity: "major", suggestion_ok: true, prompt_ok: true, reason: "the caller is not shown" }));
+    return { ok: true, status: 200, headers: { get: () => null }, async json() { return { content: [{ type: "text", text: JSON.stringify({ verdicts }) }], stop_reason: "end_turn", usage: { input_tokens: 4000, output_tokens: 100 } }; } };
+  };
+  const go = (request) => benchTick(env(aiWith([finding(3)]), { VERIFY: undefined, ANTHROPIC_API_KEY: "sk", VERIFY_CHAIN: "anthropic:claude-haiku-5-5" }), { effects: repoFiles(request, suite(1)), now: () => NOW, sleep: (ms) => (ms >= 60_000 ? new Promise(() => {}) : Promise.resolve()), fetch: uncertain });
+  const shown = await go('{"id":"r1","unsure":"show"}');
+  assert.equal(shown.summary.found, 1, JSON.stringify(shown.summary));
+  assert.equal(shown.summary.unsure, "show");
+  const hidden = await go('{"id":"r2"}');
+  assert.equal(hidden.summary.found, 0);
+  assert.deepEqual(hidden.summary.lostWhy, { unsure: 1 });
+  assert.equal(hidden.summary.unsure, undefined);
 });
 
 test("through benchTick: a major real bug the first checker confirms and the second refutes keeps the second checker's reason", async () => {

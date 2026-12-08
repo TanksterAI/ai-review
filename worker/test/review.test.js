@@ -280,6 +280,25 @@ test("classifyFindings splits inline from general, normalises, dedupes and caps"
   assert.deepEqual(classifyFindings({}, commentable), { inline: [], general: [] });
 });
 
+test("renderReview: an unverified finding says so under its title, and its machine line is unchanged", () => {
+  const prepared = prepareFiles([{ filename: "src/a.js", patch: PATCH }]);
+  const answer = { summary: "s", findings: [
+    { path: "src/a.js", line: 3, severity: "major", category: "bug", title: "Maybe a race", body: "Guard it." },
+    { path: "src/a.js", line: 2, severity: "minor", category: "bug", title: "Checked", body: "Fix it." },
+  ] };
+  const classified = classifyFindings(answer, prepared.commentable);
+  classified.inline[0].unverified = true;
+  const r = renderReview({ answer, classified, prepared, meta: { model: "m", neurons: 1, spent: 1, cap: 10 } });
+  const [maybe, checked] = r.comments;
+  const lines = maybe.body.split("\n");
+  assert.match(lines[1], /^<sub>Potential issue · finding `[0-9a-f]{8}`<\/sub>$/);
+  assert.equal(lines[3], "**Maybe a race**");
+  assert.match(lines[4], /^_Unverified: the checker could neither confirm nor refute it from the code shown\. Check it before acting on it\._$/);
+  assert.doesNotMatch(checked.body, /Unverified/);
+  // The summary counts them.
+  assert.match(r.body, /1 not confirmed by the checker/);
+});
+
 test("renderReview builds a COMMENT body with the marker and RIGHT-side comments", () => {
   const prepared = prepareFiles([{ filename: "src/a.js", patch: PATCH }, { filename: "yarn.lock", patch: PATCH }]);
   const answer = { summary: "Changes x. @someone", findings: [
