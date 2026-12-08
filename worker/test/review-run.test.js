@@ -747,6 +747,33 @@ test("a run given up still ends, with its status, when removing the done mark fa
   assert.equal(s.github.statuses.at(-1).state, "error");
 });
 
+test("Sentry coverage: a Worker with no Sentry gets an advisory line in the summary, and the status and approval do not change", async () => {
+  const s = setup();
+  const tree = s.github.tree.bind(s.github);
+  s.github.tree = async (r, sha) => (sha === HEAD ? ({ tree: [{ path: "wrangler.jsonc", type: "blob", sha: "1".repeat(40) }, { path: "src/index.js", type: "blob", sha: "2".repeat(40) }] }) : tree(r, sha));
+  await runAll(s);
+  const body = s.github.summaries.at(-1).body;
+  assert.match(body, /\*\*Sentry coverage \(advisory\):\*\* this repository runs Cloudflare Worker, and no Sentry SDK or Tankster observability kit was found in it\. It does not block\./);
+  assert.equal(s.github.statuses.at(-1).state, "success", "advisory: the status is the review's own");
+  assert.equal(s.done.at(-1).gaveUp, false);
+});
+
+test("Sentry coverage: a read that fails says not checked and the review still finishes; SENTRY_COVERAGE=off reads nothing", async () => {
+  // CONTEXT off: the only tree read is the Sentry check's own.
+  const s = setup({ env: { CONTEXT: "off" } });
+  s.github.tree = async () => { throw new Error("GitHub 502"); };
+  await runAll(s);
+  assert.match(s.github.summaries.at(-1).body, /Sentry coverage: not checked \(GitHub could not be read\)\./);
+  assert.equal(s.github.statuses.at(-1).state, "success");
+  assert.equal(s.done.at(-1).gaveUp, false, "a failed read is not a failed step");
+  const off = setup({ env: { SENTRY_COVERAGE: "off", CONTEXT: "off" } });
+  let read = 0;
+  off.github.tree = async () => { read++; return { tree: [] }; };
+  await runAll(off);
+  assert.doesNotMatch(off.github.summaries.at(-1).body, /Sentry coverage/);
+  assert.equal(read, 0, "off: no tree read for it");
+});
+
 test("files GitHub sent without a patch are fetched only while they fit the pull request's limit", async () => {
   const big = (i) => Array.from({ length: 2000 }, (_, k) => `const big${i}_${k} = ${k};`).join("\n");
   const files = Array.from({ length: 6 }, (_, i) => file(`data/big${i}.js`, undefined, { sha: String(i + 1).repeat(40) }));
@@ -1685,7 +1712,8 @@ test("REFUTE_CHECKS=on adds the refutation pass to the drafting prompt; unset, i
 });
 
 test("context: CONTEXT=off sends the diff alone, reads nothing extra, and says so", async () => {
-  const s = contextScenario({ env: { CONTEXT: "off" } });
+  // The Sentry check reads the tree for itself, not for a model: off here too, so this counts context reads alone.
+  const s = contextScenario({ env: { CONTEXT: "off", SENTRY_COVERAGE: "off" } });
   await runAll(s);
   const draft = s.models.calls.find((c) => c.files?.includes("src/auth.js")).text;
   assert.doesNotMatch(draft, /FILE CONTEXT|PROJECT GUIDELINES|read-only context/);
