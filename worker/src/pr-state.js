@@ -18,7 +18,11 @@ import { capacity, draftChain } from "./providers.js";
 import { findingIdOf, nitpickFinding } from "./addressed.js";
 import { parseHeader } from "./labels.js";
 import { summariseCi } from "./conversation.js";
-import { ACCEPTED, LEFT_OPEN, MAX_RUN_LIFE_MS, REOPENED, RUN, RUN_META, SUMMARY_BASE, SUMMARY_KEY, SUMMARY_NOTICE, withNotice, acceptThreads, acceptedSet, activeRun, clearOpenFindings, clearPrefix, dropRun, leaveOpen, leftOpenSet, listOpenFindings, refusedForGood, reopenMark, startRun, stepRun } from "./review-run.js";
+import { POSTED, RESOLUTION_KEY, addTally, tallyMerge } from "./resolution.js";
+// A thread reopened at any time before merge (see the thread event).
+const EVER_REOPENED = "everReopened:";
+const idsUnderPrefix = async (storage, prefix) => [...(await storage.list({ prefix })).keys()].map((k) => k.slice(prefix.length));
+import { ACCEPTED, LEFT_OPEN, MAX_RUN_LIFE_MS, REOPENED, RUN, RUN_META, SUMMARY_BASE, SUMMARY_KEY, SUMMARY_NOTICE, withNotice, acceptThreads, acceptedSet, activeRun, clearOpenFindings, clearPrefix, dropRun, leaveOpen, leftOpenSet, listOpenFindings, refusedForGood, reopenMark, reopenedSet, startRun, stepRun } from "./review-run.js";
 
 // Resolves one of the App's threads for a writer's command: true, false, or
 // REFUSED when GitHub will not let the App resolve it (isRefusal). The
@@ -534,9 +538,21 @@ export class PrState {
       st.closed = true;
       await this.ctx.storage.put("state", st);
       // Merged: what the reviewer kept about it is of no more use.
+      // The findings it posted are counted once their threads are read (the
+      // outbox, so a failed read is retried), with the threads a person
+      // reopened (read now: their marks are cleared below). Closed unmerged,
+      // they are kept (at most MAX_POSTED), so a PR reopened and merged
+      // later still counts them.
+      const posted = ev.merged ? await this.ctx.storage.list({ prefix: POSTED }) : new Map();
+      if (posted.size) {
+        const reopened = [...new Set([...(await reopenedSet(this.ctx.storage)), ...(await idsUnderPrefix(this.ctx.storage, EVER_REOPENED))])];
+        await this.outbox({ type: "resolution", posted: [...posted].map(([k, v]) => [k.slice(POSTED.length), v]), reopened });
+        await this.deleteAll([...posted.keys()]);
+      }
       if (ev.merged) {
         await this.ctx.storage.delete([SUMMARY_KEY, SUMMARY_BASE, SUMMARY_NOTICE, "reopenSeq"]);
         await clearPrefix(this.ctx.storage, REOPENED);
+        await clearPrefix(this.ctx.storage, EVER_REOPENED);
         await clearPrefix(this.ctx.storage, ACCEPTED);
         await clearPrefix(this.ctx.storage, LEFT_OPEN);
         await clearOpenFindings(this.ctx.storage);
@@ -641,6 +657,10 @@ export class PrState {
     }
 
     if (ev.kind === "thread") {
+      // Reopened at all, ever (cleared only at merge, never by a resolve):
+      // a fix note on that thread no longer counts as fixed at merge
+      // (resolution.js). Kept while the PR is closed too.
+      if (ev.threadId && ev.action === "unresolved") await this.ctx.storage.put(`${EVER_REOPENED}${ev.threadId}`, 1);
       if (st.closed) return { action: "closed" };
       // A thread reopened by hand is that person's: the reviewer never
       // resolves it again (review-run.js stageThreads).
@@ -1111,6 +1131,21 @@ export class PrState {
         await this.reconcile(st, a);
       }
       return this.reviewNow(fx, item, st, { full: item.cmd === "full review", text: "Review triggered." });
+    }
+    if (item.type === "resolution") {
+      const kv = this.env?.LEDGER;
+      if (!key || !kv || !Array.isArray(item.posted) || !item.posted.length) return undefined;
+      const threads = await fx.ownThreads(key.repo, key.pr, slug);
+      const rows = tallyMerge(new Map(item.posted), threads, new Set(Array.isArray(item.reopened) ? item.reopened : []));
+      // A read-modify-write of one record: two merges close together can lose
+      // one PR's counts (KV reads may be up to a minute old where another
+      // merge wrote), which a count can bear.
+      let doc = null;
+      try { doc = JSON.parse((await kv.get(RESOLUTION_KEY)) ?? "null"); } catch { doc = null; }
+      await kv.put(RESOLUTION_KEY, JSON.stringify(addTally(doc, rows, new Date(this.now()).toISOString())));
+      const sum = (o) => Object.values(rows).reduce((a, r) => a + r[o], 0);
+      console.log(JSON.stringify({ svc: "ai-review", ev: "resolution_counted", posted: sum("posted"), fixed: sum("fixed"), by_person: sum("byPerson"), open: sum("open"), unknown: sum("unknown") }));
+      return undefined;
     }
     if (item.type === "ack") {
       if (!key || !Number.isSafeInteger(item.commentId) || typeof fx.editComment !== "function") return undefined;

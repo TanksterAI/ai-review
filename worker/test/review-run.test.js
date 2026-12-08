@@ -1,6 +1,7 @@
+import { findingIdOf } from "../src/addressed.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { acceptThreads, leaveOpen, movedTo, DRAFT_PARALLEL, STALLS_AT_ONCE, STALLS_PER_TRY, STEP_SUBREQUESTS, stallBackoffMs, dropRun, summaryText, activeRun, keepOpenFindings, listOpenFindings, mergeResults, rotatedChain, startRun, stepRun } from "../src/review-run.js";
+import { acceptThreads, keepPosted, leaveOpen, movedTo, DRAFT_PARALLEL, STALLS_AT_ONCE, STALLS_PER_TRY, STEP_SUBREQUESTS, stallBackoffMs, dropRun, summaryText, activeRun, keepOpenFindings, listOpenFindings, mergeResults, rotatedChain, startRun, stepRun } from "../src/review-run.js";
 import { config } from "../src/config.js";
 import { parseFindingsBlock } from "../src/review.js";
 import { askedFindings, memoryKv, memoryStorage, testSleep } from "./helpers.js";
@@ -2238,4 +2239,56 @@ test("a quota wait after a stall is neutral again, with the quota wording", asyn
     if (last?.description?.startsWith("Review delayed: waiting for a model provider")) { assert.equal(last.state, "success"); return; }
   }
   assert.fail("the quota wait never wrote the neutral status: " + JSON.stringify(github.statuses.slice(-4)));
+});
+
+test("keepPosted: by base id, the first post keeps its drafter, and at most 300 new findings a PR", async () => {
+  const S = "anthropic:claude-sonnet-5-5", G = "gemini:gemini-3.5-flash-lite";
+  const body = (id) => `**Minor**\n<sub>Potential issue · finding \`${id}\`</sub>\n\ntext`;
+  const storage = memoryStorage();
+  const f = (id, d, line = 5) => ({ id, line, draftedBy: d, verifiedBy: [], severity: "minor" });
+  // bbbbbbbb-2: the same title on another line (review.js): another finding.
+  assert.equal(await keepPosted(storage, [body("aaaaaaaa"), body("bbbbbbbb"), body("bbbbbbbb-2")].map((b) => ({ body: b })), [f("aaaaaaaa", S), f("bbbbbbbb", S, 3), f("bbbbbbbb-2", S, 9)]), 3);
+  assert.deepEqual([...(await storage.list({ prefix: "posted:" })).keys()], ["posted:aaaaaaaa@5", "posted:bbbbbbbb@3", "posted:bbbbbbbb@9"]);
+  // A full review posts aaaaaaaa again on its line, drafted by another model: unchanged.
+  assert.equal(await keepPosted(storage, [{ body: body("aaaaaaaa") }], [f("aaaaaaaa", G)]), 0);
+  assert.equal((await storage.get("posted:aaaaaaaa@5")).d, S);
+  // The cap counts new findings only: 297 more fill it, re-posts never use a slot.
+  const many = Array.from({ length: 300 }, (_, i) => `d${i.toString(16).padStart(7, "0")}`);
+  assert.equal(await keepPosted(storage, [body("aaaaaaaa"), ...many.map(body)].map((b) => ({ body: b })), [f("aaaaaaaa", G), ...many.map((id) => f(id, S))]), 297);
+  assert.equal((await storage.list({ prefix: "posted:" })).size, 300);
+});
+
+test("posted findings are not kept when GitHub posted fewer inline comments than were sent (a 422 moved them to the body)", async () => {
+  const s = setup();
+  s.github.postReview = async (_r, _p, review) => { s.github.posted.push(review); return { inline: 0 }; };
+  await runAll(s);
+  assert.equal(s.github.posted[0].comments.length, 1);
+  assert.equal((await s.storage.list({ prefix: "posted:" })).size, 0);
+});
+
+test("a failed write of the posted findings loses a count, never the review", async () => {
+  const s = setup();
+  const put = s.storage.put.bind(s.storage);
+  s.storage.put = async (k, v) => {
+    if (k && typeof k === "object" && Object.keys(k).some((x) => x.startsWith("posted:"))) throw new Error("storage full");
+    return put(k, v);
+  };
+  await runAll(s);
+  assert.equal(s.github.posted.length, 1);
+  assert.equal((await s.storage.list({ prefix: "posted:" })).size, 0);
+  assert.ok(s.github.statuses.at(-1)?.state === "success" || s.github.statuses.at(-1)?.state === "failure", JSON.stringify(s.github.statuses.at(-1)));
+});
+
+test("a posted inline finding is kept with its drafter, verifiers and severity, for the count at merge", async () => {
+  const s = setup();
+  await runAll(s);
+  const { comments } = s.github.posted[0];
+  assert.equal(comments.length, 1);
+  const kept = await s.storage.list({ prefix: "posted:" });
+  assert.equal(kept.size, 1);
+  const [[key, meta]] = [...kept];
+  assert.equal(key, `posted:${findingIdOf(comments[0].body)}@${comments[0].line}`);
+  assert.equal(meta.d, "gemini:gemini-3.5-flash-lite");
+  assert.ok(meta.v.length >= 1 && meta.v.every((x) => /^[a-z]+:/.test(x)), JSON.stringify(meta));
+  assert.equal(meta.s, "minor");
 });

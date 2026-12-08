@@ -45,6 +45,7 @@ import { report } from "./sentry.js";
 import { isKvDailyLimit } from "./kv-limit.js";
 import { lastSweep, sweep } from "./sweep.js";
 import { BENCH_CRON, benchTick, lastBench } from "./bench-suite.js";
+import { lastResolution } from "./resolution.js";
 import { EVAL_HOUR_UTC, evalHealth, startEval } from "./eval-run.js";
 
 export { PrState } from "./pr-state.js";
@@ -540,7 +541,7 @@ async function health(env) {
   }
   const lead = draftChain(env, cfg).find((x) => providers.find((p) => p.id === `${x.kind}:${x.model}`)?.configured);
   const evaluation = env.LEDGER ? await evalHealth(env.LEDGER) : null;
-  return json(200, { ok: true, ...deployment(env), sweep: await lastSweep(env), bench: await lastBench(env), model: lead?.model ?? cfg.model, budget: { day: utcDay(), cap: cfg.cap, spent: Math.round(spent) }, providers, ...(evaluation ? { eval: evaluation } : {}) });
+  return json(200, { ok: true, ...deployment(env), sweep: await lastSweep(env), bench: await lastBench(env), resolution: await lastResolution(env), model: lead?.model ?? cfg.model, budget: { day: utcDay(), cap: cfg.cap, spent: Math.round(spent) }, providers, ...(evaluation ? { eval: evaluation } : {}) });
 }
 
 async function route(request, env, ctx) {

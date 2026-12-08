@@ -413,6 +413,21 @@ The verifier sees the same guidelines as the drafter and, for the file a finding
 
 `CONTEXT_CHARS` (default 36,000) caps what one batch carries, a quarter of it at most for the guidelines; `CONTEXT=off` sends the diff alone. A `.claude/rules` file may scope its rule with `paths:` or `globs:`; a scope with more than three runs of `*`, or with runs of `*` and brace alternatives past a small total, applies to every file, and a path over 200 characters matches no scope. The review's About block says what the models were shown, and when something was read but none of it fit the allowance. Context costs no extra model calls, only a few GitHub reads within the step's subrequest budget, and a read GitHub refuses is noted in the review's summary and skipped, and one that gets no answer at all is tried once more and then skipped the same way, so the review still runs on what was read.
 
+## Resolution at merge (the live measure)
+
+The bench and the nightly eval measure fixed cases. Resolution at merge measures every merged pull request on every repository. It is the same idea as Cursor Bugbot's resolution rate and Graphite's acceptance rate.
+
+- **What is kept.** When a review posts its inline findings, each one's drafter, verifiers and severity are kept in the PR's object (`posted:` plus the finding's base id, without a collision suffix such as `-2`, and its line, so the same title on two lines is two findings; provider ids and fixed words only; at most 300 new findings a PR). A finding posted again on its line by a later or full review keeps the drafter of its first post; one posted again on a line that has moved since counts twice.
+- **What is counted.** When the PR merges, its own threads are read once (through the outbox, so a failed read is retried) and each kept finding is counted once, over every thread of its id, as one of:
+  - **fixed**: a thread carries the "✅ Addressed in …" note exactly as the App writes it, meaning a later commit fixed it and a second model agreed, and that thread was never reopened by a person before merge (even if it was resolved again later, and even while the PR was closed);
+  - **open at merge**: otherwise, a thread is still open;
+  - **resolved by a person**: otherwise, its threads were resolved without that note, by hand or by a writer's `resolve` command, so it was fixed by hand or set aside;
+  - **unknown**: no thread of it is left.
+- **Where it goes.** The counts are added to one KV record (`resolution:v1`), by drafter, by verification and by severity. `/healthz` shows them as `resolution`: totals, `rate` (fixed ÷ posted), and the same per drafter (`byDrafter`), verification (`byVerifier`, `unverified` when no checker confirmed) and severity. A bucket read back that the App would never write is left out.
+- **Not counted.** A PR closed without merging counts nothing, but keeps what it posted, so it is counted if it is reopened and merged. Findings listed only in the review body (outside the diff, or ones GitHub would not place) are not counted.
+- **What leaves the object.** Only counts: no repository, title, path or model text.
+- **Limits.** Two merges close together can lose one PR's counts (KV reads can be up to a minute old where another merge wrote), which a count can bear. A finding fixed in the last commit before merge, with no review after it, counts as open: the rate is a floor.
+
 ## Measuring precision
 
 Verification narrows errors; this section measures what is left, as a number, nightly (PR D). Of the findings a model pair would post, how many are real?

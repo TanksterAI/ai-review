@@ -47,6 +47,7 @@ import { groundFindings } from "./grounding.js";
 import { applyVerdicts, verifyFindings } from "./verify.js";
 import { SEVERITIES, buildPrompt, classifyFindings, codeSpan, placeComments, priority, renderReview, titleLine } from "./review.js";
 import { ADDRESSED_MARK, addressedNote, findingIdOf, judgeAddressed, nearHunks, nitpickFinding, severeFinding } from "./addressed.js";
+import { MAX_POSTED, POSTED, keyOf, postedMeta } from "./resolution.js";
 import { isRefusal } from "./effects.js";
 import { DEFAULT_SLUG } from "./webhook.js";
 import { createMemory, searchTerms } from "./memory.js";
@@ -126,6 +127,26 @@ export const REOPENED = "reopened:";
 // found fixed, or that a writer's resolve/approve vouched for (ACCEPTED +
 // thread id): it no longer holds back approval (pr-state.js decide). It is
 // kept until the thread is reopened or the PR merges.
+// Posted inline findings, by base id and line (resolution.js keyOf), with their drafter, verifiers and severity (resolution.js counts
+// them when the PR merges). The first post keeps its drafter: a full review
+// that posts the same finding again changes nothing, and never takes the
+// credit. At most MAX_POSTED a PR, counting new findings only.
+export async function keepPosted(storage, comments, inline) {
+  const byId = new Map(inline.map((f) => [f.id, f]));
+  const have = new Set((await storage.list({ prefix: POSTED })).keys());
+  const entries = new Map();
+  for (const c of comments) {
+    const id = findingIdOf(c.body);
+    const f = id && byId.get(id);
+    const key = f && `${POSTED}${keyOf(id, f.line)}`;
+    if (!key || have.has(key) || entries.has(key) || have.size + entries.size >= MAX_POSTED) continue;
+    entries.set(key, postedMeta(f));
+  }
+  const list = [...entries];
+  for (let i = 0; i < list.length; i += 128) await storage.put(Object.fromEntries(list.slice(i, i + 128)));
+  return list.length;
+}
+
 export const ACCEPTED = "accepted:";
 export async function reopenMark(storage, threadId) {
   return threadId ? storage.get(`${REOPENED}${threadId}`) : undefined;
@@ -1088,7 +1109,11 @@ async function stageVerify(ctx, run, save) {
     run.spend.usd += v.usd ?? 0;
     const o = v.outcome;
     if (o.kind === "ok") {
-      const { shown, hidden } = applyVerdicts(grounded.classified, grounded.dropped, v.verdicts);
+      const verdictsApplied = applyVerdicts(grounded.classified, grounded.dropped, v.verdicts);
+      const hidden = verdictsApplied.hidden;
+      // Each shown finding names its drafter, for the resolution count at merge.
+      const draftedBy = typeof b.drafter?.id === "string" ? b.drafter.id : undefined;
+      const shown = { ...verdictsApplied.shown, inline: verdictsApplied.shown.inline.map((f) => ({ ...f, draftedBy })), general: verdictsApplied.shown.general.map((f) => ({ ...f, draftedBy })) };
       b.status = "verified";
       b.result = {
         shown, hidden,
@@ -1206,6 +1231,10 @@ async function stagePost(ctx, run, save) {
     posted = await ctx.fx.postReview(run.repo.full, run.pr, { commitId: run.headSha, body: text, comments, event: blocking > 0 ? "REQUEST_CHANGES" : "COMMENT" });
     run.posted = { inline: posted?.inline ?? 0 };
     await save(run);
+    // The findings now on their own threads, with who drafted and verified
+    // each, for the resolution count at merge (resolution.js). Best effort:
+    // a failed write loses a count, never the review.
+    if (run.posted.inline === comments.length) await keepPosted(ctx.storage, comments, merged.shown.inline).catch(() => {});
   }
   // Outside the post's guard: a step retried after the post still keeps them
   // (keeping one twice changes nothing).
