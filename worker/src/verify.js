@@ -39,8 +39,10 @@ export const VERIFY_BUDGET_MS = 150_000;
 // The whole review's limit (drafting and verifying), from when it started.
 export const REVIEW_DEADLINE_MS = 270_000;
 export const VERDICTS = ["confirmed", "refuted", "uncertain"];
-// Why a finding was not confirmed: refuted or unsure on the first check; on
-// the second (critical and major), refuted, unsure or no verifier; or no verdict in time.
+// Why a finding was not confirmed: refuted or unsure on the first check (a
+// verifier that answers but leaves a finding out counts as unsure); on the
+// second (critical and major), refuted, unsure or no verifier; or no verdict
+// in time (or none at all).
 export const CAUSES = ["refuted", "unsure", "second-refuted", "second-unsure", "second-missing", "no-verdict"];
 const SEVERE = new Set(["critical", "major"]);
 

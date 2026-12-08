@@ -158,13 +158,29 @@ export function stageLosses(defects, body) {
   const hit = (f, d) => f.path === d.path && Number.isInteger(f.line) && f.line >= d.from - LINE_SLACK && f.line <= d.to + LINE_SLACK;
   const refusedReal = hidden.filter((f) => defects.some((d) => hit(f, d)) && !shown.some((g) => defects.some((d) => hit(f, d) && hit(g, d))))
     .slice(0, 3).map((f) => ({ path: f.path, line: f.line, status: f.status, reason: String(f.reason ?? "").slice(0, 160) }));
-  // Each real bug the checker refused, by the cause of its first refusal (a fixed word, never model text).
+  // Each real bug the checker refused, by the cause of the refusal that would
+  // have found it: the shown findings are matched to defects first (as
+  // scoreCase does), then the hidden ones may answer the defects still open.
+  // Augmenting never unmatches a defect, so the defects the hidden findings
+  // end up owning number exactly lostChecker. A word not in CAUSES is "other".
   const lostWhy = {};
-  for (const d of defects) {
-    if (shown.some((f) => hit(f, d))) continue;
-    const h = hidden.find((f) => hit(f, d));
-    if (!h) continue;
-    const why = CAUSES.includes(h.cause) ? h.cause : "other";
+  const pool = [...shown, ...hidden];
+  const owner = new Array(pool.length).fill(-1);
+  const place = (di, seen, upTo) => {
+    for (let fi = 0; fi < upTo; fi++) {
+      if (seen[fi] || !hit(pool[fi], defects[di])) continue;
+      seen[fi] = true;
+      if (owner[fi] < 0 || place(owner[fi], seen, upTo)) { owner[fi] = di; return true; }
+    }
+    return false;
+  };
+  const placed = new Set();
+  for (let di = 0; di < defects.length; di++) if (place(di, new Array(pool.length).fill(false), shown.length)) placed.add(di);
+  for (let di = 0; di < defects.length; di++) if (!placed.has(di)) place(di, new Array(pool.length).fill(false), pool.length);
+  for (let fi = shown.length; fi < pool.length; fi++) {
+    if (owner[fi] < 0) continue;
+    const c = pool[fi].cause;
+    const why = CAUSES.includes(c) ? c : "other";
     lostWhy[why] = (lostWhy[why] ?? 0) + 1;
   }
   return { draftedFound: drafted, lostGrounding: drafted - grounded, lostChecker: grounded - kept, ...(Object.keys(lostWhy).length ? { lostWhy } : {}), ...(refusedReal.length ? { refusedReal } : {}) };
