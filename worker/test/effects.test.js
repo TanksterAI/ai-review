@@ -618,3 +618,14 @@ test("resolveThread mints a contents:write token for that one repository (GitHub
   const notDone = fakeApp((m, p) => (p === "/graphql" ? { data: { resolveReviewThread: { thread: { isResolved: false } } } } : {}));
   assert.equal(await createEffects({}, { app: notDone, log: () => {} }).resolveThread("TanksterAI/x", "PRRT_abc"), false);
 });
+
+test("the canonical kit's blob id is read from the default branch with a read-only token for that repository", async () => {
+  const app = fakeApp(() => ({ type: "file", sha: "f".repeat(40) }));
+  const fx = createEffects({}, { app });
+  assert.equal(await fx.defaultBranchFileSha("TanksterAI/mcp-workers", "shared/observability.ts"), "f".repeat(40));
+  assert.deepEqual(app.log.calls.map((c) => [c.method, c.path]), [["GET", "/repos/TanksterAI/mcp-workers/contents/shared/observability.ts"]]);
+  assert.ok(app.log.tokens.every((t) => t.repos.join() === "mcp-workers" && JSON.stringify(t.permissions) === JSON.stringify({ contents: "read", pull_requests: "read" })));
+  assert.equal(await createEffects({}, { app: fakeApp(() => err(404)) }).defaultBranchFileSha("TanksterAI/mcp-workers", "a.ts"), null);
+  assert.equal(await createEffects({}, { app: fakeApp(() => [{ type: "file" }]) }).defaultBranchFileSha("TanksterAI/mcp-workers", "shared"), null);
+  await assert.rejects(createEffects({}, { app: fakeApp(() => err(500)) }).defaultBranchFileSha("TanksterAI/mcp-workers", "a.ts"));
+});
