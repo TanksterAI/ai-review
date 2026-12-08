@@ -271,10 +271,14 @@ export function createEffects(env, deps = {}) {
     // repositories vendor byte for byte.
     async defaultBranchFileSha(repoFull, path) {
       const name = nameOf(repoFull);
-      const enc = String(path).split("/").map(encodeURIComponent).join("/");
+      const parts = String(path).split("/");
+      const file = parts.pop();
+      // The folder's listing carries each file's blob id without its content.
+      const dir = parts.map(encodeURIComponent).join("/");
       try {
-        const out = await app.call("GET", `/repos/${ORG}/${name}/contents/${enc}`, { token: await app.installationToken([name], READ_SCOPE), timeoutMs: READ_TIMEOUT_MS });
-        return Array.isArray(out) || out?.type !== "file" || typeof out.sha !== "string" ? null : out.sha;
+        const out = await app.call("GET", `/repos/${ORG}/${name}/contents/${dir}`, { token: await app.installationToken([name], READ_SCOPE), timeoutMs: READ_TIMEOUT_MS });
+        const hit = Array.isArray(out) ? out.find((x) => x?.name === file && x?.type === "file") : null;
+        return typeof hit?.sha === "string" ? hit.sha : null;
       } catch (e) {
         if (e.status === 404) return null;
         throw e;

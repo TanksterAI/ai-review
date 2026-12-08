@@ -21,14 +21,16 @@ const KIT = /(?:^|\/)(?:shared\/observability\.ts|tankster_observability\.py)$/;
 const KIT_PY = /(?:^|\/)tankster_observability\.py$/;
 const KIT_SKIP = /(?:^|\/)(?:node_modules|docs?|fixtures?|testdata|examples?|__fixtures__)\//;
 export const KIT_HOME = Object.freeze({ repo: "TanksterAI/mcp-workers", path: "shared/observability.ts" });
-// A copy that differs from the canonical one is still the kit when it opens
-// with the kit's own header; it is then out of date.
+// A copy that differs from the canonical one is still the kit when its header (within the first
+// lines: a copy may gain a leading comment) says so; it is then out of step with the canonical one.
 const KIT_NAME = /(?:^|\/)observability\.ts$/;
-const KIT_HEADER = /^\/\/ Tankster observability kit\b[^\n]*\r?\n\/\/ Canonical copy: TanksterAI\/mcp-workers shared\/observability\.ts\b/;
+const KIT_HEADER = /^\/\/ Tankster observability kit\b[^\n]*\r?\n\/\/ Canonical copy: TanksterAI\/mcp-workers shared\/observability\.ts\b/m;
+const KIT_HEAD_BYTES = 2048;
 // Paths named in the summary: plain characters only, so a file name cannot
-// break the markdown.
+// break the markdown. Others are counted, not named.
 const SHOWN_PATH = /^[\w./-]{1,200}$/;
 const MAX_KIT_READS = 3;
+
 // The manifests whose text is read (the rest are known from their names).
 const READ = /(?:^|\/)(?:package\.json|pyproject\.toml|requirements[\w.-]*\.txt|requirements\/[\w.-]+\.txt|Pipfile|setup\.py|setup\.cfg|Cargo\.toml)$/;
 // Sentry packages that are build tooling, not an SDK that reports anything.
@@ -110,8 +112,11 @@ export function coverageLine(c) {
   }
   if (c.state === "unchecked") return `Sentry coverage: not checked (${c.why}).`;
   if (c.state === "covered") {
-    const stale = (c.kitStale ?? []).filter((p) => SHOWN_PATH.test(p));
-    const note = stale.length ? ` ${stale.map((p) => `\`${p}\``).join(", ")} ${stale.length === 1 ? "is" : "are"} out of date: copy \`${KIT_HOME.path}\` from ${KIT_HOME.repo}.` : "";
+    const stale = c.kitStale ?? [];
+    const shown = stale.filter((p) => SHOWN_PATH.test(p));
+    const named = shown.map((p) => `\`${p}\``);
+    if (stale.length > shown.length) named.push(`${stale.length - shown.length} other file${stale.length - shown.length === 1 ? "" : "s"}`);
+    const note = named.length ? ` ${named.join(", ")} ${stale.length === 1 ? "differs" : "differ"} from the canonical kit: copy \`${KIT_HOME.path}\` from ${KIT_HOME.repo}.` : "";
     return `Sentry coverage: covered by ${c.via}${what ? ` (${what})` : ""}.${note}`;
   }
   if (c.state === "exempt") return "Sentry coverage: exempt (org property `sentry_status`).";
@@ -121,7 +126,7 @@ export function coverageLine(c) {
 // Reads what classify needs at a commit: the tree, up to MAX_READS manifests,
 // and the property. Any read that fails makes the answer "unchecked", never
 // "missing": a blind spot is never reported as a gap or as a pass.
-export async function checkCoverage(fx, repoFull, sha) {
+export async function checkCoverage(fx, repoFull, sha, { log } = {}) {
   if (typeof fx.tree !== "function" || typeof fx.blob !== "function") return null;
   const tree = await fx.tree(repoFull, sha);
   // No file list at all is not an empty repository: not checked.
@@ -146,23 +151,32 @@ export async function checkCoverage(fx, repoFull, sha) {
   if (typeof fx.defaultBranchFileSha === "function") {
     try {
       canonical = await fx.defaultBranchFileSha(KIT_HOME.repo, KIT_HOME.path);
-    } catch {
+    } catch (e) {
       canonical = null;
+      // The App not installed on mcp-workers, say: the name rule is then in force. Said, not silent.
+      log?.({ ev: "kit_canonical_unread", status: e?.status ?? null, error: String(e?.message ?? e).slice(0, 160) });
     }
   }
   if (typeof canonical === "string" && /^[0-9a-f]{40}$/.test(canonical)) {
     const places = entries.filter((e) => !KIT_SKIP.test(e.path));
-    const exact = places.some((e) => e.sha === canonical);
-    const others = places.filter((e) => e.sha !== canonical && KIT_NAME.test(e.path) && SHOWN_PATH.test(e.path))
-      .sort((a, b) => depth(a.path) - depth(b.path) || a.path.localeCompare(b.path)).slice(0, MAX_KIT_READS);
-    for (const e of others) {
+    // The kit's own home is the canonical copy, whatever its branch holds.
+    const home = (e) => repoFull.toLowerCase() === KIT_HOME.repo.toLowerCase() && e.path === KIT_HOME.path;
+    const exact = places.some((e) => e.sha === canonical || home(e));
+    const others = places.filter((e) => e.sha !== canonical && !home(e) && KIT_NAME.test(e.path))
+      .sort((a, b) => depth(a.path) - depth(b.path) || a.path.localeCompare(b.path));
+    for (const e of others.slice(0, MAX_KIT_READS)) {
       try {
         const b = await fx.blob(repoFull, e.sha, { maxBytes: MAX_BYTES });
-        if (b && !b.tooLarge && KIT_HEADER.test(new TextDecoder().decode(b.bytes))) kitStale.push(e.path);
+        if (!b) continue;
+        // Too large to read is unread, not "not the kit".
+        if (b.tooLarge) { kitUnread ??= e.path; continue; }
+        if (KIT_HEADER.test(new TextDecoder().decode(b.bytes.subarray(0, KIT_HEAD_BYTES)))) kitStale.push(e.path);
       } catch {
         kitUnread ??= e.path;
       }
     }
+    // Candidates past the read cap were not looked at: unread too.
+    if (others.length > MAX_KIT_READS) kitUnread ??= others[MAX_KIT_READS].path;
     kitFound = exact || kitStale.length > 0 || places.some((e) => KIT_PY.test(e.path));
   }
   // Manifests past MAX_READS are unread too.

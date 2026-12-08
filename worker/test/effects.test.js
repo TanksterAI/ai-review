@@ -619,13 +619,15 @@ test("resolveThread mints a contents:write token for that one repository (GitHub
   assert.equal(await createEffects({}, { app: notDone, log: () => {} }).resolveThread("TanksterAI/x", "PRRT_abc"), false);
 });
 
-test("the canonical kit's blob id is read from the default branch with a read-only token for that repository", async () => {
-  const app = fakeApp(() => ({ type: "file", sha: "f".repeat(40) }));
+test("the canonical kit's blob id comes from its folder's listing on the default branch, with one read-only token for that repository", async () => {
+  const app = fakeApp(() => [{ name: "other.ts", type: "file", sha: "e".repeat(40) }, { name: "observability.ts", type: "file", sha: "f".repeat(40) }]);
   const fx = createEffects({}, { app });
   assert.equal(await fx.defaultBranchFileSha("TanksterAI/mcp-workers", "shared/observability.ts"), "f".repeat(40));
-  assert.deepEqual(app.log.calls.map((c) => [c.method, c.path]), [["GET", "/repos/TanksterAI/mcp-workers/contents/shared/observability.ts"]]);
-  assert.ok(app.log.tokens.every((t) => t.repos.join() === "mcp-workers" && JSON.stringify(t.permissions) === JSON.stringify({ contents: "read", pull_requests: "read" })));
-  assert.equal(await createEffects({}, { app: fakeApp(() => err(404)) }).defaultBranchFileSha("TanksterAI/mcp-workers", "a.ts"), null);
-  assert.equal(await createEffects({}, { app: fakeApp(() => [{ type: "file" }]) }).defaultBranchFileSha("TanksterAI/mcp-workers", "shared"), null);
-  await assert.rejects(createEffects({}, { app: fakeApp(() => err(500)) }).defaultBranchFileSha("TanksterAI/mcp-workers", "a.ts"));
+  assert.deepEqual(app.log.calls.map((c) => [c.method, c.path]), [["GET", "/repos/TanksterAI/mcp-workers/contents/shared"]]);
+  assert.deepEqual(app.log.tokens.map((t) => [t.repos.join(), JSON.stringify(t.permissions)]), [["mcp-workers", JSON.stringify({ contents: "read", pull_requests: "read" })]]);
+  assert.equal(await createEffects({}, { app: fakeApp(() => err(404)) }).defaultBranchFileSha("TanksterAI/mcp-workers", "shared/a.ts"), null);
+  // Not in the folder, or a folder of that name: null.
+  assert.equal(await createEffects({}, { app: fakeApp(() => [{ name: "observability.ts", type: "dir", sha: "f".repeat(40) }]) }).defaultBranchFileSha("TanksterAI/mcp-workers", "shared/observability.ts"), null);
+  assert.equal(await createEffects({}, { app: fakeApp(() => ({ type: "file", sha: "f".repeat(40) })) }).defaultBranchFileSha("TanksterAI/mcp-workers", "shared/observability.ts"), null);
+  await assert.rejects(createEffects({}, { app: fakeApp(() => err(500)) }).defaultBranchFileSha("TanksterAI/mcp-workers", "shared/a.ts"));
 });
