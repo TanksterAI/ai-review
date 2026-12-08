@@ -13,7 +13,7 @@ import { DEFAULT_SLUG, mentionOf } from "./webhook.js";
 import { appConfig } from "./setup.js";
 import { MARKER, UNKNOWN_RESOLVER, createEffects } from "./effects.js";
 import { config } from "./config.js";
-import { report } from "./report.js";
+import { report } from "./sentry.js";
 import { capacity, draftChain } from "./providers.js";
 import { findingIdOf, nitpickFinding } from "./addressed.js";
 import { parseHeader } from "./labels.js";

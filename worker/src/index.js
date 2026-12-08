@@ -41,7 +41,7 @@ import { createEffects } from "./effects.js";
 import { handleMcp } from "./mcp.js";
 import { handleBench, runBench } from "./bench.js";
 import { appConfig, handleSetupCallback, handleSetupStart } from "./setup.js";
-import { report } from "./report.js";
+import { report } from "./sentry.js";
 import { isKvDailyLimit } from "./kv-limit.js";
 import { lastSweep, sweep } from "./sweep.js";
 import { BENCH_CRON, benchTick, lastBench } from "./bench-suite.js";
@@ -462,7 +462,7 @@ export default {
     try {
       return await route(request, env, ctx);
     } catch (e) {
-      // What broke, never what it said (report.js); the runtime still sees the error.
+      // What broke, never what it said (sentry.js); the runtime still sees the error.
       const sent = report(env, e, "fetch");
       if (ctx?.waitUntil) ctx.waitUntil(sent);
       else await sent;
@@ -501,7 +501,7 @@ export default {
           return;
         }
         const out = await sweep(env, { effects, ask: (key, msg) => askPr(env, key, msg), log });
-        // Counts only reach Sentry (report.js never sends a message); names stay in KV and the logs.
+        // Counts only reach Sentry (sentry.js never sends a message); names stay in KV and the logs.
         if (out.errors.length) await report(env, new Error(`sweep: ${out.errors.length} errors`), "sweep");
       } catch (e) {
         await report(env, e, "sweep");
