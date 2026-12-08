@@ -71,6 +71,9 @@ export const DRAFT_PARALLEL = 4;
 // counted as not covered.
 const MAX_TRIES = 3;
 export const MAX_RUN_LIFE_MS = 3 * 24 * 3600_000;
+// How long the required status may pass while every drafter is out and nothing
+// has been reviewed (Rishi, 7 Dec: an hour, then pending until a model is back).
+export const OUTAGE_PASS_MS = 60 * 60_000;
 export const MAX_FETCH_BYTES = 5 * 1024 * 1024;
 // Patches are stored in pieces: a Durable Object value is bounded.
 const PIECE = 512 * 1024;
@@ -91,6 +94,7 @@ const passes = (n) => `${n} pass${n === 1 ? "" : "es"}`;
 
 const metaKey = (id) => `${RUN_META}${id}`;
 const fileKey = (id, i) => `${RUN}${id}:file:${String(i).padStart(5, "0")}`;
+const prFilesKey = (id) => `${RUN}${id}:prfiles`;
 const pieceKey = (id, i, k) => `${fileKey(id, i)}:p${k}`;
 const batchKey = (id, i) => `${RUN}${id}:batch:${String(i).padStart(4, "0")}`;
 const planKey = (id) => `${RUN}${id}:plan`;
@@ -144,6 +148,55 @@ const COMPARES_PER_STEP = 6;
 const COMMITS_SHOWN = 20;
 const APPLIES_PER_STEP = 10;
 const JUDGE_CHARS = 50_000;
+// A moved file's new patch shown whole to the judge: past this, a person decides.
+const MOVED_PATCH_CHARS = 30_000;
+// Lockfiles by exact name.
+const KNOWN_LOCKFILE = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|Gemfile\.lock|poetry\.lock|Pipfile\.lock|uv\.lock|composer\.lock|packages\.lock\.json|gradle\.lockfile|go\.sum)$/;
+// A secrets file under either name: a rename from .env still carries its lines.
+const secretFile = (y) => isSecretPath(y.filename) || (Boolean(y.previous_filename) && isSecretPath(y.previous_filename));
+// Where a removed file's code may have gone, when GitHub listed it as
+// removed. A wrong "gone" closes a still-real finding as fixed, and no line
+// match can prove code gone (a formatter run, renamed variables or a JS-to-TS
+// move change every line). So "gone" needs the one proof there is: nothing
+// else in the comparison adds any text. Otherwise every file that adds text is
+// where it may have gone, all of them sent to the judge (those holding its
+// lines first, most first); the caller leaves it open for a person when they
+// are too long to show whole.
+// Returns the files, null when gone, undefined when it cannot be told (the
+// removed file's patch not sent, a changed text file without its patch, or a
+// comparison cut at 300 files).
+export function movedTo(removed, files) {
+  const norm = (l) => l.slice(1).replace(/\s+/g, " ").trim();
+  // GitHub's per-file patch has no file headers: every - or + line is content.
+  const linesOf = (patch, sign) => new Set(String(patch).split("\n").filter((l) => l.startsWith(sign)).map(norm).filter((l) => l.length >= 8));
+  const gone = typeof removed.patch === "string" ? linesOf(removed.patch, "-") : new Set();
+  // An existing lockfile a dependency bump or a merge from main changed is no
+  // place the code went, or every removed file's finding would stay open for
+  // good; but code put in one can still run (require("./yarn.lock")). So it is
+  // set aside only when its patch is shown and adds none of the removed lines.
+  // Only known names, and only modified: a new file named like a lockfile
+  // (helpers.lock) could hold anything. Without its patch, or without the
+  // removed file's, it is not known. A shared line keeps it a candidate; none
+  // does not prove the code absent (short or edited lines escape the match).
+  const bump = (y) => typeof removed.patch === "string" && y.status === "modified" && KNOWN_LOCKFILE.test(y.filename) && typeof y.patch === "string" && ![...linesOf(y.patch, "+")].some((l) => gone.has(l));
+  const others = files.filter((y) => y !== removed && y.status !== "removed" && !bump(y));
+  // A file sent without its patch hides nothing only when it is a pure rename
+  // (no line changed) or a known binary type. Any other no-patch file may be
+  // text git diffs as binary (UTF-16, a NUL byte, a -diff attribute), which
+  // GitHub reports with additions 0, so it could hold the moved code.
+  const opaque = (y) => typeof y.patch !== "string" && !(y.status === "renamed" && Number(y.changes) === 0) && !(Number(y.additions) === 0 && BINARY_EXT.test(y.filename));
+  if (files.length >= 300 || others.some(opaque)) return undefined;
+  const adds = others.filter((y) => typeof y.patch === "string" && y.patch.split("\n").some((l) => l.startsWith("+") && l.slice(1).trim()));
+  if (!adds.length) return null;
+  if (typeof removed.patch !== "string") return undefined;
+  const hits = new Map(adds.map((y) => {
+    const there = linesOf(y.patch, "+");
+    let n = 0;
+    for (const l of gone) if (there.has(l)) n++;
+    return [y, n];
+  }));
+  return [...hits.entries()].sort((a, b) => b[1] - a[1] || a[0].patch.length - b[0].patch.length).map(([y]) => y);
+}
 // A commit reviewed at full coverage. Not the single-prompt paths' done: key.
 // The base branch is part of the mark: a retarget leaves the head the same but
 // the diff (and so what was reviewed) different.
@@ -884,7 +937,7 @@ async function stageDraft(ctx, run, save) {
     const prepared = batchPrepared(asPlan(plan, batches), i);
     const context = await contextOf(ctx, run, prepared);
     const tag = randomTag();
-    const { instructions, input } = buildPrompt({ repository: run.repo.full, title: run.title, body: run.body, prepared, tag, pass: { index: i + 1, total: batches.length }, context, conversation: renderContext(conversationBuilt, { tag, max: ctx.cfg.conversationChars }).text });
+    const { instructions, input } = buildPrompt({ repository: run.repo.full, title: run.title, body: run.body, prepared, tag, pass: { index: i + 1, total: batches.length }, context, refute: ctx.env.REFUTE_CHECKS === "on", conversation: renderContext(conversationBuilt, { tag, max: ctx.cfg.conversationChars }).text });
     const chars = instructions.length + input.length;
     const providers = createProviders(bctx.env, ctx.cfg, rotatedChain(chain, i + (b.stalls ?? 0), demoted), bctx.deps);
     const d = await draftWithChain({ providers, instructions, modelInput: input, chars, cfg: ctx.cfg, deps: bctx.deps, started, repository: run.repo.full, pr: run.pr, budget: mine });
@@ -893,6 +946,7 @@ async function stageDraft(ctx, run, save) {
     if (d.answer) {
       b.status = "drafted";
       b.stalls = 0;
+      b.blips = 0;
       b.stallWait = false;
       b.findings = Array.isArray(d.answer.findings) ? d.answer.findings.slice(0, 40) : [];
       b.drafter = { id: d.used.id, kind: d.used.kind, model: d.used.model, label: d.used.label };
@@ -910,8 +964,37 @@ async function stageDraft(ctx, run, save) {
         if ((b.draftTries = (b.draftTries ?? 0) + 1) >= MAX_TRIES) { b.status = "failed"; b.reason = d.outcomes.at(-1)?.reason ?? "no model could review it in time"; }
       }
     } else {
-      const wait = earliestWait(d.outcomes, ctx.deps.now());
-      if (wait) { b.waitUntil = wait; b.stallWait = false; }
+      // Drafters skipped as out of quota before this step reset too: the earliest reset of any.
+      const waits = [earliestWait(d.outcomes, ctx.deps.now()), ...resets].filter((x) => x > ctx.deps.now());
+      const wait = waits.length ? Math.min(...waits) : null;
+      // A model that failed for a moment (a 5xx, unreachable) may answer in a
+      // minute: try again soon, not at the next quota reset of another one
+      // (a run once waited six hours behind two Gemini 503s). Only once the
+      // blips have lasted the stall allowance does it wait for the reset.
+      const blip = d.outcomes.some((o) => o.kind === "unavailable" && !o.resetAt);
+      // Blips have a count of their own (blips), apart from the steps that
+      // ran out of time (stalls): sharing one let a single short step, at a
+      // count a long blip had raised to the limit, spend a whole try.
+      if (blip && !(wait && (b.blips ?? 0) + 1 >= STALLS_PER_TRY)) {
+        b.blips = (b.blips ?? 0) + 1;
+        const backoff = stallBackoffMs(b.blips);
+        b.waitUntil = ctx.deps.now() + backoff;
+        b.stallWait = true;
+        if (wait) b.waitUntil = Math.min(b.waitUntil, wait);
+        if (!wait && b.blips >= STALLS_PER_TRY) {
+          b.blips = 0;
+          if ((b.draftTries = (b.draftTries ?? 0) + 1) >= MAX_TRIES) { b.status = "failed"; b.reason = d.outcomes.at(-1)?.reason ?? "no model could review it"; }
+        }
+      } else if (wait) {
+        b.waitUntil = wait;
+        b.stallWait = false;
+        // A blip still going keeps its count: resetting it here would restart
+        // the retry ramp at every per-minute quota reset. So while every step
+        // ends on a blip or a quota with a reset to wait for, no try is counted
+        // and the run's 3-day cap is what ends it; each step waits for a real
+        // reset, so that is slow, not a hot loop.
+        if (!blip) b.blips = 0;
+      }
       else if ((b.draftTries = (b.draftTries ?? 0) + 1) >= MAX_TRIES) { b.status = "failed"; b.reason = d.outcomes.at(-1)?.reason ?? "no model could review it"; }
     }
     await ctx.storage.put(batchKey(run.id, i), b);
@@ -944,14 +1027,27 @@ async function next(ctx, run, save, batches, at, nextStage) {
   // run is not out of quota, so the gate stays pending until something is reviewed.
   const stalled = left.some((b) => b.stallWait && b.waitUntil > now);
   const at_ = new Date(run.waitUntil).toISOString().slice(11, 16);
+  // The pass lasts OUTAGE_PASS_MS from the run's first neutral wait (Rishi,
+  // 7 Dec: "after an hour of nothing reviewed, the check blocks merges"): a short
+  // outage blocks no one, a long one stops reading as a passed check. The hour
+  // counts from that first wait, not afresh for each outage in the run.
+  const quiet = done.size === 0 && !stalled;
+  if (quiet) run.neutralSince ??= now;
+  const overdue = quiet && now - run.neutralSince >= OUTAGE_PASS_MS;
   const delayed = stalled
     ? `Review delayed: a model did not answer in time; trying again at ${at_} UTC; ${cov.covered} of ${cov.reviewable} files reviewed so far.`
-    : `Review delayed: waiting for a model provider to reset at ${at_} UTC; ${cov.covered} of ${cov.reviewable} files reviewed so far.`;
-  const neutral = done.size === 0 && !stalled;
+    : `Review delayed: ${overdue ? "nothing reviewed for over an hour; " : ""}waiting for a model provider to reset at ${at_} UTC; ${cov.covered} of ${cov.reviewable} files reviewed so far.`;
+  const neutral = quiet && !overdue;
   // Held until a non-success write lands, so a failed write cannot clear it.
   if (neutral) run.heldSuccess = true;
   await status(ctx, run, neutral ? "success" : "pending", delayed);
   if (!neutral && run.lastStatusOk) run.heldSuccess = false;
+  // Wake when the pass runs out, so the status turns pending on time even when
+  // the provider resets hours later (the message above keeps the reset time).
+  if (neutral) run.waitUntil = Math.min(run.waitUntil, run.neutralSince + OUTAGE_PASS_MS);
+  // A pass still held (the pending write failed) is tried again within a
+  // minute, not left standing until the provider resets.
+  else if (run.heldSuccess && run.statusOk !== false) run.waitUntil = Math.min(run.waitUntil, now + 60_000);
   await save(run);
   return run.waitUntil;
 }
@@ -1275,6 +1371,9 @@ async function stageThreads(ctx, run, save) {
       }
     }
     if (judged.length) ctx.deps.log?.({ ev: "threads_judged", repository: run.repo.full, pr: run.pr, threads: judged });
+    // The PR's files, for findings outside them: kept apart from the threads
+    // state (rewritten each step), only while one waits on its comparison.
+    if (prFiles && items.some((x) => x.outside)) await ctx.storage.put(prFilesKey(run.id), [...prFiles]);
     th = { items, open: earlier + inBody.length, resolved: 0, unchecked: null, peers, gone: 0 };
     if (!items.length) return done(th);
     return again(th);
@@ -1283,6 +1382,7 @@ async function stageThreads(ctx, run, save) {
   // The diffs since each finding's commit, a few commits a step.
   const pending = [...new Set(th.items.filter((x) => x.state === "new").map((x) => x.since))];
   if (pending.length) {
+    let prSet = null;
     for (const commit of pending.slice(0, COMPARES_PER_STEP)) {
       let cmp = null;
       try {
@@ -1304,19 +1404,43 @@ async function stageThreads(ctx, run, save) {
         const f = files.find((y) => y.filename === x.path || y.previous_filename === x.path);
         if (x.outside) {
           // The PR no longer changes this file against its base. Gone, unless
-          // the file moved since the finding: then it is judged where it went.
-          const moved = f && f.status !== "removed" && f.filename !== x.path;
-          if (!moved) {
-            x.state = !f && files.length >= 300 ? "open" : f?.status === "removed" ? "fixed" : "gone";
+          // the file moved since the finding into a file the PR does change:
+          // then it is judged where it went. Moved only among files the PR
+          // does not change, it is still not this PR's code.
+          prSet ??= new Set((await ctx.storage.get(prFilesKey(run.id))) ?? []);
+          const inPr = (y) => prSet.has(y.filename);
+          const renamed = f && f.status !== "removed" && f.filename !== x.path;
+          if (f?.status === "removed") {
+            const to = movedTo(f, files);
+            if (to === undefined) { x.state = "open"; continue; }
+            if (!to || !to.some(inPr)) { x.state = "gone"; continue; }
+          } else if (!renamed || !inPr(f)) {
+            x.state = !f && files.length >= 300 ? "open" : "gone";
             continue;
           }
         }
         if (!f) { x.state = files.length >= 300 ? "open" : "untouched"; continue; }
-        // A removed file may only have moved with the problem intact: another reviewer's thread needs the models to say so.
-        if (f.status === "removed") { x.state = x.kind === "peer" ? "open" : "fixed"; continue; }
+        // A removed file may only have moved with the problem intact. GitHub
+        // misses a rename when the file changed enough: the old path is then
+        // "removed" and the new one "added". Its lines found again in an added
+        // file make it a move, judged where the code went; only a file really
+        // gone is fixed. Another reviewer's thread always needs the models.
+        if (f.status === "removed") {
+          const to = movedTo(f, files);
+          if (to === undefined) { x.state = "open"; continue; }
+          if (!to) { x.state = x.kind === "peer" ? "open" : "fixed"; continue; }
+          // A secrets file, where it was or where it went, is never shown to a model.
+          if (isSecretPath(x.path) || to.some(secretFile)) { x.state = "open"; continue; }
+          const text = to.map((y) => `=== its code may be in: ${y.filename} ===\n${shieldPatch(y.patch)}`).join("\n");
+          if (text.length > MOVED_PATCH_CHARS) { x.state = "open"; continue; }
+          x.near = text;
+          x.movedTo = to.map((y) => y.filename);
+          x.state = "judge";
+          continue;
+        }
         if (typeof f.patch !== "string") { x.state = "open"; continue; }
         // A thread on a secrets file is never shown to a model: a person decides.
-        if (isSecretPath(x.path) || isSecretPath(f.filename)) { x.state = "open"; continue; }
+        if (isSecretPath(x.path) || secretFile(f)) { x.state = "open"; continue; }
         const near = nearHunks(shieldPatch(f.patch), x.line);
         if (!near.touched) { x.state = "untouched"; continue; }
         // Cut to fit: the model would judge part of the change. A person does.
@@ -1340,7 +1464,7 @@ async function stageThreads(ctx, run, save) {
       chars += size;
     }
     const out = await judgeAddressed({
-      items: batch.map((x) => ({ id: x.id, path: x.path, finding: x.body, original: shieldPatch(x.original), since: shieldPatch(x.near), severe: x.severe })),
+      items: batch.map((x) => ({ id: x.id, path: x.path, ...(x.movedTo ? { removed_to: x.movedTo } : {}), finding: x.body, original: shieldPatch(x.original), since: shieldPatch(x.near), severe: x.severe })),
       env: ctx.env, cfg: ctx.cfg, deps: ctx.deps,
     });
     run.spend.neurons += out.neurons ?? 0;

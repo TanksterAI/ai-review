@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DRAFT_PARALLEL, STALLS_AT_ONCE, STALLS_PER_TRY, STEP_SUBREQUESTS, stallBackoffMs, dropRun, summaryText, activeRun, keepOpenFindings, listOpenFindings, mergeResults, rotatedChain, startRun, stepRun } from "../src/review-run.js";
+import { movedTo, DRAFT_PARALLEL, STALLS_AT_ONCE, STALLS_PER_TRY, STEP_SUBREQUESTS, stallBackoffMs, dropRun, summaryText, activeRun, keepOpenFindings, listOpenFindings, mergeResults, rotatedChain, startRun, stepRun } from "../src/review-run.js";
 import { config } from "../src/config.js";
 import { parseFindingsBlock } from "../src/review.js";
 import { askedFindings, memoryKv, memoryStorage, testSleep } from "./helpers.js";
@@ -74,7 +74,7 @@ function fakeModels({ flag = "worker/src/m3.js", gemini = {}, anthropic = null, 
     if (url.includes("generativelanguage")) {
       const model = decodeURIComponent(/models\/([^:]+):/.exec(url)[1]);
       const text = body.contents[0].parts[0].text;
-      calls.push({ model, files: shownFiles(text), text });
+      calls.push({ model, files: shownFiles(text), text, system: JSON.stringify(body.systemInstruction ?? body.system_instruction ?? "") });
       const over = gemini[model]?.(calls.filter((c) => c.model === model).length);
       if (over) return over;
       const findings = [];
@@ -172,6 +172,160 @@ test("a model out of quota mid-review hands its batch to the next model at once:
   assert.match(body, /Coverage: 18 of 18 reviewable files \(100%\)/);
 });
 
+test("a model that fails for a moment is tried again soon, not at another provider's quota reset hours away", async () => {
+  // As ai-review #81 on 7 Dec: one drafter 503s (a blip), the other is out for the day.
+  let blip = true;
+  const models = fakeModels({
+    gemini: {
+      "gemini-3.5-flash-lite": () => (blip ? reply(503, { error: { code: 503, status: "UNAVAILABLE", message: "overloaded" } }) : null),
+      "gemma-4-31b-it": () => geminiDay,
+    },
+    // The paid drafter is out too (credit), as no paid drafter was in #81's chain.
+    anthropic: (body, asked) => {
+      if (body.output_config?.format) return reply(200, { content: [{ type: "text", text: JSON.stringify({ verdicts: asked.map((f) => ({ id: f.id, verdict: "confirmed", severity: f.severity, suggestion_ok: false, prompt_ok: false, reason: "r" })) }) }], stop_reason: "end_turn", usage: { input_tokens: 10, output_tokens: 10 } });
+      return reply(402, { error: { type: "billing_error", message: "Your credit balance is too low" } });
+    },
+  });
+  const s = setup({ models });
+  await startRun(s.storage, s.job, s.getNow());
+  let at = null;
+  for (let i = 0; i < 20; i++) {
+    at = await stepRun(s.ctx, s.job.id);
+    if (at > s.getNow()) break;
+  }
+  assert.ok(at > s.getNow(), "it waits a little");
+  assert.ok(at - s.getNow() <= 5 * 60_000, `tried again within 5 minutes, not at the reset (waited ${Math.round((at - s.getNow()) / 60000)} min)`);
+  assert.doesNotMatch(s.github.statuses.at(-1).description, /waiting for a model provider to reset/);
+  // The blip passes: the review finishes on the model that came back.
+  blip = false;
+  for (let i = 0; i < 200 && at !== null; i++) {
+    if (at > s.getNow()) s.setNow(at);
+    at = await stepRun(s.ctx, s.job.id);
+  }
+  assert.equal(s.done.at(-1)?.gaveUp, false);
+  assert.equal(s.github.statuses.at(-1).state, "success");
+  assert.match(s.github.statuses.at(-1).description, /^Reviewed all 18 files/);
+});
+
+test("blips that outlast the stall allowance wait for the quota reset rather than failing the batch", async () => {
+  const models = fakeModels({
+    gemini: {
+      "gemini-3.5-flash-lite": () => reply(503, { error: { code: 503, status: "UNAVAILABLE", message: "overloaded" } }),
+      "gemma-4-31b-it": () => geminiDay,
+    },
+    // The paid drafter is out too (credit), as no paid drafter was in #81's chain.
+    anthropic: (body, asked) => {
+      if (body.output_config?.format) return reply(200, { content: [{ type: "text", text: JSON.stringify({ verdicts: asked.map((f) => ({ id: f.id, verdict: "confirmed", severity: f.severity, suggestion_ok: false, prompt_ok: false, reason: "r" })) }) }], stop_reason: "end_turn", usage: { input_tokens: 10, output_tokens: 10 } });
+      return reply(402, { error: { type: "billing_error", message: "Your credit balance is too low" } });
+    },
+  });
+  const s = setup({ models });
+  await startRun(s.storage, s.job, s.getNow());
+  let at = null;
+  let longest = 0;
+  for (let i = 0; i < 400; i++) {
+    at = await stepRun(s.ctx, s.job.id);
+    if (at === null) break;
+    longest = Math.max(longest, at - s.getNow());
+    if (longest > 60 * 60_000) break;
+    if (at > s.getNow()) s.setNow(at);
+  }
+  assert.ok(longest > 60 * 60_000, "in the end it waits for the reset");
+  assert.match(s.github.statuses.at(-1).description, /waiting for a model provider to reset/);
+  assert.notEqual(at, null, "the run is still going");
+  for (let i = 0; i < 5; i++) {
+    const b = await s.storage.get(`run:${s.job.id}:batch:${String(i).padStart(4, "0")}`);
+    assert.ok(b, `batch ${i} exists`);
+    assert.notEqual(b.status, "failed", `batch ${i} not failed`);
+  }
+});
+
+test("a lasting blip beside a per-minute quota neither restarts the retry ramp at each reset nor spends the batches' tries", async () => {
+  // One drafter 503s for 20 hours; the other is held by a per-minute 429 that resets each minute.
+  let calls = 0;
+  let blip = true;
+  const models = fakeModels({
+    gemini: {
+      "gemini-3.5-flash-lite": () => { calls++; return blip ? reply(503, { error: { code: 503, status: "UNAVAILABLE", message: "overloaded" } }) : null; },
+      "gemma-4-31b-it": () => reply(429, { error: { details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "60s" }] } }),
+    },
+    anthropic: (body, asked) => {
+      if (body.output_config?.format) return reply(200, { content: [{ type: "text", text: JSON.stringify({ verdicts: asked.map((f) => ({ id: f.id, verdict: "confirmed", severity: f.severity, suggestion_ok: false, prompt_ok: false, reason: "r" })) }) }], stop_reason: "end_turn", usage: { input_tokens: 10, output_tokens: 10 } });
+      return reply(402, { error: { type: "billing_error", message: "Your credit balance is too low" } });
+    },
+  });
+  const s = setup({ models });
+  const start = s.getNow();
+  await startRun(s.storage, s.job, start);
+  let at = null;
+  let atSixHours = null;
+  for (let i = 0; i < 20000; i++) {
+    at = await stepRun(s.ctx, s.job.id);
+    if (at === null) break;
+    if (atSixHours === null && at - start > 6 * 60 * 60_000) atSixHours = calls;
+    if (at - start > 20 * 60 * 60_000) break;
+    if (at > s.getNow()) s.setNow(at);
+  }
+  // Once the allowance is spent each batch waits for each reset: one try a
+  // minute per batch (5 here), not a fresh ramp after every reset (about 3,100).
+  assert.ok(atSixHours !== null && atSixHours <= 6 * 60 * 5 + 100, `six hours of tries: ${atSixHours}`);
+  assert.notEqual(at, null, "still going after 20 hours");
+  const failed = [];
+  for (let i = 0; i < 5; i++) { const b = await s.storage.get(`run:${s.job.id}:batch:${String(i).padStart(4, "0")}`); if (b?.status === "failed") failed.push(i); }
+  assert.deepEqual(failed, [], "no batch has spent its tries while the blip lasted");
+  // The blip ends: every file is reviewed.
+  blip = false;
+  for (let i = 0; i < 2000 && at !== null; i++) {
+    if (at > s.getNow()) s.setNow(at);
+    at = await stepRun(s.ctx, s.job.id);
+  }
+  assert.equal(at, null);
+  assert.match(s.github.statuses.at(-1).description, /^Reviewed all 18 files/);
+});
+
+test("once a blip ends, its count starts again: a later blip gets the whole allowance", async () => {
+  // A blip beside a per-minute quota raises the count; the blip ends but the quota
+  // stays; then a blip with nothing to wait for. It must take the full allowance
+  // of quick retries again before a try is counted.
+  let phase = "blip";
+  const minute = () => reply(429, { error: { details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "60s" }] } });
+  const models = fakeModels({
+    gemini: {
+      "gemini-3.5-flash-lite": () => (phase === "quota" ? minute() : reply(503, { error: { code: 503, status: "UNAVAILABLE", message: "overloaded" } })),
+      "gemma-4-31b-it": () => (phase === "alone" ? geminiDay : minute()),
+    },
+    anthropic: (body, asked) => {
+      if (body.output_config?.format) return reply(200, { content: [{ type: "text", text: JSON.stringify({ verdicts: asked.map((f) => ({ id: f.id, verdict: "confirmed", severity: f.severity, suggestion_ok: false, prompt_ok: false, reason: "r" })) }) }], stop_reason: "end_turn", usage: { input_tokens: 10, output_tokens: 10 } });
+      return reply(402, { error: { type: "billing_error", message: "Your credit balance is too low" } });
+    },
+  });
+  const s = setup({ models });
+  const start = s.getNow();
+  await startRun(s.storage, s.job, start);
+  const batch = (i) => s.storage.get(`run:${s.job.id}:batch:${String(i).padStart(4, "0")}`);
+  let at = null;
+  const until = async (ms) => {
+    for (let i = 0; i < 5000; i++) {
+      at = await stepRun(s.ctx, s.job.id);
+      if (at === null || at - start > ms) return;
+      if (at > s.getNow()) s.setNow(at);
+    }
+  };
+  await until(60 * 60_000);
+  assert.ok((await batch(0)).blips >= 11, "the blip used its allowance");
+  phase = "quota";
+  await until(70 * 60_000);
+  assert.equal((await batch(0)).blips, 0, "the blip is over: its count starts again");
+  phase = "alone";
+  if (at > s.getNow()) s.setNow(at);
+  // Gemma out for the day leaves the blip nothing to wait for: quick retries, then a try.
+  for (let i = 0; i < 6 && at !== null; i++) {
+    at = await stepRun(s.ctx, s.job.id);
+    if (at > s.getNow()) s.setNow(at);
+  }
+  assert.equal((await batch(0)).draftTries ?? 0, 0, "no try spent within the first few retries of a new blip");
+});
+
 test("only when every drafter is out does a batch wait, and the status says so; it finishes after the reset", async () => {
   let out = true;
   const models = fakeModels({
@@ -202,6 +356,80 @@ test("only when every drafter is out does a batch wait, and the status says so; 
   }
   assert.equal(s.github.posted.length, 1);
   assert.equal(s.github.statuses.at(-1).state, "success");
+});
+
+test("the outage pass lasts an hour: then the status is pending until a model has reviewed something", async () => {
+  // Rishi, 7 Dec: while every drafter is out and nothing is reviewed, the
+  // required status passes for at most an hour, then blocks merges.
+  let out = true;
+  const models = fakeModels({
+    gemini: { "gemini-3.5-flash-lite": () => (out ? geminiDay : null), "gemma-4-31b-it": () => (out ? geminiDay : null) },
+    anthropic: (body, asked) => {
+      if (body.output_config?.format) return reply(200, { content: [{ type: "text", text: JSON.stringify({ verdicts: asked.map((f) => ({ id: f.id, verdict: "confirmed", severity: f.severity, suggestion_ok: false, prompt_ok: false, reason: "r" })) }) }], stop_reason: "end_turn", usage: { input_tokens: 10, output_tokens: 10 } });
+      return reply(402, { error: { type: "billing_error", message: "Your credit balance is too low" } });
+    },
+  });
+  const s = setup({ models });
+  const start = s.getNow();
+  await startRun(s.storage, s.job, start);
+  let at = null;
+  for (let i = 0; i < 20; i++) {
+    at = await stepRun(s.ctx, s.job.id);
+    if (at > s.getNow()) break;
+  }
+  assert.equal(s.github.statuses.at(-1).state, "success", "a pass while the outage is new");
+  // The run wakes at the hour, though the provider resets hours later.
+  assert.ok(at <= start + 60 * 60_000 + 60_000, `wakes by the hour: ${(at - start) / 60_000} min`);
+  s.setNow(at);
+  at = await stepRun(s.ctx, s.job.id);
+  const last = s.github.statuses.at(-1);
+  assert.equal(last.state, "pending", "after an hour with nothing reviewed it blocks merges");
+  assert.match(last.description, /^Review delayed: nothing reviewed for over an hour; waiting for a model provider to reset at \d\d:\d\d UTC; 0 of 18 files reviewed so far\.$/);
+  assert.ok(at > s.getNow(), "and sleeps until the reset");
+  // The reset comes and the providers are still out: still pending, no new pass.
+  const writes = s.github.statuses.length;
+  s.setNow(at);
+  s.env.LEDGER.map.clear();
+  for (let i = 0; i < 20; i++) {
+    at = await stepRun(s.ctx, s.job.id);
+    if (at > s.getNow()) break;
+  }
+  assert.ok(s.github.statuses.length > writes, "a status was written after the reset");
+  assert.equal(s.github.statuses.at(-1).state, "pending", "no fresh hour of passing in the same run");
+  // The providers reset; the review finishes and passes.
+  out = false;
+  s.setNow(at);
+  s.env.LEDGER.map.clear();
+  for (let i = 0; i < 100 && at !== null; i++) {
+    at = await stepRun(s.ctx, s.job.id);
+    if (at > s.getNow()) s.setNow(at);
+  }
+  assert.equal(s.github.posted.length, 1);
+  assert.equal(s.github.statuses.at(-1).state, "success");
+});
+
+test("if the pending write at the hour fails, it is tried again within a minute, not at the reset", async () => {
+  const models = fakeModels({
+    gemini: { "gemini-3.5-flash-lite": () => geminiDay, "gemma-4-31b-it": () => geminiDay },
+    anthropic: () => reply(402, { error: { type: "billing_error", message: "Your credit balance is too low" } }),
+  });
+  const s = setup({ models });
+  await startRun(s.storage, s.job, s.getNow());
+  let at = null;
+  for (let i = 0; i < 20; i++) {
+    at = await stepRun(s.ctx, s.job.id);
+    if (at > s.getNow()) break;
+  }
+  assert.equal(s.github.statuses.at(-1).state, "success");
+  s.setNow(at);
+  const write = s.github.setStatus;
+  s.github.setStatus = async () => { throw new Error("github down"); };
+  at = await stepRun(s.ctx, s.job.id);
+  assert.ok(at - s.getNow() <= 60_000, `retried within a minute: ${(at - s.getNow()) / 60_000} min`);
+  s.github.setStatus = write;
+  s.setNow(at);
+  await stepRun(s.ctx, s.job.id);
+  assert.equal(s.github.statuses.at(-1).state, "pending", "the retry lands the pending status");
 });
 
 test("a file GitHub sent without its patch is diffed by the Worker and reviewed; its findings stay in the body", async () => {
@@ -777,7 +1005,7 @@ test("earlier threads: fixed ones get CodeRabbit's note and are resolved; untouc
     ownThread({ id: "PRRT_b", findingId: "bbbb2222", commentId: 72, line: 120, originalLine: 120, body: "**Minor (bug): b**\n<sub>Potential issue · finding `bbbb2222`</sub>\n\nb" }),
     // Changed near its line, but the model says the problem is still there.
     ownThread({ id: "PRRT_c", findingId: "cccc3333", commentId: 73, originalLine: 21, body: "**Minor (bug): c**\n<sub>Potential issue · finding `cccc3333`</sub>\n\nc" }),
-    // Its file was deleted: addressed, without asking a model.
+    // Its file was deleted while another file changed: the judge decides whether its code went there (here: no, fixed).
     ownThread({ id: "PRRT_d", findingId: "dddd4444", commentId: 74, path: "worker/src/gone.js", body: "**Minor (bug): d**\n<sub>Potential issue · finding `dddd4444`</sub>\n\nd" }),
     // Already resolved, and one written at this very head: neither is looked at.
     ownThread({ id: "PRRT_e", resolved: true }),
@@ -785,12 +1013,12 @@ test("earlier threads: fixed ones get CodeRabbit's note and are resolved; untouc
     // The model is unsure: open, never resolved on a guess.
     ownThread({ id: "PRRT_g", findingId: "eeee5555", commentId: 75, body: "**Minor (bug): g**\n<sub>Potential issue · finding `eeee5555`</sub>\n\ng" }),
   ];
-  const since = () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }, { filename: "worker/src/gone.js", status: "removed" }] });
-  const models = judging({ "t:PRRT_a": "fixed", "t:PRRT_c": "present" });
+  const since = () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }, { filename: "worker/src/gone.js", status: "removed", patch: "@@ -1,3 +0,0 @@\n-export const goneOne = \"first deleted line\";\n-export const goneTwo = \"second deleted line\";\n-export const goneSix = \"third deleted line\";" }] });
+  const models = judging({ "t:PRRT_a": "fixed", "t:PRRT_c": "present", "t:PRRT_d": "fixed" });
   const s = setup({ github: threadsGithub({ files: SMALL, threads, since }), models, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
   await runAll(s);
   // Items are named by their thread: one finding can have two threads.
-  assert.deepEqual(models.judged.map((l) => l.map((x) => x.id)), [["t:PRRT_a", "t:PRRT_c", "t:PRRT_g"]]);
+  assert.deepEqual(models.judged.map((l) => l.map((x) => x.id)), [["t:PRRT_a", "t:PRRT_c", "t:PRRT_d", "t:PRRT_g"]]);
   // This review's own thread is not compared with anything.
   assert.equal(s.github.calls.some((c) => c.startsWith("compare:a")), false);
   // The model saw the finding, the original code and the change near it, as data.
@@ -855,10 +1083,11 @@ test("earlier threads: no secret reaches the model that judges them, and a threa
   const threads = [
     ownThread({ diffHunk: `@@ -18,3 +18,3 @@\n+const apiKey = "${KEY}";` }),
     ownThread({ id: "PRRT_s", findingId: "ffff6666", commentId: 76, path: ".env", line: 1, originalLine: 1, diffHunk: "@@ -0,0 +1 @@\n+TOKEN=dotenv-secret-value", body: "**Minor (bug): s**\n<sub>Potential issue · finding `ffff6666`</sub>\n\ns" }),
+    ownThread({ id: "PRRT_r", findingId: "ffff7777", commentId: 77, path: "config/app.conf", line: 1, originalLine: 1, diffHunk: "@@ -0,0 +1 @@\n+DB_PASSWORD=hunter2", body: "**Minor (bug): r**\n<sub>Potential issue · finding `ffff7777`</sub>\n\nr" }),
   ];
   const near = `@@ -19,3 +19,3 @@\n keep();\n-const bound = n + 1;\n+const bound = n; // ${KEY}\n more();`;
-  const since = () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: near }, { filename: ".env", status: "modified", patch: "@@ -1 +1 @@\n-TOKEN=dotenv-secret-value\n+TOKEN=other-secret-value" }] });
-  const models = judging({ "t:PRRT_a": "fixed", "t:PRRT_s": "fixed" });
+  const since = () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: near }, { filename: ".env", status: "modified", patch: "@@ -1 +1 @@\n-TOKEN=dotenv-secret-value\n+TOKEN=other-secret-value" }, { filename: "config/app.conf", previous_filename: ".env.local", status: "renamed", patch: "@@ -1 +1 @@\n-DB_PASSWORD=hunter2\n+DB_PASSWORD=hunter3" }] });
+  const models = judging({ "t:PRRT_a": "fixed", "t:PRRT_s": "fixed", "t:PRRT_r": "fixed" });
   const s = setup({ github: threadsGithub({ files: SMALL, threads, since }), models, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
   await runAll(s);
   const sent = JSON.stringify(models.judged);
@@ -866,6 +1095,7 @@ test("earlier threads: no secret reaches the model that judges them, and a threa
   assert.ok(!sent.includes(KEY), "the key in the old hunk and in the change since is blanked");
   assert.ok(!sent.includes("dotenv-secret-value") && !sent.includes("other-secret-value"));
   assert.ok(!s.github.resolved.includes("PRRT_s"), "a person decides on the secrets file's thread");
+  assert.ok(!sent.includes("hunter"), "a file renamed from a secrets file is not sent either");
 });
 
 test("a secrets file GitHub sent without a patch is never fetched, never stored and never counted against the limit", async () => {
@@ -923,6 +1153,144 @@ test("findings with no thread (outside the diff) are kept as open findings, and 
     : { status: "diverged", merge_base_commit: { sha: MERGE_BASE }, files: [] });
   await runAll(later);
   assert.deepEqual(await listOpenFindings(later.storage), []);
+});
+
+test("movedTo: gone only for a pure deletion; anything else that adds text is where it may have gone, all of it judged", () => {
+  const removed = { filename: "src/old.js", status: "removed", patch: "@@ -1,4 +0,0 @@\n-const total = items.reduce((s, x) => s + x.price, 0);\n-if (total > limit) throw new Error('over the limit');\n-return { total, items: items.map((x) => x.id) };\n-// a comment line long enough to count" };
+  const add = (filename, patch, status = "added", extra = {}) => ({ filename, status, patch, ...extra });
+  const names = (r) => r && r.map((y) => y.filename);
+  const moved = add("src/new/place.js", "@@ -0,0 +1,5 @@\n+// moved here\n+const total = items.reduce((s, x) => s + x.price, 0);\n+if (total > limit) throw new Error('over the limit');\n+return { total, items: items.map((x) => x.id) };\n+// a comment line long enough to count");
+  const other = add("src/unrelated.js", "@@ -0,0 +1,1 @@\n+export const one = 1111111;");
+  // Gone: nothing else adds text (a pure deletion, or only binary files or deletions besides).
+  assert.equal(movedTo(removed, [removed]), null);
+  assert.equal(movedTo(removed, [removed, { filename: "x.js", status: "removed", patch: "@@\n-a" }, { filename: "logo.png", status: "added", additions: 0 }]), null);
+  assert.equal(movedTo(removed, [removed, add("y.js", "@@ -1,2 +1,1 @@\n-a\n b", "modified")]), null, "a file that only removes lines adds nothing");
+  // Anything else: every file that adds text, those holding its lines first.
+  assert.deepEqual(names(movedTo(removed, [removed, other, moved])), ["src/new/place.js", "src/unrelated.js"]);
+  // A rewrite no line match finds (renamed variables, a formatter run, JS to TS) is still judged.
+  const rewritten = add("src/new.ts", "@@ -0,0 +1,2 @@\n+const sum: number = list.reduce((acc: number, it: Item) => acc + it.cost, 0);\n+if (sum > max) throw new RangeError('limit');");
+  assert.deepEqual(names(movedTo(removed, [removed, rewritten])), ["src/new.ts"]);
+  // Not known: something not shown may hold it.
+  assert.equal(movedTo(removed, [removed, other, { filename: "big.js", status: "added", additions: 900 }]), undefined);
+  assert.equal(movedTo(removed, [removed, other, ...Array.from({ length: 298 }, (_, k) => add(`f${k}.js`, "@@\n+x"))]), undefined);
+  assert.equal(movedTo({ ...removed, patch: undefined }, [removed, other]), undefined, "its own patch not sent, while text was added");
+  // Text git diffs as binary (UTF-16, a NUL byte, a -diff attribute) arrives with no patch and additions 0.
+  assert.equal(movedTo(removed, [removed, { filename: "src/new/place.js", status: "added", additions: 0 }]), undefined, "a no-patch text file may hold the code");
+  assert.equal(movedTo(removed, [removed, other, { filename: "data.csv", status: "modified" }]), undefined, "missing additions is not proof of none");
+  assert.equal(movedTo(removed, [removed, { filename: "a.js", previous_filename: "b.js", status: "renamed", changes: 0 }]), null, "a pure rename hides nothing");
+  assert.equal(movedTo(removed, [removed, { filename: "a.js", previous_filename: "b.js", status: "renamed", changes: 4 }]), undefined, "a rename with changes and no patch may");
+  assert.equal(movedTo(removed, [removed, { filename: "pnpm-lock.yaml", status: "modified", additions: 4000 }]), undefined, "a lockfile with no patch cannot be checked: a person decides");
+  assert.equal(movedTo(removed, [removed, { filename: "pnpm-lock.yaml", status: "added", additions: 4000 }]), undefined, "a new file named like a lockfile may hold it");
+  assert.equal(movedTo(removed, [removed, { filename: "src/helpers.lock", status: "modified", additions: 40 }]), undefined, "any other .lock file may hold it");
+  assert.equal(movedTo(removed, [removed, add("package-lock.json", "@@ -1,2 +1,2 @@\n-  \"version\": \"1.0.0\"\n+  \"version\": \"1.0.1\"", "modified")]), null, "a bumped lockfile with its patch is no place it went either");
+  assert.deepEqual(names(movedTo(removed, [removed, add("package-lock.json", "@@\n+  \"lodash\": \"4.17.22\"", "modified"), moved])), ["src/new/place.js"], "only the real candidates are judged");
+  assert.deepEqual(names(movedTo(removed, [removed, add("pkg/yarn.lock", moved.patch, "modified")])), ["pkg/yarn.lock"], "a lockfile that adds the removed lines is where it went");
+  assert.equal(movedTo({ ...removed, patch: undefined }, [removed, add("pkg/yarn.lock", moved.patch, "modified")]), undefined, "the removed file's patch not sent: a lockfile cannot be checked against it");
+  assert.deepEqual(names(movedTo(removed, [removed, add("package-lock.json", "@@\n+  \"lodash\": \"4.17.22\"", "added")])), ["package-lock.json"], "a new lockfile is a candidate even when it shares no line");
+  // Exact names only, anchored at both ends.
+  assert.equal(movedTo(removed, [removed, { filename: "my-package-lock.json", status: "modified", additions: 3 }]), undefined);
+  assert.equal(movedTo(removed, [removed, { filename: "yarn.lock.js", status: "modified", additions: 3 }]), undefined);
+  assert.deepEqual(names(movedTo(removed, [removed, add("my-package-lock.json", "@@\n+  \"x\": 1", "modified")])), ["my-package-lock.json"]);
+  assert.deepEqual(names(movedTo(removed, [removed, add("yarn.lock.js", "@@\n+  \"x\": 1", "modified")])), ["yarn.lock.js"]);
+  assert.equal(movedTo(removed, [removed, { filename: "data/cache.db", status: "added", additions: 40 }]), undefined, "a binary-named file that adds lines may be text");
+  assert.equal(movedTo({ ...removed, patch: undefined }, [removed]), null, "its own patch not sent, nothing else");
+  // Ordering among files holding none of its lines: the shortest first.
+  const longer = add("src/zz.js", "@@\n+" + "x".repeat(200));
+  assert.deepEqual(names(movedTo(removed, [removed, longer, other])), ["src/unrelated.js", "src/zz.js"]);
+});
+
+test("a finding on a file GitHub lists as removed, whose code moved to an added file, is judged there, not closed as fixed", async () => {
+  const NEXT = "f".repeat(40);
+  // Not severe: one model's "fixed" settles it (a severe one needs a second provider's too).
+  const finding = { id: "e8e8e8e8", path: "src/old.js", line: 2, text: "over-limit check is wrong", sha: HEAD, severe: false };
+  const key = "e8e8e8e8@src/old.js:2";
+  const run = async (verdict) => {
+    const models = judging({ [`b:${key}`]: verdict });
+    // The PR moved the file: its list names the old path (removed) and the new one (added).
+    const moved = [{ filename: "src/old.js", status: "removed", additions: 0, deletions: 4, patch: "@@ -1,4 +0,0 @@\n-x" }, { filename: "src/new/place.js", status: "added", additions: 5, deletions: 0, patch: "@@ -0,0 +1,1 @@\n+x" }];
+    const s = setup({ github: threadsGithub({ files: [...SMALL, ...moved], pr: { head: { sha: NEXT } } }), models, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+    await keepOpenFindings(s.storage, [finding]);
+    const plain = s.github.compare.bind(s.github);
+    s.github.compare = async (r, base, head) => (base === HEAD
+      ? { status: "ahead", files: [
+        { filename: "src/old.js", status: "removed", patch: "@@ -1,4 +0,0 @@\n-const total = items.reduce((s, x) => s + x.price, 0);\n-if (total > limit) throw new Error('over the limit');\n-return { total, items: items.map((x) => x.id) };\n-// a comment line long enough to count" },
+        { filename: "src/new/place.js", status: "added", patch: "@@ -0,0 +1,5 @@\n+// moved here\n+const total = items.reduce((s, x) => s + x.price, 0);\n+if (total > limit) throw new Error('over the limit');\n+return { total, items: items.map((x) => x.id) };\n+// a comment line long enough to count" },
+      ] }
+      : plain(r, base, head));
+    await runAll(s);
+    return { judged: models.judged.flat().filter((x) => x.id === `b:${key}`), open: (await listOpenFindings(s.storage)).map((f) => f.path) };
+  };
+  const kept = await run("open");
+  assert.equal(kept.judged.length, 1, "judged against where the code went");
+  assert.match(kept.judged[0].since, /over the limit/, "the judge sees the moved code");
+  assert.equal(kept.judged[0].path, "src/old.js");
+  assert.deepEqual(kept.judged[0].removed_to, ["src/new/place.js"], "the judge is told the code moved, and where");
+  assert.deepEqual(kept.open, ["src/old.js"], "the problem moved with it: still open");
+  const fixed = await run("fixed");
+  assert.deepEqual(fixed.open, [], "the judge says fixed: closed");
+});
+
+test("a moved file's finding is never shown to a model when either path is a secrets file, or the moved code is too long", async () => {
+  const NEXT = "f".repeat(40);
+  const run = async (from, to, extra = 0, prev = null) => {
+    const models = judging({});
+    const moved = [{ filename: from, status: "removed", additions: 0, deletions: 4, patch: "@@ -1,4 +0,0 @@\n-x" }, { filename: to, status: "added", additions: 4, deletions: 0, patch: "@@ -0,0 +1,1 @@\n+x" }];
+    const s = setup({ github: threadsGithub({ files: [...SMALL, ...moved], pr: { head: { sha: NEXT } } }), models, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+    await keepOpenFindings(s.storage, [{ id: "f9f9f9f9", path: from, line: 2, text: "x", sha: HEAD, severe: false }]);
+    const plain = s.github.compare.bind(s.github);
+    const pad = extra ? "\n" + Array.from({ length: extra }, (_, k) => `+const pad${k} = "${"y".repeat(60)}";`).join("\n") : "";
+    s.github.compare = async (r, base, head) => (base === HEAD
+      ? { status: "ahead", files: [{ filename: from, status: "removed", patch: "@@ -1,4 +0,0 @@\n-const total = items.reduce((s, x) => s + x.price, 0);\n-if (total > limit) throw new Error('over the limit');\n-return { total, items: items.map((x) => x.id) };\n-// a comment line long enough to count" }, { filename: to, ...(prev ? { status: "renamed", previous_filename: prev } : { status: "added" }), patch: "@@ -0,0 +1,4 @@\n+const total = items.reduce((s, x) => s + x.price, 0);\n+if (total > limit) throw new Error('over the limit');\n+return { total, items: items.map((x) => x.id) };\n+// a comment line long enough to count" + pad }] }
+      : plain(r, base, head));
+    await runAll(s);
+    return { judged: models.judged.flat().length, open: (await listOpenFindings(s.storage)).length };
+  };
+  assert.deepEqual(await run(".env", "config/app.conf"), { judged: 0, open: 1 }, "a removed secrets file: a person decides");
+  assert.deepEqual(await run("src/old.js", ".env.production"), { judged: 0, open: 1 }, "moved into a secrets file: a person decides");
+  assert.deepEqual(await run("src/old.js", "config/app.conf", 0, ".env"), { judged: 0, open: 1 }, "moved into a file renamed from a secrets file: a person decides");
+  assert.deepEqual(await run("src/old.js", "src/new.js", 400), { judged: 0, open: 1 }, "too long to show whole: a person decides");
+  assert.deepEqual(await run("src/old.js", "src/new.js"), { judged: 1, open: 1 }, "control: an ordinary move is judged");
+});
+
+test("a body finding outside the PR's files whose file moved only among files the PR doesn't change is closed; moved into one it does change, it is judged", async () => {
+  const NEXT = "f".repeat(40);
+  const run = async (to) => {
+    const models = judging({});
+    const s = setup({ github: threadsGithub({ files: SMALL, pr: { head: { sha: NEXT }, changed_files: SMALL.length } }), models, job: { full: true }, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+    await keepOpenFindings(s.storage, [{ id: "a1a1a1a1", path: "lib/base.js", line: 2, text: "came from main", sha: HEAD, severe: false }]);
+    const plain = s.github.compare.bind(s.github);
+    s.github.compare = async (r, base, head) => (base === HEAD
+      ? { status: "ahead", files: [{ filename: "lib/base.js", status: "removed", patch: "@@ -1,4 +0,0 @@\n-const total = items.reduce((s, x) => s + x.price, 0);\n-if (total > limit) throw new Error('over the limit');\n-return { total, items: items.map((x) => x.id) };\n-// a comment line long enough to count" }, { filename: to, status: "added", patch: "@@ -0,0 +1,4 @@\n+const total = items.reduce((s, x) => s + x.price, 0);\n+if (total > limit) throw new Error('over the limit');\n+return { total, items: items.map((x) => x.id) };\n+// a comment line long enough to count" }] }
+      : plain(r, base, head));
+    await runAll(s);
+    return { judged: models.judged.flat().length, open: (await listOpenFindings(s.storage)).map((f) => f.path), body: s.github.summaries.at(-1).body };
+  };
+  const away = await run("lib/elsewhere.js");
+  assert.deepEqual([away.judged, away.open], [0, []], "still not this PR's code: closed");
+  assert.match(away.body, /1 finding on files this pull request no longer changes closed/);
+  const into = await run("worker/src/m3.js");
+  assert.deepEqual([into.judged, into.open], [1, ["lib/base.js"]], "now in a file this PR changes: judged");
+});
+
+test("not known where a removed file's code went: the finding stays open, unjudged, in the PR's files and outside them", async () => {
+  const NEXT = "f".repeat(40);
+  // The removed file came without its patch while another text file changed: it may have moved there.
+  const since = { status: "ahead", files: [{ filename: "src/old.js", status: "removed", deletions: 40 }, { filename: "src/new.js", status: "added", additions: 40, patch: "@@ -0,0 +1,1 @@\n+export const a = 'somewhere';" }] };
+  const run = async (inPr) => {
+    const models = judging({});
+    const files = inPr ? [...SMALL, { filename: "src/old.js", status: "removed", additions: 0, deletions: 40, patch: "@@ -1 +0,0 @@\n-x" }] : SMALL;
+    const s = setup({ github: threadsGithub({ files, pr: { head: { sha: NEXT }, changed_files: files.length } }), models, job: { full: true }, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5" } });
+    await keepOpenFindings(s.storage, [{ id: "b2b2b2b2", path: "src/old.js", line: 2, text: "x", sha: HEAD, severe: false }]);
+    const plain = s.github.compare.bind(s.github);
+    s.github.compare = async (r, base, head) => (base === HEAD ? since : plain(r, base, head));
+    await runAll(s);
+    return { judged: models.judged.flat().length, open: (await listOpenFindings(s.storage)).length, body: s.github.summaries.at(-1).body };
+  };
+  const a = await run(true);
+  assert.deepEqual([a.judged, a.open], [0, 1], "in the PR's files: open for a person, never fixed");
+  const b = await run(false);
+  assert.deepEqual([b.judged, b.open], [0, 1], "outside them: open, never closed as gone");
+  assert.doesNotMatch(b.body, /no longer changes closed/);
 });
 
 test("a full review closes body findings on files the pull request no longer changes, and keeps the rest", async () => {
@@ -1331,6 +1699,16 @@ test("context and conversation: both reach the drafter and the verifier, each is
   assert.match(d2, /<<<BEGIN OTHER PEOPLE AND BOTS ON THIS PULL REQUEST/);
   assert.match(noCtx.github.posted[0].body, /- Context: off; models saw the diff only\./);
   assert.match(noCtx.github.posted[0].body, /- Conversation: read/);
+});
+
+test("REFUTE_CHECKS=on adds the refutation pass to the drafting prompt; unset, it is not there", async () => {
+  const on = contextScenario({ env: { REFUTE_CHECKS: "on" } });
+  await runAll(on);
+  const prompt = (s) => { const c = s.models.calls.find((x) => x.files?.includes("src/auth.js")); return `${c.system}\n${c.text}`; };
+  assert.match(prompt(on), /try to defeat it/);
+  const off = contextScenario();
+  await runAll(off);
+  assert.doesNotMatch(prompt(off), /try to defeat it/);
 });
 
 test("context: CONTEXT=off sends the diff alone, reads nothing extra, and says so", async () => {
