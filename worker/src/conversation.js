@@ -161,16 +161,18 @@ export function buildContext({ conv = null, ci = null, lessons = [], ourLogin })
 // This App's own status is the review being run now: not news to itself.
 // A failing check's annotations shown, at most.
 const MAX_NOTES = 5;
+// The worst first, so five shown are the five that matter most.
+const rank = (level) => ({ failure: 0, warning: 1, notice: 2 })[level] ?? 3;
 export function summariseCi(ci, ourLogin) {
   if (!ci) return null;
   const ours = (name) => /tankster ai review/i.test(String(name ?? "")) || bare(name) === bare(ourLogin);
   const failed = (c) => ["failure", "timed_out", "startup_failure"].includes(c);
   const items = [];
-  for (const c of ci.checks ?? []) {
+  for (const [at, c] of (ci.checks ?? []).entries()) {
     if (ours(c.name)) continue;
     const state = c.status && c.status !== "completed" ? "pending" : failed(c.conclusion) ? "failing" : c.conclusion === "success" ? "passing" : "other";
     // A failing check's own line annotations, where it says the problem is.
-    const notes = state === "failing" ? (ci.annotations ?? []).filter((a) => a?.check === c.name).slice(0, MAX_NOTES).map((a) => ({ path: snippet(a.path, 160), line: Number.isInteger(a.line) ? a.line : null, level: snippet(a.level, 20), message: snippet(a.message, 200) })) : [];
+    const notes = state === "failing" ? (ci.annotations ?? []).filter((a) => a?.at === at && a.message).sort((x, y) => rank(x.level) - rank(y.level)).slice(0, MAX_NOTES).map((a) => ({ path: snippet(a.path, 160), line: Number.isInteger(a.line) ? a.line : null, level: snippet(a.level, 20), message: snippet(a.message, 200) })) : [];
     items.push({ kind: "check", name: String(c.name ?? "").slice(0, 80), state, detail: state === "failing" ? snippet([c.title, c.summary].filter(Boolean).join(": "), 200) : "", ...(notes.length ? { notes } : {}) });
   }
   for (const s of ci.statuses ?? []) {
