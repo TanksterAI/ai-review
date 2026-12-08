@@ -196,6 +196,8 @@ function fenceOpenAfter(lines) {
   return open;
 }
 const EARLIER_NOTE = new RegExp(`^${ADDRESSED_MARK} Addressed in (?:commit [0-9a-f]{7}|commits [0-9a-f]{7} to [0-9a-f]{7})$`);
+/** One line of a comment is this App's "✅ Addressed in …" note, exactly as addressedNote writes it. */
+export const isAddressedNote = (line) => EARLIER_NOTE.test(String(line ?? "").trimEnd());
 
 /**
  * Asks the first model of ADDRESSED_CHAIN that can answer; items marked

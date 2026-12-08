@@ -47,7 +47,7 @@ import { groundFindings } from "./grounding.js";
 import { applyVerdicts, verifyFindings } from "./verify.js";
 import { SEVERITIES, buildPrompt, classifyFindings, codeSpan, placeComments, priority, renderReview, titleLine } from "./review.js";
 import { ADDRESSED_MARK, addressedNote, findingIdOf, judgeAddressed, nearHunks, nitpickFinding, severeFinding } from "./addressed.js";
-import { MAX_POSTED, POSTED, postedMeta } from "./resolution.js";
+import { MAX_POSTED, POSTED, baseIdOf, postedMeta } from "./resolution.js";
 import { isRefusal } from "./effects.js";
 import { DEFAULT_SLUG } from "./webhook.js";
 import { createMemory, searchTerms } from "./memory.js";
@@ -127,20 +127,25 @@ export const REOPENED = "reopened:";
 // found fixed, or that a writer's resolve/approve vouched for (ACCEPTED +
 // thread id): it no longer holds back approval (pr-state.js decide). It is
 // kept until the thread is reopened or the PR merges.
-// Posted inline findings, by id, with their drafter, verifiers and severity
-// (resolution.js counts them when the PR merges). At most MAX_POSTED a PR.
+// Posted inline findings, by base id (collision suffixes off: resolution.js
+// baseIdOf), with their drafter, verifiers and severity (resolution.js counts
+// them when the PR merges). The first post keeps its drafter: a full review
+// that posts the same finding again changes nothing, and never takes the
+// credit. At most MAX_POSTED a PR, counting new findings only.
 export async function keepPosted(storage, comments, inline) {
   const byId = new Map(inline.map((f) => [f.id, f]));
-  const have = (await storage.list({ prefix: POSTED })).size;
-  const entries = [];
+  const have = new Set((await storage.list({ prefix: POSTED })).keys());
+  const entries = new Map();
   for (const c of comments) {
     const id = findingIdOf(c.body);
     const f = id && byId.get(id);
-    if (!f || have + entries.length >= MAX_POSTED) continue;
-    entries.push([`${POSTED}${id}`, postedMeta(f)]);
+    const key = f && `${POSTED}${baseIdOf(id)}`;
+    if (!key || have.has(key) || entries.has(key) || have.size + entries.size >= MAX_POSTED) continue;
+    entries.set(key, postedMeta(f));
   }
-  for (let i = 0; i < entries.length; i += 128) await storage.put(Object.fromEntries(entries.slice(i, i + 128)));
-  return entries.length;
+  const list = [...entries];
+  for (let i = 0; i < list.length; i += 128) await storage.put(Object.fromEntries(list.slice(i, i + 128)));
+  return list.length;
 }
 
 export const ACCEPTED = "accepted:";

@@ -387,6 +387,16 @@ test("healthz lists the providers and what is out of quota, never a key", async 
   assert.equal(body.providers[1].exhausted_until, null);
 });
 
+test("healthz shows the resolution counts at merge when there are some, and null when there are none", async () => {
+  const e = env(aiReturning(answer), { GEMINI_API_KEY: "k", DRAFT_CHAIN: "gemini:g" });
+  assert.equal((await (await worker.fetch(new Request("https://x/healthz"), e)).json()).resolution, null);
+  await e.LEDGER.put("resolution:v1", JSON.stringify({ since: "t", prs: 1, at: "t", buckets: { "gemini:g|unverified|minor": { posted: 4, fixed: 1, byPerson: 1, open: 2, unknown: 0 } } }));
+  const body = await (await worker.fetch(new Request("https://x/healthz"), e)).json();
+  assert.equal(body.resolution.posted, 4);
+  assert.equal(body.resolution.rate, 0.25);
+  assert.equal(body.resolution.byDrafter["gemini:g"].fixed, 1);
+});
+
 test("healthz shows the latest shadow evaluation when there is one, and nothing when there is not", async () => {
   const e = env(aiReturning(answer), { GEMINI_API_KEY: "k", DRAFT_CHAIN: "gemini:g" });
   const none = await (await worker.fetch(new Request("https://x/healthz"), e)).json();

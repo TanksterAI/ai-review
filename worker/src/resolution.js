@@ -5,17 +5,22 @@
 // verified, and by severity.
 //
 // When a review posts its inline findings, each one's drafter, verifiers and
-// severity are kept in the PR's object (POSTED + finding id). When the PR
-// merges, its own threads are read once and each kept finding is counted:
-//   fixed     its thread carries this App's "✅ Addressed in …" note (a later
-//             commit fixed it, and a second model agreed);
-//   byPerson  someone resolved the thread without such a note (a judgement
-//             call: fixed by hand, or set aside as wrong);
-//   open      still open at merge (ignored, or not worth fixing).
-// A kept finding whose thread is gone counts as unknown. Only counts leave
+// severity are kept in the PR's object (POSTED + the finding's base id, the
+// first post's drafter keeping it). When the PR merges, its own threads are
+// read once and each kept finding is counted, over every thread of its id
+// (a re-review can post it again; a collision suffix, -2, is the same one):
+//   fixed     a thread carries this App's "✅ Addressed in …" note (a later
+//             commit fixed it, and a second model agreed), and no person
+//             reopened that thread after;
+//   open      otherwise, a thread is still open at merge (ignored, or not
+//             worth fixing);
+//   byPerson  otherwise, its threads were resolved without such a note:
+//             by hand, or by a writer's resolve command (a judgement call:
+//             fixed by hand, or set aside as wrong).
+// A kept finding with no thread left counts as unknown. Only counts leave
 // the object: no repository, title, path or model text.
 
-import { ADDRESSED_MARK } from "./addressed.js";
+import { isAddressedNote } from "./addressed.js";
 import { SEVERITIES } from "./review.js";
 import { isKvDailyLimit } from "./kv-limit.js";
 
@@ -38,37 +43,62 @@ export function postedMeta(f) {
 /** The bucket a finding is counted in: drafter | verifiers (or "unverified") | severity. */
 export const bucketOf = (m) => `${m.d}|${m.v.length ? m.v.join("+") : "unverified"}|${m.s}`;
 
-/** fixed, byPerson or open, from the App's own thread (as effects.ownThreads gives it). */
-export function outcomeOf(thread, botLogin) {
-  if (!thread) return "unknown";
-  if (String(thread.body ?? "").split("\n").some((l) => l.startsWith(`${ADDRESSED_MARK} Addressed in `))) return "fixed";
-  if (!thread.resolved) return "open";
-  const by = String(thread.resolvedBy ?? "").toLowerCase().replace(/\[bot\]$/, "");
-  return by && by === String(botLogin ?? "").toLowerCase().replace(/\[bot\]$/, "") ? "fixed" : "byPerson";
+const SEVERITY_WORD = (s) => s === "unknown" || KNOWN_SEVERITY.has(s);
+const PROVIDER_WORD = (d) => d === "unknown" || ID.test(d);
+/** A bucket key as bucketOf makes one, and nothing else (it is read back from storage). */
+export function isBucket(k) {
+  const parts = String(k ?? "").split("|");
+  if (parts.length !== 3) return false;
+  const [d, v, s] = parts;
+  return PROVIDER_WORD(d) && (v === "unverified" || (v.split("+").length <= 3 && v.split("+").every((x) => ID.test(x)))) && SEVERITY_WORD(s);
 }
 
+/** A finding id without its collision suffixes (aaaaaaaa-2-2 is aaaaaaaa). */
+export const baseIdOf = (id) => String(id ?? "").replace(/(?:-\d+)+$/, "");
+
+/** One thread: fixed, byPerson or open (reopened: thread ids a person reopened). */
+export function outcomeOf(thread, reopened = new Set()) {
+  if (!thread) return "unknown";
+  const noted = String(thread.body ?? "").split("\n").some(isAddressedNote);
+  if (noted && !reopened.has(thread.id)) return "fixed";
+  return thread.resolved ? "byPerson" : "open";
+}
+
+// Over all of a finding's threads: fixed beats open beats byPerson.
+const RANK = { fixed: 0, open: 1, byPerson: 2, unknown: 3 };
+
 /** Counts for one merged pull request, from the kept {d, v, s} by finding id: { bucket: { posted, fixed, byPerson, open, unknown } }. */
-export function tallyMerge(posted, threads, botLogin) {
+export function tallyMerge(posted, threads, reopened = new Set()) {
   const byId = new Map();
-  for (const t of threads ?? []) if (t?.findingId && !byId.has(t.findingId)) byId.set(t.findingId, t);
+  for (const t of threads ?? []) {
+    if (!t?.findingId) continue;
+    const id = baseIdOf(t.findingId);
+    const o = outcomeOf(t, reopened);
+    if (!byId.has(id) || RANK[o] < RANK[byId.get(id)]) byId.set(id, o);
+  }
   const rows = {};
-  for (const [id, kept] of posted) {
+  const seen = new Set();
+  for (const [rawId, kept] of posted) {
+    const id = baseIdOf(rawId);
+    if (seen.has(id)) continue;
+    seen.add(id);
     // As keepPosted stored it ({d, v, s}), checked again: it came back from storage.
     const m = postedMeta({ draftedBy: kept?.d, verifiedBy: kept?.v, severity: kept?.s });
     const row = (rows[bucketOf(m)] ??= { posted: 0, fixed: 0, byPerson: 0, open: 0, unknown: 0 });
     row.posted += 1;
-    row[outcomeOf(byId.get(id), botLogin)] += 1;
+    row[byId.get(id) ?? "unknown"] += 1;
   }
   return rows;
 }
 
 /** Adds one PR's counts to the running record (pure; the caller stores it). */
 export function addTally(doc, rows, at) {
-  const out = doc && typeof doc === "object" && doc.buckets && typeof doc.buckets === "object" ? { ...doc, buckets: { ...doc.buckets } } : { since: at, prs: 0, buckets: {} };
+  const out = doc && typeof doc === "object" && doc.buckets && typeof doc.buckets === "object" ? { ...doc, buckets: Object.assign(Object.create(null), doc.buckets) } : { since: at, prs: 0, buckets: Object.create(null) };
   let any = false;
   for (const [k, r] of Object.entries(rows ?? {})) {
-    if (!/^[^|]+\|[^|]+\|[a-z]+$/.test(k) || !Number.isInteger(r?.posted) || r.posted < 1) continue;
-    const b = { posted: 0, fixed: 0, byPerson: 0, open: 0, unknown: 0, ...(out.buckets[k] ?? {}) };
+    if (!isBucket(k) || !Number.isInteger(r?.posted) || r.posted < 1) continue;
+    const b = { posted: 0, fixed: 0, byPerson: 0, open: 0, unknown: 0 };
+    for (const o of ["posted", ...OUTCOMES]) if (Number.isInteger(out.buckets[k]?.[o])) b[o] = out.buckets[k][o];
     b.posted += r.posted;
     for (const o of OUTCOMES) b[o] += Number.isInteger(r[o]) ? r[o] : 0;
     out.buckets[k] = b;
@@ -84,13 +114,16 @@ export function addTally(doc, rows, at) {
  */
 export function resolutionHealth(doc) {
   if (!doc?.buckets) return null;
+  const n = (x) => (Number.isInteger(x) && x >= 0 ? x : 0);
   const sum = (pick) => {
-    const g = {};
+    // No prototype: a key read back from storage can never reach Object's.
+    const g = Object.create(null);
     for (const [k, b] of Object.entries(doc.buckets)) {
+      if (!isBucket(k)) continue;
       const key = pick(k.split("|"));
       const r = (g[key] ??= { posted: 0, fixed: 0, byPerson: 0, open: 0, unknown: 0 });
-      r.posted += b.posted ?? 0;
-      for (const o of OUTCOMES) r[o] += b[o] ?? 0;
+      r.posted += n(b?.posted);
+      for (const o of OUTCOMES) r[o] += n(b?.[o]);
     }
     for (const r of Object.values(g)) r.rate = r.posted ? Math.round((r.fixed / r.posted) * 1000) / 1000 : null;
     return g;

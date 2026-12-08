@@ -19,7 +19,7 @@ import { findingIdOf, nitpickFinding } from "./addressed.js";
 import { parseHeader } from "./labels.js";
 import { summariseCi } from "./conversation.js";
 import { POSTED, RESOLUTION_KEY, addTally, tallyMerge } from "./resolution.js";
-import { ACCEPTED, LEFT_OPEN, MAX_RUN_LIFE_MS, REOPENED, RUN, RUN_META, SUMMARY_BASE, SUMMARY_KEY, SUMMARY_NOTICE, withNotice, acceptThreads, acceptedSet, activeRun, clearOpenFindings, clearPrefix, dropRun, leaveOpen, leftOpenSet, listOpenFindings, refusedForGood, reopenMark, startRun, stepRun } from "./review-run.js";
+import { ACCEPTED, LEFT_OPEN, MAX_RUN_LIFE_MS, REOPENED, RUN, RUN_META, SUMMARY_BASE, SUMMARY_KEY, SUMMARY_NOTICE, withNotice, acceptThreads, acceptedSet, activeRun, clearOpenFindings, clearPrefix, dropRun, leaveOpen, leftOpenSet, listOpenFindings, refusedForGood, reopenMark, reopenedSet, startRun, stepRun } from "./review-run.js";
 
 // Resolves one of the App's threads for a writer's command: true, false, or
 // REFUSED when GitHub will not let the App resolve it (isRefusal). The
@@ -536,10 +536,14 @@ export class PrState {
       await this.ctx.storage.put("state", st);
       // Merged: what the reviewer kept about it is of no more use.
       // The findings it posted are counted once their threads are read (the
-      // outbox, so a failed read is retried); a PR closed unmerged counts none.
-      const posted = await this.ctx.storage.list({ prefix: POSTED });
+      // outbox, so a failed read is retried), with the threads a person
+      // reopened (read now: their marks are cleared below). Closed unmerged,
+      // they are kept (at most MAX_POSTED), so a PR reopened and merged
+      // later still counts them.
+      const posted = ev.merged ? await this.ctx.storage.list({ prefix: POSTED }) : new Map();
       if (posted.size) {
-        if (ev.merged) await this.outbox({ type: "resolution", posted: [...posted].map(([k, v]) => [k.slice(POSTED.length), v]) });
+        const reopened = [...(await reopenedSet(this.ctx.storage))];
+        await this.outbox({ type: "resolution", posted: [...posted].map(([k, v]) => [k.slice(POSTED.length), v]), reopened });
         await this.deleteAll([...posted.keys()]);
       }
       if (ev.merged) {
@@ -1121,13 +1125,13 @@ export class PrState {
       return this.reviewNow(fx, item, st, { full: item.cmd === "full review", text: "Review triggered." });
     }
     if (item.type === "resolution") {
-      if (!key || !Array.isArray(item.posted) || !item.posted.length) return undefined;
-      const threads = await fx.ownThreads(key.repo, key.pr, slug);
-      const rows = tallyMerge(new Map(item.posted), threads, slug);
       const kv = this.env?.LEDGER;
-      if (!kv) return undefined;
-      // A read-modify-write of one record: two merges in the same moment can
-      // lose one PR's counts, which a count can bear.
+      if (!key || !kv || !Array.isArray(item.posted) || !item.posted.length) return undefined;
+      const threads = await fx.ownThreads(key.repo, key.pr, slug);
+      const rows = tallyMerge(new Map(item.posted), threads, new Set(Array.isArray(item.reopened) ? item.reopened : []));
+      // A read-modify-write of one record: two merges close together can lose
+      // one PR's counts (KV reads may be up to a minute old where another
+      // merge wrote), which a count can bear.
       let doc = null;
       try { doc = JSON.parse((await kv.get(RESOLUTION_KEY)) ?? "null"); } catch { doc = null; }
       await kv.put(RESOLUTION_KEY, JSON.stringify(addTally(doc, rows, new Date(this.now()).toISOString())));
