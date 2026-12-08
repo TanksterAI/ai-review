@@ -85,7 +85,7 @@ async function readLimited(request, max) {
 }
 
 const brief = (f) => ({ path: f.path, line: f.line ?? null, severity: f.severity, title: f.title });
-const gone = (stage, f, reason, status) => ({ stage, ...brief(f ?? {}), ...(status ? { status } : {}), reason: String(reason ?? "").slice(0, 300) });
+const gone = (stage, f, reason, status) => ({ stage, ...brief(f ?? {}), ...(status ? { status } : {}), ...(f?.verdictCause ? { cause: f.verdictCause } : {}), reason: String(reason ?? "").slice(0, 300) });
 
 export async function handleBench(request, env, deps = {}) {
   if (request.method !== "POST") return json(405, { status: "rejected", reason: "POST only" });

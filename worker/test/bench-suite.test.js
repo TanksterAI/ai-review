@@ -314,6 +314,7 @@ test("through benchTick with the checker on: a real bug it refutes is counted as
   assert.ok(out.summary, JSON.stringify(out));
   assert.equal(out.summary.found, 0);
   assert.deepEqual([out.summary.draftedFound, out.summary.lostGrounding, out.summary.lostChecker], [1, 0, 1]);
+  assert.deepEqual(out.summary.lostWhy, { refuted: 1 }, "the cause travels from the checker through the bench response");
   assert.match(out.summary.refusedReal[0].reason, /guards the divisor/);
   assert.equal(out.summary.refusedReal[0].case, "c0");
 });
@@ -331,6 +332,7 @@ test("through benchTick: a major real bug the first checker confirms and the sec
   const out = await benchTick(e, { effects: repoFiles('{"id":"r1"}', suite(1)), now: () => NOW, sleep: (ms) => (ms >= 60_000 ? new Promise(() => {}) : Promise.resolve()), fetch: split });
   assert.ok(out.summary, JSON.stringify(out));
   assert.equal(out.summary.lostChecker, 1);
+  assert.deepEqual(out.summary.lostWhy, { "second-refuted": 1 });
   assert.match(out.summary.refusedReal[0].reason, /refuted it: the loop never reaches zero/);
 });
 
@@ -341,4 +343,83 @@ test("labels in bench/suite.json are narrow, so a nearby finding cannot stand in
   const wide = [];
   for (const c of suite.cases) for (const d of c.defects ?? []) if (d.to - d.from + 1 > MAX_WIDTH) wide.push(`${c.id} ${d.path}:${d.from}-${d.to}`);
   assert.deepEqual(wide, [], `a label over ${MAX_WIDTH} lines lets any finding near it count as finding the defect`);
+});
+
+test("stageLosses: each real bug the checker refused is counted by its cause", async () => {
+  const { stageLosses, totals, summarise } = await import("../src/bench-suite.js");
+  const defects = [{ path: "a.js", from: 10, to: 10 }, { path: "a.js", from: 40, to: 40 }, { path: "b.js", from: 5, to: 5 }, { path: "c.js", from: 9, to: 9 }];
+  const body = {
+    shown: [{ path: "a.js", line: 10 }],
+    hidden: [
+      { path: "a.js", line: 40, status: "unconfirmed", cause: "unsure", reason: "x" },
+      { path: "a.js", line: 41, status: "refuted", cause: "refuted", reason: "x" },
+      { path: "b.js", line: 5, status: "unconfirmed", cause: "second-refuted", reason: "x" },
+      { path: "c.js", line: 9, status: "unconfirmed", reason: "x" },
+      // A refusal of a bug that was also shown is no loss.
+      { path: "a.js", line: 10, status: "refuted", cause: "refuted", reason: "x" },
+    ],
+  };
+  const l = stageLosses(defects, body);
+  assert.equal(l.lostChecker, 3);
+  // One cause per lost bug: the first hidden finding on it; none given is "other".
+  assert.deepEqual(l.lostWhy, { unsure: 1, "second-refuted": 1, other: 1 });
+  const r1 = { id: "k1", rep: 0, split: "tune", ok: true, defects: 4, found: 1, shown: 1, tp: 1, fp: 0, ...l };
+  const r2 = { ...r1, id: "k2", split: "holdout", lostWhy: { unsure: 2 } };
+  assert.deepEqual(totals([r1, r2]).lostWhy, { unsure: 3, "second-refuted": 1, other: 1 });
+  const s = summarise([r1, r2], 2, 1);
+  assert.deepEqual(s.splits.holdout.lostWhy, { unsure: 2 });
+  // A cause that is not one of the fixed words (model text, say) is "other", never kept.
+  assert.deepEqual(stageLosses([{ path: "a.js", from: 3, to: 3 }], { shown: [], hidden: [{ path: "a.js", line: 3, cause: "the model says so" }] }).lostWhy, { other: 1 });
+  assert.deepEqual(totals([{ ...r1, lostWhy: { "free text": 4, unsure: 1 } }]).lostWhy, { unsure: 1 });
+  assert.deepEqual(totals([{ ...r1, lostWhy: { unsure: "3", refuted: 1 } }]).lostWhy, { refuted: 1 }, "a count that is not a number is dropped");
+  // Nothing lost: no lostWhy.
+  assert.equal(stageLosses(defects, { shown: [], hidden: [] }).lostWhy, undefined);
+});
+
+test("the checker's loss causes are counts only, and reach /healthz", async () => {
+  const store = new Map();
+  const e = { LEDGER: { async get(k) { return store.get(k) ?? null; }, async put(k, v) { store.set(k, v); }, async delete(k) { store.delete(k); } } };
+  await e.LEDGER.put("bench:last", JSON.stringify({ id: "r9", at: "x", recall: 0.5, lostChecker: 2, lostWhy: { unsure: 2 }, splits: { tune: { lostChecker: 2, lostWhy: { unsure: 2 } } } }));
+  const h = await lastBench(e);
+  assert.deepEqual(h.lostWhy, { unsure: 2 });
+});
+
+test("lostWhy always adds up to lostChecker: causes come from the same one-finding-per-defect matching", async () => {
+  const { stageLosses } = await import("../src/bench-suite.js");
+  const sum = (o) => Object.values(o ?? {}).reduce((a, b) => a + b, 0);
+  const two = [{ path: "a.js", from: 10, to: 10 }, { path: "a.js", from: 12, to: 12 }];
+  // One shown and one hidden finding between two defects: one bug lost, to the hidden one's cause.
+  const a = stageLosses(two, { shown: [{ path: "a.js", line: 11 }], hidden: [{ path: "a.js", line: 11, cause: "unsure" }] });
+  assert.equal(a.lostChecker, 1);
+  assert.deepEqual(a.lostWhy, { unsure: 1 });
+  // One hidden finding near two defects answers only one of them.
+  const b = stageLosses(two, { shown: [], hidden: [{ path: "a.js", line: 11, cause: "unsure" }] });
+  assert.equal(b.lostChecker, 1);
+  assert.deepEqual(b.lostWhy, { unsure: 1 });
+  // Random cases: the two counts never differ.
+  let seed = 7;
+  const rand = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+  const causes = ["refuted", "unsure", "second-refuted", "second-unsure", "second-missing", "no-verdict"];
+  for (let i = 0; i < 3000; i++) {
+    const defects = Array.from({ length: 1 + rand(4) }, () => { const f = rand(30); return { path: "a.js", from: f, to: f + rand(3) }; });
+    const at = () => ({ path: "a.js", line: rand(34) });
+    const body = {
+      shown: Array.from({ length: rand(4) }, at),
+      hidden: Array.from({ length: rand(5) }, () => ({ ...at(), cause: causes[rand(causes.length)] })),
+      dropped: Array.from({ length: rand(3) }, at),
+    };
+    const l = stageLosses(defects, body);
+    assert.equal(sum(l.lostWhy), l.lostChecker, JSON.stringify({ defects, body }));
+  }
+});
+
+test("applyVerdicts: a finding with no verdict at all is hidden as no-verdict; one confirmed twice has no cause", async () => {
+  const { applyVerdicts, verifyFindings } = await import("../src/verify.js");
+  const classified = { inline: [{ id: "x", path: "a.js", line: 1, severity: "minor", title: "t", body: "b" }], general: [] };
+  const { hidden } = applyVerdicts(classified, [], new Map());
+  assert.equal(hidden[0].verdictCause, "no-verdict");
+  const shownTwice = applyVerdicts(classified, [], new Map([["x", { status: "confirmed", by: ["a", "b"], why: "confirmed by a and b", severity: "major", suggestionOk: true, promptOk: true }]]));
+  assert.equal(shownTwice.hidden.length, 0);
+  assert.equal(shownTwice.shown.inline[0].verdictCause, undefined);
+  void verifyFindings;
 });

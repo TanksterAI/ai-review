@@ -32,6 +32,7 @@
 //
 // Only totals reach /healthz (lastBench): no path, title or finding text.
 
+import { CAUSES } from "./verify.js";
 import { runBench, cleanChain } from "./bench.js";
 import { isKvDailyLimit } from "./kv-limit.js";
 
@@ -157,7 +158,32 @@ export function stageLosses(defects, body) {
   const hit = (f, d) => f.path === d.path && Number.isInteger(f.line) && f.line >= d.from - LINE_SLACK && f.line <= d.to + LINE_SLACK;
   const refusedReal = hidden.filter((f) => defects.some((d) => hit(f, d)) && !shown.some((g) => defects.some((d) => hit(f, d) && hit(g, d))))
     .slice(0, 3).map((f) => ({ path: f.path, line: f.line, status: f.status, reason: String(f.reason ?? "").slice(0, 160) }));
-  return { draftedFound: drafted, lostGrounding: drafted - grounded, lostChecker: grounded - kept, ...(refusedReal.length ? { refusedReal } : {}) };
+  // Each real bug the checker refused, by the cause of the refusal that would
+  // have found it: the shown findings are matched to defects first (as
+  // scoreCase does), then the hidden ones may answer the defects still open.
+  // Augmenting never unmatches a defect, so the defects the hidden findings
+  // end up owning number exactly lostChecker. A word not in CAUSES is "other".
+  const lostWhy = {};
+  const pool = [...shown, ...hidden];
+  const owner = new Array(pool.length).fill(-1);
+  const place = (di, seen, upTo) => {
+    for (let fi = 0; fi < upTo; fi++) {
+      if (seen[fi] || !hit(pool[fi], defects[di])) continue;
+      seen[fi] = true;
+      if (owner[fi] < 0 || place(owner[fi], seen, upTo)) { owner[fi] = di; return true; }
+    }
+    return false;
+  };
+  const placed = new Set();
+  for (let di = 0; di < defects.length; di++) if (place(di, new Array(pool.length).fill(false), shown.length)) placed.add(di);
+  for (let di = 0; di < defects.length; di++) if (!placed.has(di)) place(di, new Array(pool.length).fill(false), pool.length);
+  for (let fi = shown.length; fi < pool.length; fi++) {
+    if (owner[fi] < 0) continue;
+    const c = pool[fi].cause;
+    const why = CAUSES.includes(c) ? c : "other";
+    lostWhy[why] = (lostWhy[why] ?? 0) + 1;
+  }
+  return { draftedFound: drafted, lostGrounding: drafted - grounded, lostChecker: grounded - kept, ...(Object.keys(lostWhy).length ? { lostWhy } : {}), ...(refusedReal.length ? { refusedReal } : {}) };
 }
 
 export function totals(results) {
@@ -166,6 +192,7 @@ export function totals(results) {
     if (!r.ok) { t.failed += 1; continue; }
     t.defects += r.defects; t.found += r.found; t.shown += r.shown; t.tp += r.tp; t.fp += r.fp;
     if (Number.isFinite(r.draftedFound)) { t.draftedFound = (t.draftedFound ?? 0) + r.draftedFound; t.lostGrounding = (t.lostGrounding ?? 0) + r.lostGrounding; t.lostChecker = (t.lostChecker ?? 0) + r.lostChecker; }
+    for (const [k, n] of Object.entries(r.lostWhy ?? {})) if ((CAUSES.includes(k) || k === "other") && Number.isFinite(n)) { t.lostWhy ??= {}; t.lostWhy[k] = (t.lostWhy[k] ?? 0) + n; }
   }
   for (const r of results) { t.usd += num(r.usd); t.neurons += num(r.neurons); }
   t.usd = Math.round(t.usd * 10_000) / 10_000;
@@ -195,7 +222,7 @@ export function summarise(results, nCases, repeats) {
     const rs = results.filter((r) => r.rep === rep);
     if (rs.length === nCases && rs.every((r) => r.ok)) complete.push(totals(rs));
   }
-  const pick = (t) => ({ defects: t.defects, found: t.found, shown: t.shown, tp: t.tp, recall: t.recall, precision: t.precision, ...(t.draftedFound !== undefined ? { draftedFound: t.draftedFound, lostGrounding: t.lostGrounding, lostChecker: t.lostChecker } : {}) });
+  const pick = (t) => ({ defects: t.defects, found: t.found, shown: t.shown, tp: t.tp, recall: t.recall, precision: t.precision, ...(t.draftedFound !== undefined ? { draftedFound: t.draftedFound, lostGrounding: t.lostGrounding, lostChecker: t.lostChecker } : {}), ...(t.lostWhy ? { lostWhy: t.lostWhy } : {}) });
   // A few of the checker's refusals of real bugs, to read why it refused them.
   // Kept in the stored summary only: /healthz is public and shows totals,
   // never paths or the checker's words (lastBench's keep list leaves it out).
@@ -292,7 +319,7 @@ export async function lastBench(env) {
     const last = readJson(await env.LEDGER.get(LAST));
     const run = readJson(await env.LEDGER.get(RUN));
     if (!last && !run) return null;
-    const keep = (o) => Object.fromEntries(["id", "refute", "at", "stopped", "of", "cases", "failed", "defects", "found", "shown", "tp", "fp", "usd", "neurons", "recall", "precision", "draftedFound", "lostGrounding", "lostChecker", "incomplete", "repeats", "completeRepeats", "spread", "splits"].filter((k) => o?.[k] !== undefined).map((k) => [k, o[k]]));
+    const keep = (o) => Object.fromEntries(["id", "refute", "at", "stopped", "of", "cases", "failed", "defects", "found", "shown", "tp", "fp", "usd", "neurons", "recall", "precision", "draftedFound", "lostGrounding", "lostChecker", "lostWhy", "incomplete", "repeats", "completeRepeats", "spread", "splits"].filter((k) => o?.[k] !== undefined).map((k) => [k, o[k]]));
     return { ...keep(last), ...(run ? { running: { id: run.id, done: run.next, of: run.of } } : {}) };
   } catch (e) {
     // The daily KV limit is the route's to report (503), not a missing value.

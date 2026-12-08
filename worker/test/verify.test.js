@@ -365,7 +365,7 @@ test("the time budget: a few findings without a verdict are unconfirmed; most of
   assert.deepEqual(rp.outcome, { kind: "ok" });
   assert.equal(rp.late, true, "the footer then says the cost is at least what it shows");
   assert.deepEqual([0, 1, 2].map((i) => statusOf(rp, p.classified, i).status), ["confirmed", "confirmed", "unconfirmed"]);
-  assert.deepEqual(statusOf(rp, p.classified, 2), { status: "unconfirmed", by: [], why: "no verdict in time", severity: "minor", suggestionOk: false, promptOk: false });
+  assert.deepEqual(statusOf(rp, p.classified, 2), { status: "unconfirmed", by: [], why: "no verdict in time", cause: "no-verdict", severity: "minor", suggestionOk: false, promptOk: false });
   // Two of three late: more than half, so the review waits.
   const most = services({ anthropic: all("confirmed"), delay: (f) => (f.length === 2 ? 200 : 0) });
   const m = setup(twoFiles, {}, most, timer);
@@ -480,4 +480,27 @@ test("no verifier call starts after the deadline, not even a fallback after a fa
   const r = await s.run();
   assert.equal(svc.calls.length, 1, "only the call made before the deadline");
   assert.equal(r.outcome.kind, "unavailable");
+});
+
+test("every finding the checker does not confirm says why, as a fixed cause the bench can count", async () => {
+  // First pass: refuted, and uncertain (an unknown verdict counts as uncertain).
+  const refuted = setup([minor], {}, services({ anthropic: all("refuted") }));
+  assert.equal(statusOf(await refuted.run(), refuted.classified).cause, "refuted");
+  const unsure = setup([minor], {}, services({ anthropic: all("uncertain") }));
+  assert.equal(statusOf(await unsure.run(), unsure.classified).cause, "unsure");
+  // A severe finding Haiku confirms goes to Sonnet: refuted there, uncertain there, or Sonnet unavailable.
+  const by = (second) => services({ anthropic: (model, f) => (model === "claude-haiku-5-5" ? all("confirmed")(model, f) : second(model, f)) });
+  const secondRefuted = setup([major], {}, by(all("refuted")));
+  assert.equal(statusOf(await secondRefuted.run(), secondRefuted.classified).cause, "second-refuted");
+  const secondUnsure = setup([major], {}, by(all("uncertain")));
+  assert.equal(statusOf(await secondUnsure.run(), secondUnsure.classified).cause, "second-unsure");
+  const secondMissing = setup([major], {}, by(() => ({ status: 500, body: {} })));
+  assert.equal(statusOf(await secondMissing.run(), secondMissing.classified).cause, "second-missing");
+  // A confirmed finding has no cause.
+  const ok = setup([minor], {}, services({ anthropic: all("confirmed") }));
+  assert.equal(statusOf(await ok.run(), ok.classified).cause, undefined);
+  // The cause travels with the hidden finding.
+  const r = await refuted.run();
+  const { hidden } = applyVerdicts(refuted.classified, [], r.verdicts);
+  assert.equal(hidden[0].verdictCause, "refuted");
 });
