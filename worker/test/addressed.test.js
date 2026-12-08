@@ -278,6 +278,11 @@ test("addressedNote replaces its earlier note on a later commit instead of stack
   for (const [open, fence] of [["Finding\n\n```md\n~~~\n✅ Addressed in commit abc1234", "```"], ["Finding\n\n````md\n```\n✅ Addressed in commit abc1234", "````"], ["Finding\n\n```md\n``` not a close\n✅ Addressed in commit abc1234", "```"]]) {
     assert.equal(addressedNote(open, "1111111" + "0".repeat(33)), `${open}\n${fence}\n\n✅ Addressed in commit 1111111`, open);
   }
+  // A fence inside a list item is closed inside the item, at its indent.
+  const listed = "- Example:\n  ```md\n  sample";
+  const inList = addressedNote(listed, "1111111" + "0".repeat(33));
+  assert.equal(inList, `${listed}\n  \`\`\`\n\n✅ Addressed in commit 1111111`);
+  assert.equal(addressedNote(inList, "2222222" + "0".repeat(33)), `${listed}\n  \`\`\`\n\n✅ Addressed in commit 2222222`);
   // Closed with a longer fence of the same marker: the trailing note is replaced.
   const closed = "Finding\n\n```md\nx\n````\n\n✅ Addressed in commit abc1234";
   assert.equal(addressedNote(closed, "1111111" + "0".repeat(33)), "Finding\n\n```md\nx\n````\n\n✅ Addressed in commit 1111111");

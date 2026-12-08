@@ -166,7 +166,9 @@ export function addressedNote(body, sha, first = null) {
   // block is closed first, so the note sits outside it and the next call
   // finds it at the end and replaces it.
   const open = fenceOpenAfter(lines);
-  if (open) return `${text}\n${open.ch.repeat(open.len)}\n\n${note}`;
+  // Closed at the opening fence's indent, so a fence inside a list item is
+  // closed inside that item.
+  if (open) return `${text}\n${open.indent}${open.ch.repeat(open.len)}\n\n${note}`;
   let end = lines.length;
   let notes = 0;
   while (end > 0 && (lines[end - 1].trim() === "" || EARLIER_NOTE.test(lines[end - 1]))) {
@@ -176,17 +178,17 @@ export function addressedNote(body, sha, first = null) {
   if (!notes) return `${text}\n\n${note}`;
   return `${lines.slice(0, end).join("\n")}\n\n${note}`;
 }
-// The fenced code block these lines leave open, {ch, len}, or null
+// The fenced code block these lines leave open, {ch, len, indent}, or null
 // (CommonMark: a fence closes only with the same character, at least as long,
 // and nothing but spaces or tabs after).
 function fenceOpenAfter(lines) {
   let open = null;
   for (const l of lines) {
     // [^\n]*, not .*: an info string may hold U+2028 or U+2029.
-    const m = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/.exec(l);
+    const m = /^( {0,3})(`{3,}|~{3,})([^\n]*)$/.exec(l);
     if (!m) continue;
-    const [ch, len, rest] = [m[1][0], m[1].length, m[2]];
-    if (!open) { if (!(ch === "`" && rest.includes("`"))) open = { ch, len }; }
+    const [indent, ch, len, rest] = [m[1], m[2][0], m[2].length, m[3]];
+    if (!open) { if (!(ch === "`" && rest.includes("`"))) open = { ch, len, indent }; }
     else if (ch === open.ch && len >= open.len && /^[ \t]*$/.test(rest)) open = null;
   }
   return open;
