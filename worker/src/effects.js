@@ -564,10 +564,41 @@ export function createEffects(env, deps = {}) {
         }
       };
       const base = `/repos/${ORG}/${name}`;
-      const checks = await read("checks", `${base}/commits/${sha}/check-runs?per_page=100`, (r) => { if ((r?.total_count ?? 0) > 100) truncated = true; return (r?.check_runs ?? []).map((c) => ({ name: c.name, status: c.status, conclusion: c.conclusion, title: c.output?.title ?? "", summary: String(c.output?.summary ?? "").slice(0, 400) })); });
+      const failingIds = [];
+      const checks = await read("checks", `${base}/commits/${sha}/check-runs?per_page=100`, (r) => {
+        if ((r?.total_count ?? 0) > 100) truncated = true;
+        return (r?.check_runs ?? []).map((c, at) => {
+          // Not this App's own check: summariseCi never shows it, so it must
+          // not use one of the two annotation reads.
+          if (FAILED_CHECK.has(c.conclusion) && Number.isSafeInteger(c.id) && !OWN_CHECK.test(String(c.name ?? ""))) failingIds.push([c.id, c.name, at]);
+          return { name: c.name, status: c.status, conclusion: c.conclusion, title: c.output?.title ?? "", summary: String(c.output?.summary ?? "").slice(0, 400) };
+        });
+      });
+      // Where the failing checks say the problem is (a linter's or a test
+      // runner's line annotations): two checks, ten lines each, at most.
+      // Best effort: a check whose annotations cannot be read just has none,
+      // and "annotations" is named once among the parts not read. Each one
+      // keeps the place of its check in `checks` (at), since two checks can
+      // share a name. GitHub Actions' own runner notes (path ".github", such
+      // as "Process completed with exit code 1") point at no code: left out.
+      const annotations = [];
+      for (const [id, check, at] of failingIds.slice(0, MAX_ANNOTATED_CHECKS)) {
+        try {
+          const list = await app.call("GET", `${base}/check-runs/${id}/annotations?per_page=${MAX_ANNOTATIONS}`, { token });
+          // Not a list throws here too (no slice), and is named like a refusal.
+          for (const a of list.slice(0, MAX_ANNOTATIONS)) {
+            if (typeof a?.path !== "string" || !a.path || a.path === ".github") continue;
+            const message = [a.title, a.message].filter((x) => typeof x === "string" && x.trim()).join(": ").slice(0, 400);
+            if (!message) continue;
+            annotations.push({ check: String(check ?? ""), at, path: a.path, line: Number.isInteger(a.start_line) && a.start_line > 0 ? a.start_line : null, level: ANNOTATION_LEVELS.has(a.annotation_level) ? a.annotation_level : "notice", message });
+          }
+        } catch {
+          if (!missing.includes("annotations")) missing.push("annotations");
+        }
+      }
       const statuses = await read("statuses", `${base}/commits/${sha}/status?per_page=100`, (r) => (r?.statuses ?? []).map((x) => ({ context: x.context, state: x.state, description: x.description ?? "" })));
       const runs = await read("workflow runs", `${base}/actions/runs?head_sha=${sha}&per_page=30`, (r) => (r?.workflow_runs ?? []).map((x) => ({ name: x.name, status: x.status, conclusion: x.conclusion, event: x.event })));
-      return { checks, statuses, runs, missing, truncated };
+      return { checks, statuses, runs, missing, truncated, annotations };
     },
 
     // Throws with refused set when GitHub will not let the App resolve the
@@ -672,6 +703,14 @@ export const isRefusal = (e) => e?.refused === true;
 // repository.pullRequest.reviewThreads.nodes.<i>.resolvedBy, and nothing else.
 const RESOLVER_FIELD = (p) => p.length === 6 && p[0] === "repository" && p[1] === "pullRequest" && p[2] === "reviewThreads"
   && p[3] === "nodes" && Number.isInteger(p[4]) && p[5] === "resolvedBy";
+// Check conclusions that count as failing, and how much of their annotations is read.
+const FAILED_CHECK = new Set(["failure", "timed_out", "startup_failure"]);
+const MAX_ANNOTATED_CHECKS = 2;
+const MAX_ANNOTATIONS = 10;
+// This App's own check run, by name (as conversation.js summariseCi tells it).
+const OWN_CHECK = /tankster ai review/i;
+const ANNOTATION_LEVELS = new Set(["failure", "warning", "notice"]);
+
 const THREADS_QUERY = `query($owner: String!, $name: String!, $pr: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $pr) {

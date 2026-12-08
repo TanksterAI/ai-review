@@ -652,3 +652,73 @@ test("the canonical kit's blob id comes from its folder's listing on the default
   assert.equal(await createEffects({}, { app: fakeApp(() => ({ type: "file", sha: "f".repeat(40) })) }).defaultBranchFileSha("TanksterAI/mcp-workers", "shared/observability.ts"), null);
   await assert.rejects(createEffects({}, { app: fakeApp(() => err(500)) }).defaultBranchFileSha("TanksterAI/mcp-workers", "shared/a.ts"));
 });
+
+test("ciState: the line annotations of up to two failing checks are read, ten each; a failed read leaves them out", async () => {
+  const sha = "a".repeat(40);
+  const runs = [
+    { id: 10, name: "docs", status: "completed", conclusion: "success", output: { title: "", summary: "" } },
+    { id: 11, name: "lint", status: "completed", conclusion: "failure", output: { title: "2 errors", summary: "" } },
+    { id: 12, name: "test", status: "completed", conclusion: "failure", output: { title: "T", summary: "" } },
+    { id: 13, name: "types", status: "completed", conclusion: "timed_out", output: { title: "", summary: "" } },
+    { id: 14, name: "build", status: "completed", conclusion: "success", output: { title: "", summary: "" } },
+  ];
+  const app = fakeApp((m, path) => {
+    if (path.endsWith("/check-runs/11/annotations?per_page=10")) return [
+      { path: ".github", start_line: 1, end_line: 1, annotation_level: "failure", title: "", message: "Process completed with exit code 1." },
+      { start_line: 2, annotation_level: "failure", message: "no path" },
+      { path: 5, start_line: 2, annotation_level: "failure", message: "not a path" },
+      { path: "src/z.js", start_line: 4, annotation_level: "warning", title: " ", message: "" },
+      { path: ".github/workflows/ci.yml", start_line: 3, annotation_level: "failure", message: "bad workflow key" },
+      { path: "src/a.js", start_line: 7, end_line: 9, annotation_level: "failure", title: "no-undef", message: "'x' is not defined" },
+      { path: "src/b.js", start_line: null, annotation_level: "weird", message: "whole file" },
+      ...Array.from({ length: 10 }, (_, i) => ({ path: `src/n${i}.js`, start_line: 1, annotation_level: "notice", message: `n${i}` })),
+    ];
+    if (path.endsWith("/check-runs/12/annotations?per_page=10")) return err(500);
+    if (path.includes("/check-runs")) return { check_runs: runs };
+    if (path.includes("/status")) return { statuses: [] };
+    if (path.includes("/actions/runs")) return { workflow_runs: [] };
+    return {};
+  });
+  const ci = await createEffects({}, { app }).ciState("TanksterAI/x", sha);
+  // The runner's own ".github" note, one with no path and one with no text
+  // are left out; the line is where it starts; an unknown level is a notice;
+  // ten are read at most (so n3 and later never arrive).
+  // A workflow file's own annotation is about code in the repository: kept.
+  assert.deepEqual(ci.annotations[0], { check: "lint", at: 1, path: ".github/workflows/ci.yml", line: 3, level: "failure", message: "bad workflow key" });
+  assert.deepEqual(ci.annotations.slice(1, 3), [
+    { check: "lint", at: 1, path: "src/a.js", line: 7, level: "failure", message: "no-undef: 'x' is not defined" },
+    { check: "lint", at: 1, path: "src/b.js", line: null, level: "notice", message: "whole file" },
+  ]);
+  assert.deepEqual(ci.annotations.slice(3).map((a) => a.path), ["src/n0.js", "src/n1.js", "src/n2.js"]);
+  // Two failing checks at most, and never a passing one.
+  const asked = app.log.calls.filter((c) => c.path.includes("/annotations")).map((c) => c.path);
+  assert.deepEqual(asked, ["/repos/TanksterAI/x/check-runs/11/annotations?per_page=10", "/repos/TanksterAI/x/check-runs/12/annotations?per_page=10"]);
+  // The checks themselves keep their shape (no id, no annotations).
+  assert.deepEqual(Object.keys(ci.checks[0]), ["name", "status", "conclusion", "title", "summary"]);
+  // The 500 is named, once, among the parts not read.
+  assert.deepEqual(ci.missing, ["annotations"]);
+});
+
+test("ciState: a timed-out or never-started check is failing too; a refused or odd answer is named once and fails nothing", async () => {
+  const sha = "a".repeat(40);
+  const runs = [
+    // This App's own failing check is never read: it is not shown.
+    { id: 20, name: "Tankster AI Review", status: "completed", conclusion: "failure", output: {} },
+    { id: 21, name: "slow", status: "completed", conclusion: "timed_out", output: {} },
+    { id: 22, name: "broken", status: "completed", conclusion: "startup_failure", output: {} },
+  ];
+  for (const answer of [() => err(404), () => err(403), () => ({ message: "not a list" })]) {
+    const app = fakeApp((m, path) => {
+      if (path.includes("/annotations")) return answer();
+      if (path.includes("/check-runs")) return { check_runs: runs };
+      if (path.includes("/status")) return { statuses: [] };
+      if (path.includes("/actions/runs")) return { workflow_runs: [] };
+      return {};
+    });
+    const ci = await createEffects({}, { app }).ciState("TanksterAI/x", sha);
+    assert.deepEqual(app.log.calls.filter((c) => c.path.includes("/annotations")).map((c) => c.path), ["/repos/TanksterAI/x/check-runs/21/annotations?per_page=10", "/repos/TanksterAI/x/check-runs/22/annotations?per_page=10"]);
+    assert.deepEqual(ci.annotations, []);
+    assert.deepEqual(ci.missing, ["annotations"]);
+    assert.equal(ci.checks.length, 3);
+  }
+});
