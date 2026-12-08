@@ -4,5 +4,5 @@
   "verify_chain": "anthropic:claude-haiku-5-5",
   "escalate_chain": "anthropic:claude-opus-5-5",
   "repeats": 1,
-  "max_usd": 1
+  "max_usd": 0.8
 }
