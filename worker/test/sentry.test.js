@@ -1,7 +1,8 @@
 // Errors to Sentry (src/sentry.js, through the kit's strict mode). The kit's own tests, in
 // TanksterAI/mcp-workers, pin what an event may hold; these pin the wiring: a failure in the real
 // handler or the Durable Object's alarm reaches Sentry without its message, the runtime still sees
-// the error, and the vendored kit is the canonical copy.
+// the error. Whether the vendored kit is still the canonical copy is the coverage check's job
+// (sentry-coverage.js), which names a copy that differs.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import worker from "../src/index.js";
@@ -73,4 +74,15 @@ test("a Durable Object reset by a deploy is not reported; any other error is", a
   await report({ SENTRY_DSN: DSN }, new Error("Durable Object reset because its code was updated. (not quite)"), "alarm", { fetch });
   assert.equal(calls.length, 1);
   noLeak(allText(calls));
+});
+
+test("a deploy reset in the alarm is still thrown, and nothing is sent", async () => {
+  const calls = capture();
+  try {
+    const reset = "Durable Object reset because its code was updated.";
+    const ctx = { storage: { get: async () => { throw new Error(reset); }, put: async () => {}, getAlarm: async () => null, setAlarm: async () => {} } };
+    const pr = new PrState(ctx, { SENTRY_DSN: DSN });
+    await assert.rejects(pr.alarm(), (e) => e.message === reset);
+    assert.equal(calls.length, 0);
+  } finally { restore(); }
 });
