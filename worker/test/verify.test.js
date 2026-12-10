@@ -118,15 +118,36 @@ test("Haiku refutes: refuted; no verdict, an unknown one or an unparseable answe
   const silent = setup([minor, { ...minor, title: "Second" }], {}, services({ anthropic: (_m, f) => [{ id: f[1].id, verdict: "maybe", reason: "" }] }));
   const r = await silent.run();
   assert.deepEqual([0, 1].map((i) => statusOf(r, silent.classified, i).status), ["unconfirmed", "unconfirmed"]);
-  assert.equal(statusOf(r, silent.classified).why, "claude-haiku-5-5 could not confirm it");
+  // Left out of the answer, or a word that is not a verdict: no usable verdict, which is not doubt.
+  assert.equal(statusOf(r, silent.classified).why, "claude-haiku-5-5 gave no usable verdict on it");
+  assert.deepEqual([0, 1].map((i) => r.verdicts.get(silent.classified.inline[i].id).cause), ["no-answer", "no-answer"]);
+  // Said uncertain: doubt (unsure).
+  const doubt = setup([minor], {}, services({ anthropic: all("uncertain") }));
+  const rd = await doubt.run();
+  assert.equal(rd.verdicts.get(doubt.classified.inline[0].id).cause, "unsure");
+  assert.equal(statusOf(rd, doubt.classified).why, "claude-haiku-5-5 could not confirm it");
   const garbled = setup([minor], {}, services({ anthropic: () => "no json here" }));
-  assert.equal(statusOf(await garbled.run(), garbled.classified).status, "unconfirmed");
+  const rg = await garbled.run();
+  assert.equal(statusOf(rg, garbled.classified).status, "unconfirmed");
+  assert.equal(rg.verdicts.get(garbled.classified.inline[0].id).cause, "no-answer");
   // readVerdicts: booleans must be present and true; two differing verdicts for one id count as none.
   const ids = new Set(["a"]);
   assert.deepEqual(readVerdicts('{"verdicts":[{"id":"a","verdict":"confirmed","severity":"major"}]}', ids).get("a"), { verdict: "confirmed", severity: "major", suggestionOk: false, promptOk: false });
   assert.deepEqual(readVerdicts('{"verdicts":[{"id":"a","verdict":"confirmed","suggestion_ok":"true","prompt_ok":1,"severity":"huge"}]}', ids).get("a"), { verdict: "confirmed", severity: null, suggestionOk: false, promptOk: false });
-  assert.equal(readVerdicts('{"verdicts":[{"id":"a","verdict":"confirmed"},{"id":"a","verdict":"refuted"}]}', ids).get("a").verdict, "uncertain");
+  assert.equal(readVerdicts('{"verdicts":[{"id":"a","verdict":"confirmed"},{"id":"a","verdict":"refuted"}]}', ids).get("a").verdict, "none");
+  assert.equal(readVerdicts('{"verdicts":[{"id":"a","verdict":"maybe"}]}', ids).get("a").verdict, "none");
+  assert.equal(readVerdicts('{"verdicts":[{"id":"a","verdict":"uncertain"}]}', ids).get("a").verdict, "uncertain");
   assert.equal(readVerdicts('{"verdicts":[{"id":"zzz","verdict":"confirmed"}]}', ids).size, 0);
+});
+
+test("major, second check: Sonnet uncertain is second-unsure; Sonnet leaving it out is second-no-answer", async () => {
+  const unsure = setup([major], {}, services({ anthropic: (m, f) => f.map((x) => ({ id: x.id, verdict: m.includes("sonnet") ? "uncertain" : "confirmed", severity: x.severity, suggestion_ok: true, prompt_ok: true, reason: "r" })) }));
+  const r1 = await unsure.run();
+  assert.equal(statusOf(r1, unsure.classified).cause, "second-unsure");
+  const silent = setup([major], {}, services({ anthropic: (m, f) => (m.includes("sonnet") ? [] : f.map((x) => ({ id: x.id, verdict: "confirmed", severity: x.severity, suggestion_ok: true, prompt_ok: true, reason: "r" }))) }));
+  const r2 = await silent.run();
+  assert.equal(statusOf(r2, silent.classified).cause, "second-no-answer");
+  assert.match(statusOf(r2, silent.classified).why, /gave no usable verdict/);
 });
 
 test("major needs Sonnet too: both confirm; they disagree; Sonnet unavailable", async () => {
@@ -227,6 +248,47 @@ test("applyVerdicts: confirmed are shown with the Worker's reason; the rest hidd
     ["No verdict", "unconfirmed", "no verdict"],
     ["Dropped", "dropped", "names something not in the change"],
   ]);
+});
+
+test("applyVerdicts with showUnsure: a finding the checker could neither confirm nor refute is shown, marked unverified; a refutation or no verdict still hides it", () => {
+  const p = prepareFiles([{ filename: "src/a.js", patch: PATCH }]);
+  const titles = ["Unsure", "Second unsure", "Refuted", "Second refuted", "Second missing", "No verdict", "Confirmed"];
+  const c = classifyFindings({ findings: titles.map((title, i) => ({ path: "src/a.js", line: (i % 3) + 1, severity: "minor", title, body: "b", suggestion: "const y = x / 2;", agent_prompt: "p" })) }, p.commentable, p.lineText);
+  const [u, u2, r, r2, m, , ok] = c.inline;
+  const verdicts = new Map([
+    [u.id, { status: "unconfirmed", by: [HAIKU], why: "claude-haiku-5-5 could not confirm it", cause: "unsure", severity: "critical", suggestionOk: true, promptOk: true }],
+    [u2.id, { status: "unconfirmed", by: [HAIKU, SONNET], why: "claude-haiku-5-5 confirmed it; claude-sonnet-5-5 could not", cause: "second-unsure", severity: "major", suggestionOk: true, promptOk: true }],
+    [r.id, { status: "refuted", by: [HAIKU], why: "refuted by claude-haiku-5-5", cause: "refuted" }],
+    [r2.id, { status: "unconfirmed", by: [HAIKU, SONNET], why: "claude-haiku-5-5 confirmed it; claude-sonnet-5-5 refuted it", cause: "second-refuted" }],
+    [m.id, { status: "unconfirmed", by: [HAIKU], why: "no second verdict", cause: "second-missing" }],
+    [ok.id, { status: "confirmed", by: [HAIKU], why: "confirmed by claude-haiku-5-5", severity: "minor", suggestionOk: true, promptOk: true }],
+  ]);
+  const on = applyVerdicts(c, [], verdicts, { showUnsure: true });
+  // Unverified ones keep the drafter's severity and lose the suggestion and
+  // the agent prompt (nobody checked them); the confirmed one is unchanged.
+  assert.deepEqual(on.shown.inline.map((f) => [f.title, f.unverified === true, f.severity, Boolean(f.suggestion), f.prompt, f.status]), [
+    ["Unsure", true, "minor", false, "", "unconfirmed"],
+    ["Second unsure", true, "minor", false, "", "unconfirmed"],
+    ["Confirmed", false, "minor", true, "p", "confirmed"],
+  ]);
+  assert.deepEqual(on.hidden.map((f) => f.title), ["Refuted", "Second refuted", "Second missing", "No verdict"]);
+  // Off (the default): every unconfirmed one is hidden, as before.
+  const off = applyVerdicts(c, [], verdicts);
+  assert.deepEqual(off.shown.inline.map((f) => f.title), ["Confirmed"]);
+  assert.equal(off.hidden.length, 6);
+  assert.ok(off.shown.inline.every((f) => f.unverified === undefined));
+});
+
+test("applyVerdicts with showUnsure: no usable verdict (no-answer, second-no-answer) is not doubt, and stays hidden", () => {
+  const p = prepareFiles([{ filename: "src/a.js", patch: PATCH }]);
+  const c = classifyFindings({ findings: ["A", "B"].map((title, i) => ({ path: "src/a.js", line: i + 1, severity: "minor", title, body: "b" })) }, p.commentable, p.lineText);
+  const verdicts = new Map([
+    [c.inline[0].id, { status: "unconfirmed", by: [HAIKU], why: "gave no usable verdict", cause: "no-answer" }],
+    [c.inline[1].id, { status: "unconfirmed", by: [HAIKU, SONNET], why: "no usable second verdict", cause: "second-no-answer" }],
+  ]);
+  const out = applyVerdicts(c, [], verdicts, { showUnsure: true });
+  assert.equal(out.shown.inline.length, 0);
+  assert.equal(out.hidden.length, 2);
 });
 
 test("no verifier can run: the outcome is deferred to the earliest reset, never ok", async () => {

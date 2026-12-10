@@ -140,7 +140,8 @@ export async function keepPosted(storage, comments, inline) {
     const f = id && byId.get(id);
     const key = f && `${POSTED}${keyOf(id, f.line)}`;
     if (!key || have.has(key) || entries.has(key) || have.size + entries.size >= MAX_POSTED) continue;
-    entries.set(key, postedMeta(f));
+    // Shown unverified: no checker passed it, whoever was asked.
+    entries.set(key, postedMeta(f.unverified ? { ...f, verifiedBy: [] } : f));
   }
   const list = [...entries];
   for (let i = 0; i < list.length; i += 128) await storage.put(Object.fromEntries(list.slice(i, i + 128)));
@@ -1109,7 +1110,7 @@ async function stageVerify(ctx, run, save) {
     run.spend.usd += v.usd ?? 0;
     const o = v.outcome;
     if (o.kind === "ok") {
-      const verdictsApplied = applyVerdicts(grounded.classified, grounded.dropped, v.verdicts);
+      const verdictsApplied = applyVerdicts(grounded.classified, grounded.dropped, v.verdicts, { showUnsure: ctx.env.UNSURE_FINDINGS === "show" });
       const hidden = verdictsApplied.hidden;
       // Each shown finding names its drafter, for the resolution count at merge.
       const draftedBy = typeof b.drafter?.id === "string" ? b.drafter.id : undefined;
@@ -1146,7 +1147,12 @@ export function mergeResults(results) {
     for (const group of ["inline", "general"]) {
       for (const f of r.shown[group]) {
         const key = `${f.path}:${f.line}:${f.title}`;
-        if (seen.has(key)) continue;
+        if (seen.has(key)) {
+          // A confirmed copy takes the place of an unverified one (keeping its id).
+          const at = shown[group].findIndex((x) => `${x.path}:${x.line}:${x.title}` === key);
+          if (at >= 0 && shown[group][at].unverified && !f.unverified) shown[group][at] = { ...f, id: shown[group][at].id };
+          continue;
+        }
         seen.add(key);
         let id = f.id;
         for (let n = 2; ids.has(id); n++) id = `${f.id}-${n}`;

@@ -233,7 +233,7 @@ export async function runReview({ cfg, env, repository, pr, headSha, input, now,
   }
   // Confirmed findings are shown, with only the suggestions and prompts the
   // verifiers passed; the rest are hidden. Every reason is the Worker's own.
-  const { shown, hidden } = applyVerdicts(grounded.classified, grounded.dropped, verified.verdicts);
+  const { shown, hidden } = applyVerdicts(grounded.classified, grounded.dropped, verified.verdicts, { showUnsure: env.UNSURE_FINDINGS === "show" });
 
   // The cost line: drafting, then verification.
   const neuronsLeft = Math.max(0, cfg.cap - Math.max(last.spent ?? 0, verified.spentNeurons ?? 0));

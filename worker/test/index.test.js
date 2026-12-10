@@ -59,6 +59,26 @@ const answer = JSON.stringify({
   findings: [{ path: "src/a.js", line: 3, severity: "major", category: "bug", title: "Division by zero", evidence: "const ratio = total / 0;", body: "Guard it." }],
 });
 
+test("/v1/review: UNSURE_FINDINGS=show shows a finding the checker could not decide, marked unverified; unset, it is hidden", async () => {
+  const uncertain = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const findings = askedFindings(body.messages[0].content);
+    const text = JSON.stringify({ verdicts: findings.map((f) => ({ id: f.id, verdict: "uncertain", severity: f.severity, suggestion_ok: true, prompt_ok: true, reason: "not shown" })) });
+    return { ok: true, status: 200, headers: { get: () => null }, async json() { return { content: [{ type: "text", text }], stop_reason: "end_turn", usage: { input_tokens: 100, output_tokens: 10 } }; } };
+  };
+  const run = async (over) => {
+    const e = env(aiReturning(answer), { VERIFY: "", ANTHROPIC_API_KEY: "sk", ANTHROPIC_DAILY_USD_CAP: "5", DRAFT_CHAIN: "workers-ai:@cf/zai-org/glm-4.7-flash", ...over });
+    const res = await handleReview(await req(goodBody), e, { ...deps, sleep: testSleep, fetch: uncertain });
+    assert.equal(res.status, 200);
+    return (await res.json()).review;
+  };
+  const on = await run({ UNSURE_FINDINGS: "show" });
+  assert.equal(on.comments.length, 1);
+  assert.match(on.comments[0].body, /_Unverified: the checker could neither confirm nor refute it/);
+  const off = await run({});
+  assert.equal(off.comments.length, 0);
+});
+
 test("reviews, records spend and marks the commit done", async () => {
   const ai = aiReturning(answer);
   const e = env(ai);

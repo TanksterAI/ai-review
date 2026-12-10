@@ -629,6 +629,31 @@ test("findings from several batches merge into one review: unique ids, and one s
   assert.equal(m.verification.off, false);
 });
 
+test("mergeResults: a confirmed copy of a finding takes the place of an unverified one, keeping its id", () => {
+  const f = (id, extra = {}) => ({ id, path: "x.js", line: 1, title: "T", severity: "minor", ...extra });
+  const v = { off: false, weak: false, fallback: false, fallbackBy: [], selfExcluded: [] };
+  const m = mergeResults([
+    { shown: { inline: [f("aa", { unverified: true })], general: [] }, hidden: [], verification: v },
+    { shown: { inline: [f("bb", { verifiedBy: ["anthropic:claude-haiku-5-5"] })], general: [] }, hidden: [], verification: v },
+  ]);
+  assert.equal(m.shown.inline.length, 1);
+  assert.equal(m.shown.inline[0].id, "aa");
+  assert.equal(m.shown.inline[0].unverified, undefined);
+  // The other way round, the confirmed one stays.
+  const r = mergeResults([
+    { shown: { inline: [f("aa")], general: [] }, hidden: [], verification: v },
+    { shown: { inline: [f("aa", { unverified: true })], general: [] }, hidden: [], verification: v },
+  ]);
+  assert.equal(r.shown.inline[0].unverified, undefined);
+});
+
+test("keepPosted: a finding shown unverified is kept with no verifiers, so it counts as unverified at merge", async () => {
+  const storage = memoryStorage();
+  const body = (id) => `**Minor**\n<sub>Potential issue · finding \`${id}\`</sub>\n\ntext`;
+  await keepPosted(storage, [{ body: body("aaaaaaaa") }], [{ id: "aaaaaaaa", line: 3, draftedBy: "anthropic:claude-sonnet-5-5", verifiedBy: ["anthropic:claude-haiku-5-5"], severity: "minor", unverified: true }]);
+  assert.deepEqual((await storage.get("posted:aaaaaaaa@3")).v, []);
+});
+
 test("worst case, every free model refusing: still within 50 subrequests a step, and Claude drafts so nothing waits", async () => {
   const many = Array.from({ length: 120 }, (_, i) => file(`src/f${i}.js`, added(80, `w${i}_`)));
   const github = fakeGithub({ files: many });
@@ -1700,6 +1725,22 @@ test("context and conversation: both reach the drafter and the verifier, each is
   assert.match(d2, /<<<BEGIN OTHER PEOPLE AND BOTS ON THIS PULL REQUEST/);
   assert.match(noCtx.github.posted[0].body, /- Context: off; models saw the diff only\./);
   assert.match(noCtx.github.posted[0].body, /- Conversation: read/);
+});
+
+test("UNSURE_FINDINGS=show posts a finding the checker could not decide, marked unverified; unset, it is hidden", async () => {
+  const uncertain = (_body, asked) => reply(200, { content: [{ type: "text", text: JSON.stringify({ verdicts: asked.map((f) => ({ id: f.id, verdict: "uncertain", severity: f.severity, suggestion_ok: true, prompt_ok: true, reason: "not shown" })) }) }], stop_reason: "end_turn", usage: { input_tokens: 10, output_tokens: 10 } });
+  const on = setup({ models: fakeModels({ anthropic: uncertain }), env: { UNSURE_FINDINGS: "show" } });
+  await runAll(on);
+  const posted = on.github.posted.at(-1);
+  assert.equal(posted.comments.length, 1);
+  assert.match(posted.comments[0].body, /_Unverified: the checker could neither confirm nor refute it/);
+  assert.match(posted.body, /1 not confirmed by the checker, shown marked unverified\./);
+  assert.match(posted.body, /"status":"unconfirmed","unverified":true/);
+  const off = setup({ models: fakeModels({ anthropic: uncertain }) });
+  await runAll(off);
+  // Hidden: no inline comment at all, and nothing says unverified anywhere.
+  assert.equal(off.github.posted.flatMap((r) => r.comments).length, 0);
+  assert.doesNotMatch(JSON.stringify(off.github), /Unverified|"unverified"/);
 });
 
 test("REFUTE_CHECKS=on adds the refutation pass to the drafting prompt; unset, it is not there", async () => {

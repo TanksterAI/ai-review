@@ -6,7 +6,7 @@
 // what to do, and the default branch is protected, so only a merged change
 // can start a run.
 //
-//   bench/request.json  {id, chain?, verify_chain?, escalate_chain?, verify?, refute?, repeats?, max_usd?}
+//   bench/request.json  {id, chain?, verify_chain?, escalate_chain?, verify?, refute?, unsure?, repeats?, max_usd?}
 //   bench/suite.json    {cases: [{id, title?, body?, files: [...], defects: [{path, from, to}]}]}
 //
 // A run starts when `id` differs from the one last finished. Each tick (the
@@ -97,6 +97,11 @@ export function parseRequest(text) {
     if (typeof r.refute !== "boolean") return null;
     if (r.refute) out.refute = true;
   }
+  // A checker that cannot decide shows the finding unverified (verify.js showUnsure), measured before it is used.
+  if (r.unsure !== undefined) {
+    if (r.unsure !== "show") return null;
+    out.unsure = "show";
+  }
   const cap = r.max_usd === undefined ? DEFAULT_MAX_USD : Number(r.max_usd);
   out.maxUsd = Number.isFinite(cap) && cap > 0 ? Math.min(cap, CEILING_USD) : DEFAULT_MAX_USD;
   return out;
@@ -138,7 +143,10 @@ export function scoreCase(defects, shown) {
   let found = 0;
   for (let di = 0; di < defects.length; di++) if (place(di, new Array(shown.length).fill(false))) found += 1;
   const tp = shown.filter((f) => defects.some((d) => hit(f, d))).length;
-  return { defects: defects.length, found, shown: shown.length, tp, fp: shown.length - tp };
+  // Of those, the ones shown unverified (unsure: "show"), so precision can be split.
+  const unsure = shown.filter((f) => f.unverified === true);
+  const extra = unsure.length ? { unverifiedTp: unsure.filter((f) => defects.some((d) => hit(f, d))).length, unverifiedShown: unsure.length } : {};
+  return { defects: defects.length, found, shown: shown.length, tp, fp: shown.length - tp, ...extra };
 }
 
 /**
@@ -191,6 +199,7 @@ export function totals(results) {
   for (const r of results) {
     if (!r.ok) { t.failed += 1; continue; }
     t.defects += r.defects; t.found += r.found; t.shown += r.shown; t.tp += r.tp; t.fp += r.fp;
+    if (Number.isFinite(r.unverifiedShown)) { t.unverifiedShown = (t.unverifiedShown ?? 0) + r.unverifiedShown; t.unverifiedTp = (t.unverifiedTp ?? 0) + (r.unverifiedTp ?? 0); }
     if (Number.isFinite(r.draftedFound)) { t.draftedFound = (t.draftedFound ?? 0) + r.draftedFound; t.lostGrounding = (t.lostGrounding ?? 0) + r.lostGrounding; t.lostChecker = (t.lostChecker ?? 0) + r.lostChecker; }
     for (const [k, n] of Object.entries(r.lostWhy ?? {})) if ((CAUSES.includes(k) || k === "other") && Number.isFinite(n)) { t.lostWhy ??= {}; t.lostWhy[k] = (t.lostWhy[k] ?? 0) + n; }
   }
@@ -222,7 +231,7 @@ export function summarise(results, nCases, repeats) {
     const rs = results.filter((r) => r.rep === rep);
     if (rs.length === nCases && rs.every((r) => r.ok)) complete.push(totals(rs));
   }
-  const pick = (t) => ({ defects: t.defects, found: t.found, shown: t.shown, tp: t.tp, recall: t.recall, precision: t.precision, ...(t.draftedFound !== undefined ? { draftedFound: t.draftedFound, lostGrounding: t.lostGrounding, lostChecker: t.lostChecker } : {}), ...(t.lostWhy ? { lostWhy: t.lostWhy } : {}) });
+  const pick = (t) => ({ defects: t.defects, found: t.found, shown: t.shown, tp: t.tp, recall: t.recall, precision: t.precision, ...(t.draftedFound !== undefined ? { draftedFound: t.draftedFound, lostGrounding: t.lostGrounding, lostChecker: t.lostChecker } : {}), ...(t.lostWhy ? { lostWhy: t.lostWhy } : {}), ...(t.unverifiedShown !== undefined ? { unverifiedShown: t.unverifiedShown, unverifiedTp: t.unverifiedTp } : {}) });
   // A few of the checker's refusals of real bugs, to read why it refused them.
   // Kept in the stored summary only: /healthz is public and shows totals,
   // never paths or the checker's words (lastBench's keep list leaves it out).
@@ -271,7 +280,7 @@ export async function benchTick(env, { effects, now = () => Date.now(), sleep, f
     let result;
     let retry = false;
     try {
-      const out = await runBench(env, { title: c.title, body: c.body, files: c.files, verify: request.verify, ...(request.refute ? { refute: true } : {}), ...(request.chain ? { chain: request.chain } : {}), ...(request.verifyChain ? { verify_chain: request.verifyChain } : {}), ...(request.escalateChain ? { escalate_chain: request.escalateChain } : {}) }, { now, sleep, fetch: fetchImpl });
+      const out = await runBench(env, { title: c.title, body: c.body, files: c.files, verify: request.verify, ...(request.refute ? { refute: true } : {}), ...(request.unsure ? { unsure: request.unsure } : {}), ...(request.chain ? { chain: request.chain } : {}), ...(request.verifyChain ? { verify_chain: request.verifyChain } : {}), ...(request.escalateChain ? { escalate_chain: request.escalateChain } : {}) }, { now, sleep, fetch: fetchImpl });
       if (out.code === 200 && out.body.status === "benched" && !out.body.verified?.stopped) {
         const shown = out.body.shown ?? [];
         result = { id: c.id, rep, split: splitOf(c.id), ok: true, drafter: out.body.drafter, ...scoreCase(c.defects ?? [], shown), ...stageLosses(c.defects ?? [], out.body), ...usageOf(out.body.usage) };
@@ -304,7 +313,7 @@ export async function benchTick(env, { effects, now = () => Date.now(), sleep, f
   if (finished || stopped === "spend cap") {
     const t = totals(state.results);
     // A run with the refutation pass says so, so it is never read as one without it.
-    const summary = { id: state.id, at: new Date(now()).toISOString(), stopped: stopped ?? null, of: state.of, ...(request.refute ? { refute: true } : {}), ...t, ...summarise(state.results, cases.length, request.repeats), usd: Math.round((t.usd + num(state.spare)) * 10_000) / 10_000, incomplete: t.failed > 0 || state.next < state.of };
+    const summary = { id: state.id, at: new Date(now()).toISOString(), stopped: stopped ?? null, of: state.of, ...(request.refute ? { refute: true } : {}), ...(request.unsure ? { unsure: request.unsure } : {}), ...t, ...summarise(state.results, cases.length, request.repeats), usd: Math.round((t.usd + num(state.spare)) * 10_000) / 10_000, incomplete: t.failed > 0 || state.next < state.of };
     await env.LEDGER.put(LAST, JSON.stringify(summary), { expirationTtl: 30 * 24 * 3600 });
     await env.LEDGER.put(DONE, state.id, { expirationTtl: 30 * 24 * 3600 });
     await env.LEDGER.delete(RUN);
@@ -319,7 +328,7 @@ export async function lastBench(env) {
     const last = readJson(await env.LEDGER.get(LAST));
     const run = readJson(await env.LEDGER.get(RUN));
     if (!last && !run) return null;
-    const keep = (o) => Object.fromEntries(["id", "refute", "at", "stopped", "of", "cases", "failed", "defects", "found", "shown", "tp", "fp", "usd", "neurons", "recall", "precision", "draftedFound", "lostGrounding", "lostChecker", "lostWhy", "incomplete", "repeats", "completeRepeats", "spread", "splits"].filter((k) => o?.[k] !== undefined).map((k) => [k, o[k]]));
+    const keep = (o) => Object.fromEntries(["id", "refute", "unsure", "at", "stopped", "of", "cases", "failed", "defects", "found", "shown", "tp", "fp", "usd", "neurons", "recall", "precision", "draftedFound", "lostGrounding", "lostChecker", "lostWhy", "unverifiedShown", "unverifiedTp", "incomplete", "repeats", "completeRepeats", "spread", "splits"].filter((k) => o?.[k] !== undefined).map((k) => [k, o[k]]));
     return { ...keep(last), ...(run ? { running: { id: run.id, done: run.next, of: run.of } } : {}) };
   } catch (e) {
     // The daily KV limit is the route's to report (503), not a missing value.

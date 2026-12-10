@@ -35,15 +35,20 @@ import { SEVERITIES, fence, parseAnswer } from "./review.js";
 
 export { DEFAULT_ESCALATE_CHAIN, DEFAULT_VERIFY_CHAIN, DEFAULT_VERIFY_FALLBACK, VERIFY_MAX_OUTPUT };
 export const VERIFY_MAX_CALLS = 4;
+// The causes under which the checker said it could not decide (CAUSES); a
+// verdict missing, unreadable or contradicted (no-answer) is not one of them:
+// shown unverified when UNSURE_FINDINGS=show or a bench request asks for it.
+export const UNSURE_CAUSES = new Set(["unsure", "second-unsure"]);
 export const VERIFY_BUDGET_MS = 150_000;
 // The whole review's limit (drafting and verifying), from when it started.
 export const REVIEW_DEADLINE_MS = 270_000;
 export const VERDICTS = ["confirmed", "refuted", "uncertain"];
-// Why a finding was not confirmed: refuted or unsure on the first check (a
-// verifier that answers but leaves a finding out counts as unsure); on the
-// second (critical and major), refuted, unsure or no verifier; or no verdict
-// in time (or none at all).
-export const CAUSES = ["refuted", "unsure", "second-refuted", "second-unsure", "second-missing", "no-verdict"];
+// Why a finding was not confirmed: on the first check, refuted, unsure (the
+// checker said uncertain) or no-answer (it left the finding out, gave a word
+// that is not a verdict, or contradicted itself); on the second (critical and
+// major), the same three, second-, or no second verifier (second-missing); or
+// no verdict in time, or none at all (no-verdict).
+export const CAUSES = ["refuted", "unsure", "no-answer", "second-refuted", "second-unsure", "second-no-answer", "second-missing", "no-verdict"];
 const SEVERE = new Set(["critical", "major"]);
 
 // Structured output for the Anthropic API (output_config.format). The reason
@@ -128,11 +133,14 @@ export function verifierPrompt({ title, body, diff, findings, tag, context = nul
   return { system, user };
 }
 
-const UNSURE = Object.freeze({ verdict: "uncertain", severity: null, suggestionOk: false, promptOk: false });
+// What a checker that left a finding out, gave a word not in VERDICTS, or
+// contradicted itself about it said: nothing, which is not doubt.
+const NO_ANSWER = Object.freeze({ verdict: "none", severity: null, suggestionOk: false, promptOk: false });
 
-// One verdict per id asked about. An unknown verdict is uncertain; a missing
-// or non-boolean suggestion_ok or prompt_ok is false; two verdicts for one id
-// that differ count as none. Ids nobody asked about are ignored.
+// One verdict per id asked about. A word that is not a verdict, or two
+// verdicts for one id that differ, count as none (NO_ANSWER), which is not
+// doubt; a missing or non-boolean suggestion_ok or prompt_ok is false. Ids
+// nobody asked about are ignored.
 export function readVerdicts(text, ids) {
   const answer = parseAnswer(text);
   const out = new Map();
@@ -143,7 +151,7 @@ export function readVerdicts(text, ids) {
     const said = String(x.verdict ?? "").trim().toLowerCase();
     const sev = String(x.severity ?? "").trim().toLowerCase();
     const v = {
-      verdict: VERDICTS.includes(said) ? said : "uncertain",
+      verdict: VERDICTS.includes(said) ? said : "none",
       severity: SEVERITIES.includes(sev) ? sev : null,
       suggestionOk: x.suggestion_ok === true,
       promptOk: x.prompt_ok === true,
@@ -154,7 +162,7 @@ export function readVerdicts(text, ids) {
     if (note) v.note = note;
     const before = out.get(id);
     const same = before && before.verdict === v.verdict && before.severity === v.severity && before.suggestionOk === v.suggestionOk && before.promptOk === v.promptOk;
-    out.set(id, before && !same ? UNSURE : v);
+    out.set(id, before && !same ? NO_ANSWER : v);
   }
   return out;
 }
@@ -354,11 +362,12 @@ export async function verifyFindings({ classified, prepared, title = "", body = 
       if (first.fallback) flags.fallbackBy.push(v.id);
       const weak = v.kind === drafterKind;
       if (weak) flags.weak = true;
-      const said = first.found.get(f.id) ?? UNSURE;
+      const said = first.found.get(f.id) ?? NO_ANSWER;
       const base = { by: [v.id], severity: worst(f.severity, said.severity), suggestionOk: said.suggestionOk, promptOk: said.promptOk, ...(weak ? { weak: true } : {}) };
       const note = said.note ? { note: said.note } : {};
       if (said.verdict === "refuted") verdicts.set(f.id, { ...base, ...note, status: "refuted", why: `refuted by ${modelOf(v.id)}`, cause: "refuted" });
-      else if (said.verdict !== "confirmed") verdicts.set(f.id, { ...base, ...note, status: "unconfirmed", why: `${modelOf(v.id)} could not confirm it`, cause: "unsure" });
+      else if (said.verdict === "uncertain") verdicts.set(f.id, { ...base, ...note, status: "unconfirmed", why: `${modelOf(v.id)} could not confirm it`, cause: "unsure" });
+      else if (said.verdict !== "confirmed") verdicts.set(f.id, { ...base, ...note, status: "unconfirmed", why: `${modelOf(v.id)} gave no usable verdict on it`, cause: "no-answer" });
       else if (SEVERE.has(f.severity) || SEVERE.has(said.severity)) severe.push({ f, v, said, weak, key: f.path && prepared.fileText?.has(f.path) ? f.path : "" });
       else verdicts.set(f.id, { ...base, status: "confirmed", why: `confirmed by ${modelOf(v.id)}` });
     }
@@ -385,7 +394,7 @@ export async function verifyFindings({ classified, prepared, title = "", body = 
       const e = second.provider;
       const weak = weakV || e.kind === drafterKind;
       if (weak) flags.weak = true;
-      const said2 = second.found.get(f.id) ?? UNSURE;
+      const said2 = second.found.get(f.id) ?? NO_ANSWER;
       // Both must agree on the suggestion and the prompt too.
       const base = {
         by: [v.id, e.id], severity: worst(f.severity, said.severity, said2.severity),
@@ -395,7 +404,8 @@ export async function verifyFindings({ classified, prepared, title = "", body = 
       const note2 = said2.note ? { note: said2.note } : {};
       if (said2.verdict === "confirmed") verdicts.set(f.id, { ...base, status: "confirmed", why: `confirmed by ${modelOf(v.id)} and ${modelOf(e.id)}` });
       else if (said2.verdict === "refuted") verdicts.set(f.id, { ...base, ...note2, status: "unconfirmed", why: `${modelOf(v.id)} confirmed it; ${modelOf(e.id)} refuted it`, cause: "second-refuted" });
-      else verdicts.set(f.id, { ...base, ...note2, status: "unconfirmed", why: `${modelOf(v.id)} confirmed it; ${modelOf(e.id)} could not`, cause: "second-unsure" });
+      else if (said2.verdict === "uncertain") verdicts.set(f.id, { ...base, ...note2, status: "unconfirmed", why: `${modelOf(v.id)} confirmed it; ${modelOf(e.id)} could not`, cause: "second-unsure" });
+      else verdicts.set(f.id, { ...base, ...note2, status: "unconfirmed", why: `${modelOf(v.id)} confirmed it; ${modelOf(e.id)} gave no usable verdict`, cause: "second-no-answer" });
     }
   }
   return result({ kind: "ok" });
@@ -408,13 +418,23 @@ export async function verifyFindings({ classified, prepared, title = "", body = 
  * and carries the Worker's own account of its verdict. dropped: the grounding
  * gate's [{finding, reason}].
  */
-export function applyVerdicts(classified, dropped, verdicts) {
+export function applyVerdicts(classified, dropped, verdicts, { showUnsure = false } = {}) {
   const shown = { inline: [], general: [] };
   const hidden = [];
   for (const group of ["inline", "general"]) {
     for (const f of classified[group]) {
       const v = verdicts.get(f.id) ?? { status: "unconfirmed", by: [], why: "no verdict", cause: "no-verdict" };
       const base = { ...f, status: v.status, verifiedBy: v.by, weak: Boolean(v.weak), reason: v.why, ...(v.cause ? { verdictCause: v.cause } : {}), ...(v.note ? { checkerNote: v.note } : {}) };
+      // showUnsure: a checker that could neither confirm nor refute a finding
+      // (it said uncertain; no verdict in time, or no usable verdict, is not
+      // that) does not hide it. It is shown marked unverified, at the drafter's
+      // severity, with no suggestion and no agent prompt, since nobody passed
+      // them. A refutation, a second model's, no-answer or no verdict still
+      // hides it.
+      if (v.status === "unconfirmed" && showUnsure && UNSURE_CAUSES.has(v.cause)) {
+        shown[group].push({ ...base, unverified: true, suggestion: null, prompt: "" });
+        continue;
+      }
       if (v.status !== "confirmed") { hidden.push(base); continue; }
       shown[group].push({
         ...base,

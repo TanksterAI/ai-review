@@ -280,6 +280,36 @@ test("classifyFindings splits inline from general, normalises, dedupes and caps"
   assert.deepEqual(classifyFindings({}, commentable), { inline: [], general: [] });
 });
 
+test("renderReview: an unverified finding says so under its title, and its machine line is unchanged", () => {
+  const prepared = prepareFiles([{ filename: "src/a.js", patch: PATCH }]);
+  const answer = { summary: "s", findings: [
+    { path: "src/a.js", line: 3, severity: "major", category: "bug", title: "Maybe a race", body: "Guard it." },
+    { path: "src/a.js", line: 2, severity: "minor", category: "bug", title: "Checked", body: "Fix it." },
+  ] };
+  const classified = classifyFindings(answer, prepared.commentable);
+  classified.inline[0].unverified = true;
+  const r = renderReview({ answer, classified, prepared, meta: { model: "m", neurons: 1, spent: 1, cap: 10 } });
+  const [maybe, checked] = r.comments;
+  const lines = maybe.body.split("\n");
+  assert.match(lines[1], /^<sub>Potential issue · finding `[0-9a-f]{8}`<\/sub>$/);
+  assert.equal(lines[3], "**Maybe a race**");
+  assert.match(lines[4], /^_Unverified: the checker could neither confirm nor refute it from the code shown\. Check it before acting on it\._$/);
+  assert.doesNotMatch(checked.body, /Unverified/);
+  // The summary counts them, and the verification line says so (never "no findings to check").
+  assert.match(r.body, /1 not confirmed by the checker/);
+  const v = renderReview({ answer, classified: { inline: [classified.inline[0]], general: [] }, prepared, hidden: [], verification: { off: false }, meta: { model: "m", neurons: 1, spent: 1, cap: 10 } });
+  assert.doesNotMatch(v.body, /no findings to check/);
+  assert.match(v.body, /1 finding the checker could neither confirm nor refute is shown marked unverified\./);
+  // In the body's lists (here: assertive puts it inline, so try the quiet profile's collapsed list).
+  const minorUnsure = { ...classified.inline[1], unverified: true };
+  const q = renderReview({ answer, classified: { inline: [minorUnsure], general: [] }, prepared, meta: { model: "m", neurons: 1, spent: 1, cap: 10, profile: "quiet" } });
+  assert.match(q.body, /Checked\*\* _\(unverified\)_ \(/);
+  // The outside-diff list too: a general finding (no line in the diff).
+  const general = { ...classified.inline[1], id: "0abc1234", line: null, unverified: true };
+  const g = renderReview({ answer, classified: { inline: [], general: [general] }, prepared, meta: { model: "m", neurons: 1, spent: 1, cap: 10 } });
+  assert.match(g.body, /Outside diff range comments[\s\S]*Checked\*\* _\(unverified\)_ \(/);
+});
+
 test("renderReview builds a COMMENT body with the marker and RIGHT-side comments", () => {
   const prepared = prepareFiles([{ filename: "src/a.js", patch: PATCH }, { filename: "yarn.lock", patch: PATCH }]);
   const answer = { summary: "Changes x. @someone", findings: [
@@ -508,6 +538,11 @@ test("a very large findings block leaves the code out but keeps every finding", 
   assert.equal(hv.findings.length, 12);
   assert.equal(hv.findings[0].prompt, "");
   assert.ok(hv.findings[0].path.length <= 200);
+  // The last step keeps the unverified mark.
+  const many = Array.from({ length: 120 }, (_, i) => ({ ...huge[0], id: (0x10000000 + i).toString(16), line: i + 1, unverified: true }));
+  const hu = parseFindingsBlock(`${MARKER}\n${findingsBlock({ inline: many, general: [] }, "h")}`);
+  assert.ok(hu.findings[0].title.length <= 40, "the last step ran");
+  assert.equal(hu.findings[0].unverified, true);
   // A long path is clamped even when nothing else needs shedding.
   const one = parseFindingsBlock(`${MARKER}\n${findingsBlock({ inline: [{ ...inline[0], path: "p".repeat(5000) }], general: [] }, "h")}`);
   assert.equal(one.findings[0].path.length, 200);
