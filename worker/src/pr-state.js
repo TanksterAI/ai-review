@@ -899,13 +899,15 @@ export class PrState {
     if (!cap.ok) {
       // As CodeRabbit's rate-limited run is neutral, not failing or pending,
       // the required status passes while no model can take the review, and
-      // says why; the review's own result replaces it. Once per job.
+      // says why; the review's own result replaces it. Once per head: each
+      // look while held checks the head again, because a push meanwhile got
+      // no status of its own and the required check would read as missing.
       let heldStatus = held.heldStatus;
       let heldSha = held.heldSha;
-      if (!heldStatus && typeof fx.pullRequest === "function" && typeof fx.setStatus === "function") {
+      if (typeof fx.pullRequest === "function" && typeof fx.setStatus === "function") {
         const head = (await fx.pullRequest(held.repo.full, held.pr))?.head?.sha;
         const st = await this.state();
-        if (head && head !== st.lastCompleteReviewed) {
+        if (head && head !== heldSha && head !== st.lastCompleteReviewed) {
           const when = Number.isFinite(cap.retryAt) ? ` at ${new Date(cap.retryAt).toISOString().slice(11, 16)} UTC` : "";
           await fx.setStatus(held.repo.full, head, "success", `Review delayed: no model has capacity now; it is reviewed when one resets${when}.`);
           heldSha = head;

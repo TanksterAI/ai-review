@@ -886,6 +886,31 @@ test("no model capacity: the required status is neutral (success, saying why), a
   assert.equal(statuses().length, 1);
 });
 
+test("no model capacity: a push while the review is held gets the neutral status too, so the required check is never left missing", async () => {
+  let t = NOW;
+  const storage = memoryStorage();
+  const fx = fakeEffects({ writers: ["rishitank"] });
+  let head = "9".repeat(40);
+  fx.pullRequest = async () => ({ state: "open", draft: false, head: { sha: head } });
+  fx.setStatus = async (...a) => { fx.calls.push(["setStatus", ...a]); return true; };
+  const cap = { ok: false, retryAt: NOW + 5 * 3600_000 };
+  const obj = new PrState(doCtx(storage), RUNNER, { now: () => t, effects: fx, capacity: async () => cap });
+  const out = await obj.onEvent({ delivery: "d1", ev: review() });
+  await fire(obj);
+  const statuses = () => fx.calls.filter((c) => c[0] === "setStatus");
+  assert.equal(statuses().length, 1);
+  // A push lands while the review waits: the next look marks the new head.
+  head = "8".repeat(40);
+  await advance(obj, (v) => { t = v; }, NOW + 3600_000);
+  assert.equal(statuses().length, 2);
+  assert.deepEqual(statuses()[1].slice(2, 4), [head, "success"]);
+  assert.match(statuses()[1][4], /^Review delayed: /);
+  assert.equal((await storage.get(`job:${out.jobId}`)).heldSha, head, "a later release resets the head that now passes");
+  // Same head again: nothing more.
+  await advance(obj, (v) => { t = v; }, NOW + 2 * 3600_000);
+  assert.equal(statuses().length, 2);
+});
+
 test("a held dispatch does not block other side effects behind it", async () => {
   const storage = memoryStorage();
   const fx = fakeEffects({ writers: ["rishitank"] });
