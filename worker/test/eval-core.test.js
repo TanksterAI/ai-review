@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { SEEDED } from "../eval/seeded.js";
 import { HISTORY } from "../eval/history.js";
-import { LINE_SLACK, MIN_JUDGED, PRECISION_GATE, buildPairs, caseRev, demote, demotedDrafters, freeEscalation, idOf, isPaidDay, newFailures, planNight, scoreCell, standing, summarise, validateCase } from "../src/eval-core.js";
+import { LINE_SLACK, MIN_JUDGED, PRECISION_GATE, buildPairs, caseRev, demote, demotedDrafters, falseFindings, freeEscalation, idOf, isPaidDay, newFailures, planNight, scoreCell, standing, summarise, validateCase } from "../src/eval-core.js";
 import { rotatedChain } from "../src/review-run.js";
 import { config } from "../src/config.js";
 
@@ -60,10 +60,52 @@ test("the bundled cases alone hold enough expected findings for a perfect pair t
 
 test("scoring: a finding at a label is a true positive once; a repeat is a duplicate; a reject label is a false positive", () => {
   const c = kase();
-  assert.deepEqual(scoreCell([at("a.js", 2)], c), { posted: 1, tp: 1, dup: 0, fp: 0, unjudged: 0, expected: 1, missed: 0 });
-  assert.deepEqual(scoreCell([at("a.js", 2), at("a.js", 2 + LINE_SLACK)], c), { posted: 2, tp: 1, dup: 1, fp: 0, unjudged: 0, expected: 1, missed: 0 });
-  assert.deepEqual(scoreCell([at("a.js", 10 - LINE_SLACK)], c), { posted: 1, tp: 0, dup: 0, fp: 1, unjudged: 0, expected: 1, missed: 1 });
-  assert.deepEqual(scoreCell([], c), { posted: 0, tp: 0, dup: 0, fp: 0, unjudged: 0, expected: 1, missed: 1 });
+  assert.deepEqual(scoreCell([at("a.js", 2)], c), { posted: 1, tp: 1, dup: 0, fp: 0, unjudged: 0, accepted: 0, expected: 1, missed: 0 });
+  assert.deepEqual(scoreCell([at("a.js", 2), at("a.js", 2 + LINE_SLACK)], c), { posted: 2, tp: 1, dup: 1, fp: 0, unjudged: 0, accepted: 0, expected: 1, missed: 0 });
+  assert.deepEqual(scoreCell([at("a.js", 10 - LINE_SLACK)], c), { posted: 1, tp: 0, dup: 0, fp: 1, unjudged: 0, accepted: 0, expected: 1, missed: 1 });
+  assert.deepEqual(scoreCell([], c), { posted: 0, tp: 0, dup: 0, fp: 0, unjudged: 0, accepted: 0, expected: 1, missed: 1 });
+});
+
+test("accept labels: a finding there is true (counted apart, never missed); an expect label close by wins; precision counts it as true", () => {
+  const c = kase({ exhaustive: true, accept: [{ path: "a.js", line: 6, note: "a minor real issue the case does not require" }] });
+  assert.deepEqual(scoreCell([at("a.js", 6)], c), { posted: 1, tp: 0, dup: 0, fp: 0, unjudged: 0, accepted: 1, expected: 1, missed: 1 });
+  // Near both: the expect label wins.
+  assert.deepEqual(scoreCell([at("a.js", 4)], c), { posted: 1, tp: 1, dup: 0, fp: 0, unjudged: 0, accepted: 0, expected: 1, missed: 0 });
+  // Twice at the accept label: the second is a duplicate.
+  assert.equal(scoreCell([at("a.js", 6), at("a.js", 7)], c).dup, 1);
+  assert.deepEqual(falseFindings([at("a.js", 6)], { ...c, id: "k" }), []);
+  // A case with no accept list scores as before.
+  assert.equal(scoreCell([at("a.js", 6)], kase({ exhaustive: true })).fp, 1);
+  // Precision: (tp + accepted) / (tp + accepted + fp), judged over all three.
+  const s = standing([{ caseId: "k", tp: 21, accepted: 1, fp: 1, dup: 0, unjudged: 0, posted: 23, expected: 21, missed: 0 }]);
+  assert.equal(s.judged, 23);
+  assert.equal(s.precision, 22 / 23);
+  assert.equal(s.status, "pass");
+  assert.equal(s.recall, 1);
+});
+
+test("the pagination case accepts the page-validation finding (judged with Rishi, 10 Dec) and still expects the off-by-one", () => {
+  const c = SEEDED.find((x) => x.id === "seed-pagination-off-by-one");
+  assert.ok(validateCase(c).ok);
+  assert.deepEqual(scoreCell([at("src/audit/paginate.js", 5), at("src/audit/paginate.js", 8)], c), { posted: 2, tp: 1, dup: 0, fp: 0, unjudged: 0, accepted: 1, expected: 1, missed: 0 });
+  // The off-by-one alone is still all the case requires.
+  assert.equal(scoreCell([at("src/audit/paginate.js", 8)], c).missed, 0);
+});
+
+test("caseRev: adding an accept label is a new revision (its cells run again); an empty or absent one keeps the old revision", () => {
+  const base = kase();
+  assert.notEqual(caseRev({ ...base, accept: [{ path: "a.js", line: 6, note: "x" }] }), caseRev(base));
+  assert.equal(caseRev({ ...base, accept: [] }), caseRev(base));
+});
+
+test("validateCase: accept labels need a shown line; one too close to a reject label is refused, one by an expect label is not", () => {
+  const bad = (over) => (validateCase(kase(over)).errors ?? []).join(";");
+  assert.equal(bad({ accept: [{ path: "a.js", line: 2 + LINE_SLACK, note: "near the expect label" }] }), "");
+  assert.match(bad({ accept: [{ path: "a.js", line: 10 - LINE_SLACK, note: "near the trap" }] }), /too close to tell apart/);
+  assert.match(bad({ accept: [{ path: "a.js", line: 999, note: "x" }] }), /accept: a\.js:999 is not a line the diff shows/);
+  assert.match(bad({ accept: "x" }), /accept must be a list/);
+  // Absent is the same as empty.
+  assert.equal(bad({}), "");
 });
 
 test("a finding elsewhere is unjudged unless the author vouched the case is exhaustive; other files and general findings never match a label", () => {

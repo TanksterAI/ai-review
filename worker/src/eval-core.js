@@ -12,7 +12,9 @@
 //     context?: { guidelines: [{path, text}], files: [{path, text}],
 //                 related: [{for, symbol, path, text}] },
 //     expect: [{path, line, note}],   real problems; a finding there is a true positive
-//     reject: [{path, line, note}] }  plausible but wrong; a finding there is a false positive
+//     reject: [{path, line, note}],   plausible but wrong; a finding there is a false positive
+//     accept?: [{path, line, note}] } real but not required: a finding there
+//                                     counts as true (accepted), never as missed
 // exhaustive: the author vouches that `expect` is every real problem, so any
 // other posted finding is a false positive. Without it, such a finding is
 // "unjudged": reported, but not held against the pair.
@@ -80,9 +82,14 @@ export function validateCase(c, { batchChars = 60_000 } = {}) {
   };
   const expect = labels("expect");
   const reject = labels("reject");
-  const all = [...expect.map((l) => ({ ...l, k: "expect" })), ...reject.map((l) => ({ ...l, k: "reject" }))];
+  // Optional: absent is an empty list.
+  const accept = c.accept === undefined ? [] : labels("accept");
+  const all = [...expect.map((l) => ({ ...l, k: "expect" })), ...reject.map((l) => ({ ...l, k: "reject" })), ...accept.map((l) => ({ ...l, k: "accept" }))];
   for (let i = 0; i < all.length; i++) {
     for (let j = i + 1; j < all.length; j++) {
+      // An accept label may sit by an expect label: a finding near both is the expected one.
+      const kinds = new Set([all[i].k, all[j].k]);
+      if (kinds.has("accept") && kinds.has("expect")) continue;
       if (all[i].path === all[j].path && Math.abs(all[i].line - all[j].line) <= 2 * LINE_SLACK) bad(`labels at ${all[i].path}:${all[i].line} and :${all[j].line} are too close to tell apart`);
     }
   }
@@ -103,7 +110,8 @@ export function validateCase(c, { batchChars = 60_000 } = {}) {
 // A fingerprint of what a case's result depends on: an edited case's old
 // results are no longer its results.
 export function caseRev(c) {
-  const text = JSON.stringify([c.files, c.expect, c.reject, c.exhaustive, c.title, c.body, c.context ?? null]);
+  // accept only when present, so a case without it keeps its old fingerprint (and its results).
+  const text = JSON.stringify([c.files, c.expect, c.reject, c.exhaustive, c.title, c.body, c.context ?? null, ...(c.accept?.length ? [c.accept] : [])]);
   let h = 0x811c9dc5;
   for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
   return `${text.length.toString(36)}-${h.toString(36)}`;
@@ -123,18 +131,28 @@ const near = (f, l) => f.path === l.path && Number.isInteger(f.line) && Math.abs
  * Sorts what a pair posted against the case's labels.
  *   tp        a finding at an `expect` label (each label counts once)
  *   dup       a second finding at a label already found: noise, but not wrong
+ *   accepted  a finding at an `accept` label: real, but not one the case requires
+ *             (true for precision; never missed)
  *   fp        a finding at a `reject` label, or, in an exhaustive case, any other
  *   unjudged  any other finding of a case that is not exhaustive
  *   missed    `expect` labels no finding reached
  */
 export function scoreCell(posted, kase) {
   const found = new Set();
-  const out = { posted: posted.length, tp: 0, dup: 0, fp: 0, unjudged: 0, expected: kase.expect.length, missed: 0 };
+  const foundAccept = new Set();
+  const accept = kase.accept ?? [];
+  const out = { posted: posted.length, tp: 0, dup: 0, fp: 0, unjudged: 0, accepted: 0, expected: kase.expect.length, missed: 0 };
   for (const f of posted) {
     const hit = kase.expect.findIndex((l) => near(f, l));
     if (hit >= 0) {
       if (found.has(hit)) out.dup++;
       else { found.add(hit); out.tp++; }
+      continue;
+    }
+    const ok = accept.findIndex((l) => near(f, l));
+    if (ok >= 0) {
+      if (foundAccept.has(ok)) out.dup++;
+      else { foundAccept.add(ok); out.accepted++; }
       continue;
     }
     if (kase.reject.some((l) => near(f, l))) { out.fp++; continue; }
@@ -153,7 +171,7 @@ export function scoreCell(posted, kase) {
 export function falseFindings(posted, kase) {
   const out = [];
   for (const f of posted) {
-    if (kase.expect.some((l) => near(f, l))) continue;
+    if (kase.expect.some((l) => near(f, l)) || (kase.accept ?? []).some((l) => near(f, l))) continue;
     const why = kase.reject.some((l) => near(f, l)) ? "reject" : kase.exhaustive ? "exhaustive" : null;
     if (!why) continue;
     out.push({ path: String(f.path ?? ""), line: Number.isInteger(f.line) ? f.line : null, title: String(f.title ?? "").slice(0, 120), why });
@@ -171,7 +189,7 @@ const ratio = (a, b) => (b > 0 ? a / b : null);
  *   insufficient  too few judged findings to say
  */
 export function standing(cells) {
-  const sum = { cases: 0, posted: 0, tp: 0, dup: 0, fp: 0, unjudged: 0, expected: 0, missed: 0 };
+  const sum = { cases: 0, posted: 0, tp: 0, dup: 0, fp: 0, unjudged: 0, accepted: 0, expected: 0, missed: 0 };
   for (const c of cells) {
     if (c.error) continue;
     sum.cases++;
@@ -179,8 +197,9 @@ export function standing(cells) {
   }
   // The false findings behind the precision, with their case (kept in KV, never on /healthz).
   const falseAt = cells.filter((c) => !c.error).flatMap((c) => (c.falseAt ?? []).map((x) => ({ case: c.caseId, ...x }))).slice(0, 20);
-  const judged = sum.tp + sum.fp;
-  const precision = ratio(sum.tp, judged);
+  // An accepted finding is a true one the case did not require: in precision, not in recall.
+  const judged = sum.tp + sum.accepted + sum.fp;
+  const precision = ratio(sum.tp + sum.accepted, judged);
   const recall = ratio(sum.tp, sum.expected);
   const status = judged < MIN_JUDGED || precision === null ? "insufficient" : precision >= PRECISION_GATE ? "pass" : "fail";
   return { ...sum, judged, precision, recall, status, ...(falseAt.length ? { falseAt } : {}) };
