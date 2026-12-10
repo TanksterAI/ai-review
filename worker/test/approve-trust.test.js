@@ -583,3 +583,92 @@ test("a trusted model's review still approves, and withdraws nothing", async () 
   assert.deepEqual(approved(m.calls), [["approve", HEAD]]);
   assert.deepEqual(dismissed(m.calls), []);
 });
+
+// Only people's word clears it: the review that cleared too eagerly let the
+// App's own "addressed" check (a weak model), a thread left open, or an
+// outsider's resolution a later review accepted stand in for a writer.
+test("weak model: a thread the App resolved itself keeps the change request", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", true, "tankster-ai-review")];
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), []);
+});
+
+test("weak model: a thread left open (unresolved on GitHub) keeps the change request", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", false)];
+  await m.storage.put({ "accepted:t1": true, "leftopen:t1": true });
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), []);
+});
+
+test("weak model: an outsider's resolution a later review accepted keeps the change request", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", true, "outsider")];
+  m.fx.canWrite = async (_r, login) => login !== "outsider";
+  await m.storage.put("accepted:t1", true);
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), []);
+});
+
+test("weak model: a reopen landing while the change request is being cleared withdraws nothing", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", true)];
+  // The reopen's bump lands during the last read before the dismissal.
+  const real = m.fx.pullRequest;
+  let reads = 0;
+  // A real reopen: its webhook bumps the count, and the thread is unresolved.
+  m.fx.pullRequest = async (...a) => {
+    if (++reads === 2) { await m.storage.put("reopenSeq", 5); m.fx.ownThreads = async () => [thread("t1", false)]; }
+    return real(...a);
+  };
+  await decide(m);
+  assert.ok(reads >= 2, "the head was read again before dismissing");
+  assert.deepEqual(dismissed(m.calls), []);
+});
+
+test("weak model: a reopen after the change request was cleared puts the block back", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", true)];
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), [61]);
+  m.w.decision = { state: "DISMISSED", commitId: OLD, id: 61, approvedIds: [], changes: [] };
+  m.fx.ownThreads = async () => [thread("t1", false)];
+  await decide(m, { reopened: true });
+  assert.deepEqual(m.calls.filter((c) => c[0] === "postReview"), [["postReview", "REQUEST_CHANGES"]]);
+  assert.equal(await m.storage.get("clearedChanges"), undefined, "restored once");
+});
+
+test("weak model: more change requests than one step dismisses go on next alarm, newest first", async () => {
+  const changes = Array.from({ length: 12 }, (_, i) => ({ id: 100 + i, findings: true }));
+  const m = await make({ state: untrusted, decision: changesOnly(changes) });
+  m.fx.ownThreads = async () => [thread("t1", true)];
+  m.fx.dismissReview = async (_r, _p, id) => {
+    m.calls.push(["dismiss", id]);
+    m.w.decision = { ...m.w.decision, changes: m.w.decision.changes.filter((c) => c.id !== id) };
+    return true;
+  };
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), [111, 110, 109, 108, 107, 106, 105, 104, 103, 102], "one step's worth, newest first");
+  const held = ((await m.storage.get("outbox")) ?? []).find((x) => x.type === "decide");
+  assert.ok(held && held.notBefore > NOW, "the rest are held for the next alarm");
+});
+
+test("weak model: an approval of the App's listed in the snapshot withdraws no change request", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", true)];
+  // withholdUntrusted saw none; the snapshot's own read lists one.
+  let n = 0;
+  m.fx.reviewDecision = async () => (++n === 1 ? m.w.decision : { ...m.w.decision, approvedIds: [41] });
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), []);
+});
+
+test("weak model: a pull request closed before the dismissal withdraws nothing", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", true)];
+  let reads = 0;
+  m.fx.pullRequest = async () => ({ state: ++reads > 1 ? "closed" : "open", draft: false, head: { sha: HEAD } });
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), []);
+});

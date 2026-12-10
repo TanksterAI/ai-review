@@ -1545,6 +1545,8 @@ export class PrState {
     // new one is queued. Every reopen bumps reopenSeq together with its mark
     // and the lost acceptance; a snapshot taken across a bump is taken again.
     let open, inBody, decision, seqAtSnapshot, settled = false;
+    // Every thread resolved by a writer on GitHub (set only for an untrusted head).
+    let byPeople = false;
     // The App's threads found addressed but left open on GitHub (it cannot
     // resolve them without Contents: write): said in the notice.
     let leftWaiting = 0;
@@ -1705,6 +1707,20 @@ export class PrState {
       }
       if (short) break;
       decision = await fx.reviewDecision(key.repo, key.pr, `${slug}[bot]`);
+      // A weak model's head may clear its change requests (clearResolvedChanges)
+      // only on people's word: every thread of the App's resolved on GitHub
+      // by a writer. Not by the App itself (its "addressed" check may be a
+      // weak model too), not left open, and not an outsider's resolution a
+      // later review accepted.
+      if (untrustedHead && !open.length && !inBody.length) {
+        byPeople = own.length > 0 || all.length > 0;
+        for (const t of own) {
+          if (!t.resolved || !t.resolvedBy || t.resolvedBy === slug || t.resolvedBy === UNKNOWN_RESOLVER) { byPeople = false; break; }
+          if (room() < 1) { short = true; break; }
+          if (!(await isWriter(t.resolvedBy))) { byPeople = false; break; }
+        }
+        if (short) break;
+      }
       seqAtSnapshot = seq0;
       usedRec = rec;
       settled = ((await this.ctx.storage.get("reopenSeq")) ?? 0) === seq0;
@@ -1741,6 +1757,14 @@ export class PrState {
         ? decision.approvedIds : decision?.state === "APPROVED" ? [decision.id] : [];
       // A truncated list may hide an approval, whatever the latest state, so
       // it is withdrawn too; a complete list with none standing is a no-op.
+      // Its change requests were withdrawn on a weak model's head
+      // (clearResolvedChanges): a reopen puts the block back, as a change
+      // request with no findings record, which that path never withdraws.
+      if ((open.length || inBody.length) && !standing.length && (await this.ctx.storage.get("clearedChanges"))) {
+        const filed = await fx.postReview(key.repo, key.pr, { commitId: head, comments: [], event: "REQUEST_CHANGES", body: `${MARKER}\nA review thread was reopened, so the change request withdrawn when every thread was resolved stands again.` });
+        if (filed?.event && filed.event !== "REQUEST_CHANGES") throw new Error("the block could not be restored: GitHub filed the change request as a comment");
+        await this.ctx.storage.delete("clearedChanges");
+      }
       if ((open.length || inBody.length) && (standing.length || decision?.truncated)) {
         // As CodeRabbit's: the approval is withdrawn (dismissed), up to 20 an
         // alarm. Changes are requested instead if GitHub refuses a dismissal,
@@ -1832,7 +1856,13 @@ export class PrState {
       // nothing is approved (never once per trigger) and the notice stands.
       return undefined;
     }
-    if (untrustedHead) return this.clearResolvedChanges(fx, key, head, decision);
+    if (untrustedHead) {
+      if (!byPeople) {
+        console.log(JSON.stringify({ svc: "ai-review", ev: "changes_kept", pr: key.pr, reason: "not_resolved_by_writers" }));
+        return undefined;
+      }
+      return this.clearResolvedChanges(fx, key, head, decision, { item, seqAtSnapshot, epoch0, usedRec, room });
+    }
     // Approved at this head already, by its latest decision. Only that: GitHub
     // keeps an approval a later change request overrode listed as approved,
     // and does not say an older one counts again once a later is dismissed,
@@ -1877,6 +1907,8 @@ export class PrState {
     // starts the record afresh and checks again.
     if (usedRec && this.now() - usedRec.at >= WRITER_MAX_MS) return { holdUntil: this.now() + 1000 };
     const ok = await fx.approve(key.repo, key.pr, { commitId: head, body: "" });
+    // An approval now holds the decision: a reopen withdraws it, not a cleared block.
+    if (ok !== false) await this.ctx.storage.delete("clearedChanges");
     // A writer's own approve or resolve: kept through later ordinary
     // decisions at this head (a thread's webhook queues one at once), and
     // not past it. A reopen still withdraws it.
@@ -1956,7 +1988,7 @@ export class PrState {
   // request of the App's that still counts carries a findings record: one
   // made in place of an approval GitHub would not let it withdraw keeps
   // standing, and so does everything when any is in doubt.
-  async clearResolvedChanges(fx, key, head, decision) {
+  async clearResolvedChanges(fx, key, head, decision, { item, seqAtSnapshot, epoch0, usedRec, room }) {
     const changes = Array.isArray(decision?.changes) ? decision.changes : null;
     const approvals = Array.isArray(decision?.approvedIds) ? decision.approvedIds : null;
     if (!changes || !changes.length || approvals === null || approvals.length) return undefined;
@@ -1964,18 +1996,28 @@ export class PrState {
       console.log(JSON.stringify({ svc: "ai-review", ev: "changes_kept", pr: key.pr, reason: "withdrawal" }));
       return undefined;
     }
+    if (typeof fx.dismissReview !== "function") return undefined;
     const now = await fx.pullRequest(key.repo, key.pr);
     if (now?.head?.sha !== head || now?.state !== "open") return undefined;
-    if (typeof fx.dismissReview !== "function") return undefined;
-    const why = "Every finding of this review is resolved and the latest commit was reviewed in full with nothing open, so this change request no longer stands. The pull request is not approved: the model that reviewed it is not trusted to approve.";
+    // As the approval: a reopen or a retarget since the snapshot decides
+    // again, and an answer past its two hours is checked again.
+    if (((await this.ctx.storage.get("reopenSeq")) ?? 0) !== seqAtSnapshot) { await this.outbox(this.sameDecision(item)); return undefined; }
+    if (((await this.state()).baseEpoch ?? 0) !== epoch0) { await this.outbox(this.sameDecision(item)); return undefined; }
+    if (usedRec && this.now() - usedRec.at >= WRITER_MAX_MS) return { holdUntil: this.now() + 1000 };
+    const why = "Every thread of this review was resolved by a person with write access and the latest commit was reviewed with nothing open, so this change request no longer stands. The pull request is not approved: the model that reviewed it is not trusted to approve.";
+    // Recorded before the first dismissal: a reopen afterwards restores the block.
+    await this.ctx.storage.put("clearedChanges", head);
     let dismissed = 0;
-    for (const c of changes.slice(0, UNTRUSTED_DISMISS_PER_STEP)) {
+    // Newest first, as every withdrawal: the latest is the one GitHub counts.
+    for (const c of [...changes].reverse().slice(0, UNTRUSTED_DISMISS_PER_STEP)) {
+      // Within the room kept for the decision's own writes: the rest go next alarm.
+      if (room() < 1) break;
       if (!(await fx.dismissReview(key.repo, key.pr, c.id, why))) break;
       dismissed++;
     }
     console.log(JSON.stringify({ svc: "ai-review", ev: "changes_cleared_untrusted", pr: key.pr, dismissed, of: changes.length }));
     // More than one step's worth: the next alarm reads the list again.
-    if (dismissed === UNTRUSTED_DISMISS_PER_STEP && changes.length > dismissed) return { holdUntil: this.now() + 1000 };
+    if (dismissed > 0 && changes.length > dismissed) return { holdUntil: this.now() + 1000 };
     return undefined;
   }
 
