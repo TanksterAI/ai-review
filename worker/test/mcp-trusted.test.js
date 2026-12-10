@@ -19,6 +19,7 @@ globalThis.fetch = (url, init = {}) => (github ? github(url, init) : Promise.rej
 after(() => { globalThis.fetch = realFetch; });
 
 let appSeq = 100;
+const minted = []; // the permissions of every installation token minted
 function fakeGithub({ role = "admin", installed = true } = {}) {
   const seen = [];
   const handler = async (url, init = {}) => {
@@ -30,6 +31,7 @@ function fakeGithub({ role = "admin", installed = true } = {}) {
     if (u.pathname === "/app/installations/7/access_tokens") {
       if (!installed) return json({}, 422);
       const body = JSON.parse(init.body);
+      minted.push(body.permissions);
       return json({ token: `ghs_${body.repositories.join("+")}`, expires_at: new Date(Date.now() + 3_600_000).toISOString() });
     }
     if (!auth.startsWith("Bearer ghs_")) return json({}, 401); // a user token or anything else is never accepted here
@@ -222,6 +224,11 @@ test("trustedGithub: only GETs of /repos/TanksterAI/<name> and its pull requests
     await assert.rejects(() => t.get(bad), /not an allowed path/, bad);
   }
   assert.equal(gh.seen.filter((r) => r.path.startsWith("/repos/")).length, 0);
+  // The role check mints a read-only token too, and refuses a repository outside the organisation or a malformed login unasked.
+  assert.equal(await t.canWrite("TanksterAI/ai-review", "owner-login"), true);
+  assert.equal(await t.canWrite("octocat/ai-review", "owner-login"), false);
+  assert.equal(await t.canWrite("TanksterAI/ai-review", "a/b"), false);
+  assert.ok(minted.length > 0 && minted.every((p) => JSON.stringify(p) === JSON.stringify({ pull_requests: "read" })), JSON.stringify(minted));
   assert.equal((await t.get("/repos/TanksterAI/ai-review")).name, "ai-review");
   assert.equal((await t.get("/repos/TanksterAI/ai-review/pulls/9")).number, 9);
   assert.equal(await t.get("/repos/TanksterAI/ghost/pulls/5"), null, "a 404 is null, as for a user's token");
@@ -231,7 +238,7 @@ test("trustedGithub: only GETs of /repos/TanksterAI/<name> and its pull requests
 
 test("trusted: with MCP_OWNER_LOGIN unset or malformed, request_review and review_diff fail closed and nothing runs; read-only tools still answer (positive control: set)", async () => {
   const gh = fakeGithub(); gh.install();
-  for (const MCP_OWNER_LOGIN of [undefined, "", "   ", "owner login", "-bad", "a/b", "x".repeat(40), "owner-login\n"]) {
+  for (const MCP_OWNER_LOGIN of [undefined, "", "   ", "owner login", "-bad", "a/b", "x".repeat(40), "owner-login\n", "trailing-"]) {
     const s = asker(); const b = benched();
     const serve = entry(appEnv({ MCP_OWNER_LOGIN }), { ...s, ...b });
     const req = await out(await serve(mcp(call("request_review", { repository: "TanksterAI/night-ledger", pull_number: 4 }))));

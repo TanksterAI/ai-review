@@ -488,6 +488,8 @@ Paid pairs (an Anthropic candidate) run on Sundays, or every night up to and inc
 npm test
 ```
 
+`npm test` loads `worker/test/cloudflare-stub.js` (`node --import`), a stand-in for the runtime's `cloudflare:workers` module that `worker/src/index.js` imports. To run one file by hand: `node --import ./worker/test/cloudflare-stub.js --test worker/test/<file>.test.js`.
+
 This runs the following, against stand-ins:
 
 - the Worker's OIDC verification, with a real RSA key pair;

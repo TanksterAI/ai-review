@@ -139,7 +139,7 @@ function bearerIdentity(token, deps) {
 // trusted: {get(path), canWrite(repoFull, login)} from the entrypoint (mcp-entrypoint.js). get answers only
 // /repos/TanksterAI/<name> and its /pulls/<n>, with an installation token; the organisation is checked there
 // and again here. The owner's login is a plain var; without a valid one nothing is done in the owner's name.
-const LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+const LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const NO_OWNER = "The owner's GitHub login is not configured here (MCP_OWNER_LOGIN is unset or invalid), so this is refused.";
 export function ownerLogin(env) {
   const v = env?.MCP_OWNER_LOGIN;
@@ -384,7 +384,7 @@ async function serve(request, env, deps, who) {
       } catch (e) {
         const g = e?.status;
         return reply(msg.id, content(g === 401 && !who.trusted ? "GitHub did not accept your token."
-          : g === 403 ? "GitHub refused the request (your token's permissions or a rate limit); try again later."
+          : g === 403 ? (who.trusted ? "GitHub refused the reviewer App's request (its permissions or a rate limit); try again later." : "GitHub refused the request (your token's permissions or a rate limit); try again later.")
           : "The reviewer could not answer just now; try again shortly.", true));
       }
     }
