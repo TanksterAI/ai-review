@@ -90,7 +90,7 @@
     "EVAL_MAX_CELLS": "40",
     // Measuring Sonnet 5.5 as a drafter (README.md, "Adding a model"): paid
     // pairs run every night until EVAL_PAID_UNTIL, up to EVAL_USD_CAP a run.
-    // About 4 nights x $0.25 = $1 (a run can pass its limit by one cell; the
+    // About 5 nights x $0.25 = $1.25 with the 11 Dec night (a run can pass its limit by one cell; the
     // $6/day cap still bounds everything). Revert these, and EVAL_USD_CAP to
     // 0.15 (it applies on Sundays too meanwhile), once it is measured.
     // Extended one night (Rishi, 10 Dec) to re-measure Sonnet>Haiku after the

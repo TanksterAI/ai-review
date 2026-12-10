@@ -35,7 +35,7 @@ function build({ id, title, body = "", files, expect = [], reject = [], accept =
       deletions: rows.filter((r) => r.startsWith("-")).length,
     };
   });
-  const label = (l) => ({ path: l.file, line: lineOf(after.get(l.file) ?? "", l.find, id), note: l.note });
+  const label = (l) => ({ path: l.file, line: lineOf(after.get(l.file) ?? "", l.find, id), note: l.note, ...(l.match ? { match: l.match } : {}) });
   return { id, source: "seeded", exhaustive, title, body, files: patched, ...(context ? { context } : {}), expect: expect.map(label), reject: reject.map(label), ...(accept.length ? { accept: accept.map(label) } : {}) };
 }
 
@@ -66,7 +66,8 @@ export const SEEDED = [
     expect: [{ file: "src/audit/paginate.js", find: "i <= end", note: "the loop includes index `end`, so a page has 21 rows and the first row of the next page repeats" }],
     // Real but not required (judged 10 Dec on Sonnet's eval, with Rishi): page 0 or a negative page reads
     // negative indexes, so its rows are undefined.
-    accept: [{ file: "src/audit/paginate.js", find: "const start = (page - 1) * PAGE_SIZE;", note: "page is not checked: page 0 or a negative page reads negative indexes, so the rows are undefined" }],
+    // match: only a finding about checking the page number, not any finding on these lines.
+    accept: [{ file: "src/audit/paginate.js", find: "const start = (page - 1) * PAGE_SIZE;", note: "page is not checked: page 0 or a negative page reads negative indexes, so the rows are undefined", match: "(validat|check|negative|non-integer|page\\s*<\\s*1|page 0|zero).*\\bpage\\b|\\bpage\\b.*(validat|check|negative|non-integer|< ?1|\\b0\\b|zero)" }],
   }),
   build({
     id: "seed-sql-concatenation",

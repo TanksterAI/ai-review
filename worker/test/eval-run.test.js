@@ -204,6 +204,25 @@ test("a second night runs only what is stale: fresh results are kept, an edited 
   assert.ok(s.models.calls.length > before);
 });
 
+test("the summary scores a stored result against its case's accept labels: a page-check finding recorded as false is accepted, without running the case again", async () => {
+  const s = setup();
+  await start(s);
+  await runToEnd(s);
+  const key = [...(await s.storage.list({ prefix: "cell:" })).keys()].find((k) => k.endsWith("seed-pagination-off-by-one"));
+  const cell = await s.storage.get(key);
+  // As a night before the label would have stored it: one more posted, scored false.
+  await s.storage.put(key, { ...cell, posted: cell.posted + 1, fp: cell.fp + 1, falseAt: [{ path: "src/audit/paginate.js", line: 5, title: "No validation of page argument", why: "exhaustive" }] });
+  const pairBefore = summary(s).pairs.find((p) => p.pair === cell.pair);
+  s.setNow(s.now() + 3600_000);
+  const calls = s.models.calls.length;
+  await start(s);
+  await runToEnd(s);
+  assert.equal(s.models.calls.length, calls, "nothing ran again");
+  const after = summary(s).pairs.find((p) => p.pair === cell.pair);
+  assert.equal(after.accepted, (pairBefore.accepted ?? 0) + 1);
+  assert.equal(after.fp, pairBefore.fp);
+});
+
 test("the paid pairs run on Sundays only, and stop at the run's dollar limit", async () => {
   const env = { ANTHROPIC_API_KEY: "sk", VERIFY_CHAIN: "anthropic:claude-haiku-5-5", VERIFY_FALLBACK: "gemini:gemma-4-31b-it" };
   const mon = setup({ env });

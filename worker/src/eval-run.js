@@ -317,9 +317,11 @@ export class EvalState {
   }
 
   async finish(c, run) {
-    const caseRevs = new Map([...(await this.ctx.storage.list({ prefix: "kase:" }))].map(([k, v]) => [k.slice("kase:".length), caseRev(v)]));
+    const kases = new Map([...(await this.ctx.storage.list({ prefix: "kase:" }))].map(([k, v]) => [k.slice("kase:".length), v]));
+    const caseRevs = new Map([...kases].map(([id, v]) => [id, caseRev(v)]));
     const cells = [...(await this.ctx.storage.list({ prefix: "cell:" })).values()];
-    const next = summarise(cells, { caseRevs, now: this.now() });
+    // Each result is scored against its case's accept labels as they are now (rescoreCell).
+    const next = summarise(cells, { caseRevs, kases, now: this.now() });
     next.run = { id: run.id, cells: run.ran, paid: run.paid, neurons: Math.round(run.spend.neurons), usd: Number(run.spend.usd.toFixed(5)), skipped_cases: run.skipped ?? 0 };
     let previous = null;
     try { previous = JSON.parse((await c.raw.get(SUMMARY_KEY)) ?? "null"); } catch { previous = null; }
