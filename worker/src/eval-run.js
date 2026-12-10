@@ -30,7 +30,7 @@ import { buildPrompt, classifyFindings } from "./review.js";
 import { applyVerdicts, verifyFindings } from "./verify.js";
 import { config } from "./config.js";
 import { isKvDailyLimit } from "./kv-limit.js";
-import { buildPairs, caseRev, demotedDrafters, falseFindings, freeEscalation, idOf, isPaidDay, newFailures, planNight, preparedFor, scoreCell, summarise, validateCase } from "./eval-core.js";
+import { acceptedFindings, buildPairs, caseRev, demotedDrafters, falseFindings, freeEscalation, idOf, isPaidDay, newFailures, planNight, preparedFor, scoreCell, summarise, validateCase } from "./eval-core.js";
 
 // The UTC hour at which the benchmark's cron (53 * * * *) also starts a run: 01:53, just after the
 // free neurons reset. It shares that cron because Workers Free allows 5 Cron Triggers an account.
@@ -176,7 +176,9 @@ export async function runCell({ env, cfg, deps, pair, kase, budget }) {
     posted = [...shown.inline, ...shown.general];
   }
   const falseAt = falseFindings(posted, kase);
-  return { ...scoreCell(posted, kase), ...(falseAt.length ? { falseAt } : {}), neurons, usd };
+  // Both kept so a change to the case's accept labels can rescore the result (rescoreCell).
+  const acceptedAt = acceptedFindings(posted, kase);
+  return { ...scoreCell(posted, kase), ...(falseAt.length ? { falseAt } : {}), ...(acceptedAt.length ? { acceptedAt } : {}), neurons, usd };
 }
 
 // --- the Durable Object --------------------------------------------------------
@@ -317,9 +319,11 @@ export class EvalState {
   }
 
   async finish(c, run) {
-    const caseRevs = new Map([...(await this.ctx.storage.list({ prefix: "kase:" }))].map(([k, v]) => [k.slice("kase:".length), caseRev(v)]));
+    const kases = new Map([...(await this.ctx.storage.list({ prefix: "kase:" }))].map(([k, v]) => [k.slice("kase:".length), v]));
+    const caseRevs = new Map([...kases].map(([id, v]) => [id, caseRev(v)]));
     const cells = [...(await this.ctx.storage.list({ prefix: "cell:" })).values()];
-    const next = summarise(cells, { caseRevs, now: this.now() });
+    // Each result is scored against its case's accept labels as they are now (rescoreCell).
+    const next = summarise(cells, { caseRevs, kases, now: this.now() });
     next.run = { id: run.id, cells: run.ran, paid: run.paid, neurons: Math.round(run.spend.neurons), usd: Number(run.spend.usd.toFixed(5)), skipped_cases: run.skipped ?? 0 };
     let previous = null;
     try { previous = JSON.parse((await c.raw.get(SUMMARY_KEY)) ?? "null"); } catch { previous = null; }

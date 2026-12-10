@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { SEEDED } from "../eval/seeded.js";
 import { HISTORY } from "../eval/history.js";
-import { LINE_SLACK, MIN_JUDGED, PRECISION_GATE, buildPairs, caseRev, demote, demotedDrafters, freeEscalation, idOf, isPaidDay, newFailures, planNight, scoreCell, standing, summarise, validateCase } from "../src/eval-core.js";
+import { LINE_SLACK, MIN_JUDGED, PRECISION_GATE, buildPairs, caseRev, rescoreCell, acceptedFindings, demote, demotedDrafters, falseFindings, freeEscalation, idOf, isPaidDay, newFailures, planNight, scoreCell, standing, summarise, validateCase } from "../src/eval-core.js";
 import { rotatedChain } from "../src/review-run.js";
 import { config } from "../src/config.js";
 
@@ -60,10 +60,140 @@ test("the bundled cases alone hold enough expected findings for a perfect pair t
 
 test("scoring: a finding at a label is a true positive once; a repeat is a duplicate; a reject label is a false positive", () => {
   const c = kase();
-  assert.deepEqual(scoreCell([at("a.js", 2)], c), { posted: 1, tp: 1, dup: 0, fp: 0, unjudged: 0, expected: 1, missed: 0 });
-  assert.deepEqual(scoreCell([at("a.js", 2), at("a.js", 2 + LINE_SLACK)], c), { posted: 2, tp: 1, dup: 1, fp: 0, unjudged: 0, expected: 1, missed: 0 });
-  assert.deepEqual(scoreCell([at("a.js", 10 - LINE_SLACK)], c), { posted: 1, tp: 0, dup: 0, fp: 1, unjudged: 0, expected: 1, missed: 1 });
-  assert.deepEqual(scoreCell([], c), { posted: 0, tp: 0, dup: 0, fp: 0, unjudged: 0, expected: 1, missed: 1 });
+  assert.deepEqual(scoreCell([at("a.js", 2)], c), { posted: 1, tp: 1, dup: 0, fp: 0, unjudged: 0, accepted: 0, expected: 1, missed: 0 });
+  assert.deepEqual(scoreCell([at("a.js", 2), at("a.js", 2 + LINE_SLACK)], c), { posted: 2, tp: 1, dup: 1, fp: 0, unjudged: 0, accepted: 0, expected: 1, missed: 0 });
+  assert.deepEqual(scoreCell([at("a.js", 10 - LINE_SLACK)], c), { posted: 1, tp: 0, dup: 0, fp: 1, unjudged: 0, accepted: 0, expected: 1, missed: 1 });
+  assert.deepEqual(scoreCell([], c), { posted: 0, tp: 0, dup: 0, fp: 0, unjudged: 0, accepted: 0, expected: 1, missed: 1 });
+});
+
+test("accept labels: a finding there is true (counted apart, never missed); an expect label close by wins; precision counts it as true", () => {
+  const c = kase({ exhaustive: true, accept: [{ path: "a.js", line: 6, note: "a minor real issue the case does not require" }] });
+  assert.deepEqual(scoreCell([at("a.js", 6)], c), { posted: 1, tp: 0, dup: 0, fp: 0, unjudged: 0, accepted: 1, expected: 1, missed: 1 });
+  // Near both: the expect label wins.
+  assert.deepEqual(scoreCell([at("a.js", 4)], c), { posted: 1, tp: 1, dup: 0, fp: 0, unjudged: 0, accepted: 0, expected: 1, missed: 0 });
+  // Twice at the accept label: the second is a duplicate.
+  assert.equal(scoreCell([at("a.js", 6), at("a.js", 7)], c).dup, 1);
+  assert.deepEqual(falseFindings([at("a.js", 6)], { ...c, id: "k" }), []);
+  // A case with no accept list scores as before.
+  assert.equal(scoreCell([at("a.js", 6)], kase({ exhaustive: true })).fp, 1);
+  // Precision: (tp + accepted) / (tp + accepted + fp), judged over all three.
+  const s = standing([{ caseId: "k", tp: 21, accepted: 1, fp: 1, dup: 0, unjudged: 0, posted: 23, expected: 21, missed: 0 }]);
+  assert.equal(s.judged, 23);
+  assert.equal(s.precision, 22 / 23);
+  assert.equal(s.status, "pass");
+  assert.equal(s.recall, 1);
+});
+
+test("the pagination case accepts the page-validation finding (judged with Rishi, 10 Dec) and still expects the off-by-one", () => {
+  const c = SEEDED.find((x) => x.id === "seed-pagination-off-by-one");
+  assert.ok(validateCase(c).ok);
+  assert.equal(c.accept[0].line, 5, "on the start line");
+  // Sonnet's and Gemini's titles from the 8 Dec eval are accepted; another finding on those lines is not.
+  assert.equal(scoreCell([{ path: "src/audit/paginate.js", line: 5, title: "No validation of page argument" }], c).accepted, 1);
+  assert.equal(scoreCell([{ path: "src/audit/paginate.js", line: 5, title: "No validation of page; page < 1 or non-integer gives wrong results" }], c).accepted, 1);
+  assert.equal(scoreCell([{ path: "src/audit/paginate.js", line: 4, title: "pageOf should be the default export" }], c).fp, 1);
+  for (const title of ["Unchecked page number", "page 0 returns undefined rows", "page can be negative"]) assert.equal(scoreCell([{ path: "src/audit/paginate.js", line: 5, title }], c).accepted, 1, title);
+  for (const title of ["Check the return type of page", "Zero-based index confusion in page start", "Missing JSDoc for pageOf"]) assert.equal(scoreCell([{ path: "src/audit/paginate.js", line: 5, title }], c).fp, 1, title);
+  const titled = (line) => ({ path: "src/audit/paginate.js", line, title: "page is not checked" });
+  assert.deepEqual(scoreCell([titled(5), at("src/audit/paginate.js", 8)], c), { posted: 2, tp: 1, dup: 0, fp: 0, unjudged: 0, accepted: 1, expected: 1, missed: 0 });
+  // The off-by-one alone is still all the case requires.
+  assert.equal(scoreCell([at("src/audit/paginate.js", 8)], c).missed, 0);
+});
+
+test("caseRev: an accept label never changes a case's revision, so no stored result goes stale for it", () => {
+  const base = kase();
+  assert.equal(caseRev({ ...base, accept: [{ path: "a.js", line: 6, note: "x" }] }), caseRev(base));
+  // Anything else still does.
+  assert.notEqual(caseRev({ ...base, expect: [{ path: "a.js", line: 3, note: "x" }] }), caseRev(base));
+});
+
+test("rescoreCell and summarise: a stored result is scored against today's accept labels from its recorded false findings", () => {
+  const k = kase({ id: "k-one", exhaustive: true, accept: [{ path: "a.js", line: 6, note: "real", match: "page" }] });
+  const cell = { pair: "d>v", caseId: "k-one", rev: caseRev(k), tp: 1, fp: 3, dup: 0, unjudged: 0, posted: 4, expected: 1, missed: 0,
+    falseAt: [
+      { path: "a.js", line: 6, title: "No validation of page", why: "exhaustive" },
+      { path: "a.js", line: 7, title: "page can be negative", why: "exhaustive" },
+      { path: "a.js", line: 6, title: "Unused import", why: "exhaustive" },
+    ] };
+  const r = rescoreCell(cell, k);
+  // The first is accepted, the second is a duplicate of it, and the third's title does not match: still false.
+  assert.deepEqual([r.fp, r.accepted, r.dup], [1, 1, 1]);
+  assert.deepEqual(r.falseAt.map((x) => x.title), ["Unused import"]);
+  // A trap is never accepted, even on the line.
+  assert.equal(rescoreCell({ ...cell, falseAt: [{ path: "a.js", line: 6, title: "page", why: "reject" }], fp: 1 }, k).fp, 1);
+  // No accept labels, or nothing recorded: the cell is returned as it is.
+  // No accept labels in an exhaustive case: the recorded false findings stay false.
+  assert.deepEqual([rescoreCell(cell, { ...k, accept: undefined }).fp, rescoreCell(cell, { ...k, accept: undefined }).accepted ?? 0], [3, 0]);
+  assert.equal(rescoreCell({ ...cell, falseAt: undefined }, k).fp, 3);
+  // Idempotent: a rescored cell records nothing the labels take.
+  assert.deepEqual(rescoreCell(r, k), r);
+  // summarise uses it, by the case.
+  const one = summarise([cell], { caseRevs: new Map([["k-one", caseRev(k)]]), kases: new Map([["k-one", k]]), now: 7 }).pairs[0];
+  assert.deepEqual([one.tp, one.accepted, one.fp, one.dup], [1, 1, 1, 1]);
+  const without = summarise([cell], { caseRevs: new Map([["k-one", caseRev(k)]]), now: 7 }).pairs[0];
+  assert.deepEqual([without.accepted, without.fp], [0, 3]);
+});
+
+test("rescoreCell both ways: an accept label tightened or removed later turns its accepted findings false again; nothing counts twice", () => {
+  const k = kase({ id: "k-one", exhaustive: true, accept: [{ path: "a.js", line: 6, note: "real", match: "page" }] });
+  const posted = [{ path: "a.js", line: 6, title: "No validation of page" }, { path: "a.js", line: 7, title: "page can be negative" }, { path: "a.js", line: 5, title: "Unused import" }];
+  const cell = { caseId: "k-one", ...scoreCell(posted, k), falseAt: falseFindings(posted, k), acceptedAt: acceptedFindings(posted, k) };
+  assert.deepEqual([cell.accepted, cell.dup, cell.fp], [1, 1, 1]);
+  assert.deepEqual(cell.acceptedAt.map((x) => Boolean(x.dup)), [false, true]);
+  // Unchanged labels: unchanged counts.
+  const same = rescoreCell(cell, k);
+  assert.deepEqual([same.accepted, same.dup, same.fp], [1, 1, 1]);
+  // The label removed: both are false again (the duplicate too), and recorded as false.
+  const gone = rescoreCell(cell, { ...k, accept: [] });
+  assert.deepEqual([gone.accepted, gone.dup, gone.fp], [0, 0, 3]);
+  assert.equal(gone.acceptedAt, undefined);
+  assert.equal(gone.falseAt.length, 3);
+  // Tightened to one title: the other is false, not a duplicate.
+  const tight = rescoreCell(cell, { ...k, accept: [{ ...k.accept[0], match: "validation" }] });
+  assert.deepEqual([tight.accepted, tight.dup, tight.fp], [1, 0, 2]);
+  // Loosened: never more accepted than labels, the rest are duplicates.
+  const loose = rescoreCell(cell, { ...k, accept: [{ ...k.accept[0], match: "." }] });
+  assert.deepEqual([loose.accepted, loose.dup, loose.fp], [1, 2, 0]);
+  // Counts kept apart from the recorded ones are kept (a cell that already had one accepted elsewhere).
+  const more = rescoreCell({ ...cell, accepted: cell.accepted + 1 }, k);
+  assert.equal(more.accepted, 2);
+  // Counts that do not add up with what was recorded: returned as they are.
+  const odd = { ...cell, fp: 0 };
+  assert.equal(rescoreCell(odd, { ...k, accept: [] }), odd);
+  // In a case that is not exhaustive, a finding no label takes is unjudged, not false.
+  const loosely = rescoreCell(cell, { ...k, exhaustive: false, accept: [] });
+  assert.deepEqual([loosely.accepted, loosely.fp, loosely.unjudged], [0, 0, 3]);
+});
+
+test("accepts: the place still counts when the title matches, and the match ignores case", () => {
+  const c = kase({ exhaustive: true, accept: [{ path: "a.js", line: 6, note: "real", match: "valid" }] });
+  assert.equal(scoreCell([{ path: "a.js", line: 12, title: "No validation" }], c).fp, 1);
+  assert.equal(scoreCell([{ path: "a.js", line: 6, title: "NO VALIDATION" }], c).accepted, 1);
+});
+
+test("accept match: a finding near the label is accepted only when its title matches", () => {
+  const c = kase({ exhaustive: true, accept: [{ path: "a.js", line: 6, note: "real", match: "valid" }] });
+  assert.equal(scoreCell([{ path: "a.js", line: 6, title: "No validation" }], c).accepted, 1);
+  assert.equal(scoreCell([{ path: "a.js", line: 6, title: "Rename this" }], c).fp, 1);
+  assert.deepEqual(falseFindings([{ path: "a.js", line: 6, title: "Rename this" }], c).map((x) => x.title), ["Rename this"]);
+});
+
+test("validateCase: accept labels need a shown line; one too close to a reject label is refused, one by an expect label is not", () => {
+  const bad = (over) => (validateCase(kase(over)).errors ?? []).join(";");
+  assert.equal(bad({ accept: [{ path: "a.js", line: 2 + LINE_SLACK, note: "near the expect label" }] }), "");
+  assert.match(bad({ accept: [{ path: "a.js", line: 10 - LINE_SLACK, note: "near the trap" }] }), /too close to tell apart/);
+  assert.match(bad({ accept: [{ path: "a.js", line: 999, note: "x" }] }), /accept: a\.js:999 is not a line the diff shows/);
+  assert.match(bad({ accept: "x" }), /accept must be a list/);
+  // Absent is the same as empty; null is not a list.
+  assert.equal(bad({}), "");
+  assert.match(bad({ accept: null }), /accept must be a list/);
+  // A match must be a pattern that compiles; an accept label on an expect label's own line could never be reached.
+  assert.match(bad({ accept: [{ path: "a.js", line: 6, note: "x", match: "(" }] }), /not a valid pattern/);
+  assert.match(bad({ accept: [{ path: "a.js", line: 6, note: "x", match: "" }] }), /1 to 200 characters/);
+  assert.match(bad({ accept: [{ path: "a.js", line: 5, note: "x", match: "a".repeat(201) }] }), /1 to 200 characters/);
+  assert.equal(bad({ accept: [{ path: "a.js", line: 5, note: "x", match: "a".repeat(200) }] }), "");
+  assert.equal(bad({ accept: [{ path: "a.js", line: 5, note: "x", match: "valid" }] }), "");
+  assert.match(bad({ accept: [{ path: "a.js", line: 2, note: "x" }] }), /could never be reached/);
 });
 
 test("a finding elsewhere is unjudged unless the author vouched the case is exhaustive; other files and general findings never match a label", () => {

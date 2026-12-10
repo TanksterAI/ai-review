@@ -12,7 +12,11 @@
 //     context?: { guidelines: [{path, text}], files: [{path, text}],
 //                 related: [{for, symbol, path, text}] },
 //     expect: [{path, line, note}],   real problems; a finding there is a true positive
-//     reject: [{path, line, note}] }  plausible but wrong; a finding there is a false positive
+//     reject: [{path, line, note}],   plausible but wrong; a finding there is a false positive
+//     accept?: [{path, line, note, match?}] } real but not required: a finding
+//                                     there (whose title matches `match`, a
+//                                     case-insensitive pattern, when given)
+//                                     counts as true (accepted), never as missed
 // exhaustive: the author vouches that `expect` is every real problem, so any
 // other posted finding is a false positive. Without it, such a finding is
 // "unjudged": reported, but not held against the pair.
@@ -80,9 +84,21 @@ export function validateCase(c, { batchChars = 60_000 } = {}) {
   };
   const expect = labels("expect");
   const reject = labels("reject");
-  const all = [...expect.map((l) => ({ ...l, k: "expect" })), ...reject.map((l) => ({ ...l, k: "reject" }))];
+  // Optional: absent is an empty list.
+  const accept = c.accept === undefined ? [] : labels("accept");
+  for (const l of accept) {
+    if (l.match === undefined) continue;
+    if (typeof l.match !== "string" || !l.match || l.match.length > 200) { bad(`accept: ${l.path}:${l.line} match must be a pattern of 1 to 200 characters`); continue; }
+    try { new RegExp(l.match, "i"); } catch { bad(`accept: ${l.path}:${l.line} match is not a valid pattern`); }
+  }
+  // On an expect label's own line, every finding near it is the expected one.
+  for (const l of accept) if (expect.some((e) => e.path === l.path && e.line === l.line)) bad(`accept: ${l.path}:${l.line} is an expect label's line, so it could never be reached`);
+  const all = [...expect.map((l) => ({ ...l, k: "expect" })), ...reject.map((l) => ({ ...l, k: "reject" })), ...accept.map((l) => ({ ...l, k: "accept" }))];
   for (let i = 0; i < all.length; i++) {
     for (let j = i + 1; j < all.length; j++) {
+      // An accept label may sit by an expect label: a finding near both is the expected one.
+      const kinds = new Set([all[i].k, all[j].k]);
+      if (kinds.has("accept") && kinds.has("expect")) continue;
       if (all[i].path === all[j].path && Math.abs(all[i].line - all[j].line) <= 2 * LINE_SLACK) bad(`labels at ${all[i].path}:${all[i].line} and :${all[j].line} are too close to tell apart`);
     }
   }
@@ -103,6 +119,9 @@ export function validateCase(c, { batchChars = 60_000 } = {}) {
 // A fingerprint of what a case's result depends on: an edited case's old
 // results are no longer its results.
 export function caseRev(c) {
+  // accept is left out: it changes only how a stored result is scored, which
+  // summarise does from the result's recorded false findings (rescoreCell),
+  // so a new accept label never turns every pair's result stale.
   const text = JSON.stringify([c.files, c.expect, c.reject, c.exhaustive, c.title, c.body, c.context ?? null]);
   let h = 0x811c9dc5;
   for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
@@ -118,23 +137,39 @@ export function preparedFor(c, batchChars = 60_000) {
 // --- scoring -------------------------------------------------------------------
 
 const near = (f, l) => f.path === l.path && Number.isInteger(f.line) && Math.abs(f.line - l.line) <= LINE_SLACK;
+// An accept label takes a finding near it whose title matches its pattern, if it has one.
+const accepts = (f, l) => {
+  if (!near(f, l)) return false;
+  if (typeof l.match !== "string") return true;
+  try { return new RegExp(l.match, "i").test(String(f.title ?? "")); } catch { return false; }
+};
 
 /**
  * Sorts what a pair posted against the case's labels.
  *   tp        a finding at an `expect` label (each label counts once)
  *   dup       a second finding at a label already found: noise, but not wrong
+ *   accepted  a finding at an `accept` label: real, but not one the case requires
+ *             (true for precision; never missed)
  *   fp        a finding at a `reject` label, or, in an exhaustive case, any other
  *   unjudged  any other finding of a case that is not exhaustive
  *   missed    `expect` labels no finding reached
  */
 export function scoreCell(posted, kase) {
   const found = new Set();
-  const out = { posted: posted.length, tp: 0, dup: 0, fp: 0, unjudged: 0, expected: kase.expect.length, missed: 0 };
+  const foundAccept = new Set();
+  const accept = kase.accept ?? [];
+  const out = { posted: posted.length, tp: 0, dup: 0, fp: 0, unjudged: 0, accepted: 0, expected: kase.expect.length, missed: 0 };
   for (const f of posted) {
     const hit = kase.expect.findIndex((l) => near(f, l));
     if (hit >= 0) {
       if (found.has(hit)) out.dup++;
       else { found.add(hit); out.tp++; }
+      continue;
+    }
+    const ok = accept.findIndex((l) => accepts(f, l));
+    if (ok >= 0) {
+      if (foundAccept.has(ok)) out.dup++;
+      else { foundAccept.add(ok); out.accepted++; }
       continue;
     }
     if (kase.reject.some((l) => near(f, l))) { out.fp++; continue; }
@@ -153,10 +188,29 @@ export function scoreCell(posted, kase) {
 export function falseFindings(posted, kase) {
   const out = [];
   for (const f of posted) {
-    if (kase.expect.some((l) => near(f, l))) continue;
+    if (kase.expect.some((l) => near(f, l)) || (kase.accept ?? []).some((l) => accepts(f, l))) continue;
     const why = kase.reject.some((l) => near(f, l)) ? "reject" : kase.exhaustive ? "exhaustive" : null;
     if (!why) continue;
     out.push({ path: String(f.path ?? ""), line: Number.isInteger(f.line) ? f.line : null, title: String(f.title ?? "").slice(0, 120), why });
+  }
+  return out.slice(0, 5);
+}
+
+/**
+ * The findings scoreCell counts as accepted, by place and title, the second
+ * at a label marked dup, so a stored result can be scored again when its
+ * case's accept labels change (rescoreCell). At most five.
+ */
+export function acceptedFindings(posted, kase) {
+  const accept = kase.accept ?? [];
+  const taken = new Set();
+  const out = [];
+  for (const f of posted) {
+    if (kase.expect.some((l) => near(f, l))) continue;
+    const hit = accept.findIndex((l) => accepts(f, l));
+    if (hit < 0) continue;
+    out.push({ path: String(f.path ?? ""), line: Number.isInteger(f.line) ? f.line : null, title: String(f.title ?? "").slice(0, 120), ...(taken.has(hit) ? { dup: true } : {}) });
+    taken.add(hit);
   }
   return out.slice(0, 5);
 }
@@ -171,7 +225,7 @@ const ratio = (a, b) => (b > 0 ? a / b : null);
  *   insufficient  too few judged findings to say
  */
 export function standing(cells) {
-  const sum = { cases: 0, posted: 0, tp: 0, dup: 0, fp: 0, unjudged: 0, expected: 0, missed: 0 };
+  const sum = { cases: 0, posted: 0, tp: 0, dup: 0, fp: 0, unjudged: 0, accepted: 0, expected: 0, missed: 0 };
   for (const c of cells) {
     if (c.error) continue;
     sum.cases++;
@@ -179,20 +233,73 @@ export function standing(cells) {
   }
   // The false findings behind the precision, with their case (kept in KV, never on /healthz).
   const falseAt = cells.filter((c) => !c.error).flatMap((c) => (c.falseAt ?? []).map((x) => ({ case: c.caseId, ...x }))).slice(0, 20);
-  const judged = sum.tp + sum.fp;
-  const precision = ratio(sum.tp, judged);
+  // An accepted finding is a true one the case did not require: in precision, not in recall.
+  const judged = sum.tp + sum.accepted + sum.fp;
+  const precision = ratio(sum.tp + sum.accepted, judged);
   const recall = ratio(sum.tp, sum.expected);
   const status = judged < MIN_JUDGED || precision === null ? "insufficient" : precision >= PRECISION_GATE ? "pass" : "fail";
   return { ...sum, judged, precision, recall, status, ...(falseAt.length ? { falseAt } : {}) };
 }
 
+/**
+ * A stored cell scored against its case's accept labels as they are now.
+ * The findings it recorded as false (falseAt, "exhaustive") or as accepted
+ * (acceptedAt) are sorted again: the first an accept label takes is
+ * accepted, a second at that label a duplicate, and the rest false (or
+ * unjudged, for a case that is not exhaustive). So an accept label added,
+ * tightened or removed later moves them either way. Exact when the cell
+ * recorded all of them (five of each are kept); past that the unrecorded
+ * ones keep how they were first scored. A cell whose counts do not add up
+ * with what it recorded is returned as it is.
+ */
+export function rescoreCell(cell, kase) {
+  if (!cell || !kase) return cell;
+  const accept = kase.accept ?? [];
+  const falseAt = Array.isArray(cell.falseAt) ? cell.falseAt : [];
+  const acceptedAt = Array.isArray(cell.acceptedAt) ? cell.acceptedAt : [];
+  const pool = [...falseAt.filter((x) => x.why === "exhaustive"), ...acceptedAt];
+  if (!pool.length) return cell;
+  const traps = falseAt.filter((x) => x.why !== "exhaustive");
+  // What the recorded ones counted for, taken off before they are counted again.
+  const base = {
+    fp: (cell.fp ?? 0) - falseAt.filter((x) => x.why === "exhaustive").length,
+    accepted: (cell.accepted ?? 0) - acceptedAt.filter((x) => !x.dup).length,
+    dup: (cell.dup ?? 0) - acceptedAt.filter((x) => x.dup).length,
+  };
+  if (base.fp < 0 || base.accepted < 0 || base.dup < 0) return cell;
+  const taken = new Set();
+  const nextAccepted = [];
+  const nextFalse = [];
+  let unjudged = 0;
+  for (const x of pool) {
+    const hit = accept.findIndex((l) => accepts(x, l));
+    const { dup: _d, why: _w, ...place } = x;
+    if (hit >= 0) { nextAccepted.push({ ...place, ...(taken.has(hit) ? { dup: true } : {}) }); taken.add(hit); continue; }
+    if (kase.exhaustive) nextFalse.push({ ...place, why: "exhaustive" });
+    else unjudged++;
+  }
+  const out = {
+    ...cell,
+    fp: base.fp + nextFalse.length,
+    accepted: base.accepted + nextAccepted.filter((x) => !x.dup).length,
+    dup: base.dup + nextAccepted.filter((x) => x.dup).length,
+    unjudged: (cell.unjudged ?? 0) + unjudged,
+  };
+  const allFalse = [...traps, ...nextFalse];
+  if (allFalse.length) out.falseAt = allFalse;
+  else delete out.falseAt;
+  if (nextAccepted.length) out.acceptedAt = nextAccepted;
+  else delete out.acceptedAt;
+  return out;
+}
+
 /** Every pair's standing, from the stored cells: [{pair, drafter, verifier, ...standing}]. */
-export function summarise(cells, { caseRevs, now }) {
+export function summarise(cells, { caseRevs, kases = new Map(), now }) {
   const byPair = new Map();
   for (const c of cells) {
     if (caseRevs.get(c.caseId) !== c.rev) continue;
     if (!byPair.has(c.pair)) byPair.set(c.pair, []);
-    byPair.get(c.pair).push(c);
+    byPair.get(c.pair).push(rescoreCell(c, kases.get(c.caseId)));
   }
   const pairs = [];
   for (const [pair, list] of byPair) {
