@@ -88,6 +88,9 @@ const DISMISS_PER_STEP = 20;
 // (up to 10 pages), the change request and the notice, well inside the 45
 // requests a decision may spend.
 const UNTRUSTED_DISMISS_PER_STEP = 10;
+// withholdUntrusted's answer when nothing of the App's needed withdrawing:
+// the decision goes on to the threads, and may clear resolved change requests.
+const CLEAR_NEXT = Symbol("clear-next");
 // Models a trust mark may rest on (far more than any chain holds).
 const MAX_TRUSTED_BY = 50;
 
@@ -1519,12 +1522,22 @@ export class PrState {
     // approval of an older commit). A writer's explicit approve or resolve
     // (force) stays their call; a reopen goes on to its own path.
     const trustedHere = st.trustedThrough === head && markHolds(st, approveDrafters(this.env));
+    // Set only on the path above: from here on, this decision never approves.
+    let untrustedHead = false;
     if (!item.reopened && !item.force && approveDrafters(this.env) && st.lastCompleteReviewed === head && !trustedHere
       && (await this.ctx.storage.get("forcedApproval")) !== head) {
       const why = st.trustedThrough === head ? "policy" : st.untrustedWhy ?? "drafter";
       // A notice-only decision never withdraws (README): it writes the notice.
       if (item.noticeOnly) { await this.noticeApproval(fx, key, { untrusted: head, drafters: st.lastDrafters ?? [], why, slug }); return undefined; }
-      return this.withholdUntrusted(fx, key, head, slug, st.lastDrafters ?? [], why);
+      const held = await this.withholdUntrusted(fx, key, head, slug, st.lastDrafters ?? [], why);
+      // Withdrawing, or a change request standing in for an approval it could
+      // not withdraw: that is the decision. Otherwise no approval of the
+      // App's counts, and the decision goes on to the threads: once every
+      // one is resolved by a writer, the change requests its findings made
+      // are withdrawn too (below), so a weak model's clean review of the
+      // whole head neither approves nor keeps blocking.
+      if (held !== CLEAR_NEXT) return held;
+      untrustedHead = true;
     }
     // External calls let other events run: a thread reopened while they are
     // pending would leave this snapshot (and its view of what a writer
@@ -1819,6 +1832,7 @@ export class PrState {
       // nothing is approved (never once per trigger) and the notice stands.
       return undefined;
     }
+    if (untrustedHead) return this.clearResolvedChanges(fx, key, head, decision);
     // Approved at this head already, by its latest decision. Only that: GitHub
     // keeps an approval a later change request overrode listed as approved,
     // and does not say an older one counts again once a later is dismissed,
@@ -1929,6 +1943,39 @@ export class PrState {
     console.log(JSON.stringify({ svc: "ai-review", ev: "approval_withheld_untrusted", repo: key.repo, pr: key.pr, drafters: drafters.slice(0, 5), dismissed: tried, changesRequested: needChanges }));
     // Dismissed this alarm: the next one confirms GitHub no longer lists them.
     if (tried > 0 && !needChanges) return { holdUntil: this.now() + 1000 };
+    // No approval of the App's stood, whole list read, nothing requested
+    // here: the caller may go on to withdraw resolved change requests.
+    if (!needChanges && !decision?.truncated && standing.length === 0 && (await this.ctx.storage.get("untrustedChanges")) !== head) return CLEAR_NEXT;
+    return undefined;
+  }
+
+  // A weak model's complete review of the head, every thread resolved by a
+  // writer, and no approval of the App's standing: the change requests its
+  // findings made no longer stand for anything, so they are withdrawn
+  // (dismissed), never replaced by an approval. Only when every change
+  // request of the App's that still counts carries a findings record: one
+  // made in place of an approval GitHub would not let it withdraw keeps
+  // standing, and so does everything when any is in doubt.
+  async clearResolvedChanges(fx, key, head, decision) {
+    const changes = Array.isArray(decision?.changes) ? decision.changes : null;
+    const approvals = Array.isArray(decision?.approvedIds) ? decision.approvedIds : null;
+    if (!changes || !changes.length || approvals === null || approvals.length) return undefined;
+    if (!changes.every((c) => c.findings === true && Number.isSafeInteger(c.id))) {
+      console.log(JSON.stringify({ svc: "ai-review", ev: "changes_kept", pr: key.pr, reason: "withdrawal" }));
+      return undefined;
+    }
+    const now = await fx.pullRequest(key.repo, key.pr);
+    if (now?.head?.sha !== head || now?.state !== "open") return undefined;
+    if (typeof fx.dismissReview !== "function") return undefined;
+    const why = "Every finding of this review is resolved and the latest commit was reviewed in full with nothing open, so this change request no longer stands. The pull request is not approved: the model that reviewed it is not trusted to approve.";
+    let dismissed = 0;
+    for (const c of changes.slice(0, UNTRUSTED_DISMISS_PER_STEP)) {
+      if (!(await fx.dismissReview(key.repo, key.pr, c.id, why))) break;
+      dismissed++;
+    }
+    console.log(JSON.stringify({ svc: "ai-review", ev: "changes_cleared_untrusted", pr: key.pr, dismissed, of: changes.length }));
+    // More than one step's worth: the next alarm reads the list again.
+    if (dismissed === UNTRUSTED_DISMISS_PER_STEP && changes.length > dismissed) return { holdUntil: this.now() + 1000 };
     return undefined;
   }
 

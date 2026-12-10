@@ -272,10 +272,27 @@ test("reviewDecision: the App's own latest approving, change-requesting or dismi
   const d = await createEffects({}, { app }).reviewDecision("TanksterAI/x", 3, "tankster-ai-review[bot]");
   // With its id, so a stale approval can be dismissed, and the ids of every
   // approval of the App's that still stands (here only 33).
-  assert.deepEqual(d, { state: "APPROVED", commitId: "3".repeat(40), id: 33, approvedIds: [33], truncated: false });
+  assert.deepEqual(d, { state: "APPROVED", commitId: "3".repeat(40), id: 33, approvedIds: [33], changes: [], truncated: false });
   assert.equal(app.log.calls.length, 2);
   const none = fakeApp(() => []);
   assert.equal(await createEffects({}, { app: none }).reviewDecision("TanksterAI/x", 3, "tankster-ai-review[bot]"), null);
+});
+
+test("reviewDecision: the App's change requests that still count, each marked by whether a findings record made it", async () => {
+  const bot = { login: "tankster-ai-review[bot]", type: "Bot" };
+  const record = `<!-- tankster-ai-review -->\n<!-- tankster-ai-review:findings {"v":1,"head":"x","findings":[]} -->\n### Tankster AI Review`;
+  const reviews = [
+    { user: bot, state: "CHANGES_REQUESTED", commit_id: "1".repeat(40), id: 11, body: record },
+    // A withdrawal's change request: no findings record.
+    { user: bot, state: "CHANGES_REQUESTED", commit_id: "2".repeat(40), id: 22, body: "<!-- tankster-ai-review -->\nThe latest commit was reviewed by a model that is not trusted to approve." },
+    // The record quoted later in the text is not a record.
+    { user: bot, state: "CHANGES_REQUESTED", commit_id: "3".repeat(40), id: 33, body: `<!-- tankster-ai-review -->\nsee\n${record}` },
+    { user: bot, state: "DISMISSED", commit_id: "4".repeat(40), id: 44, body: record },
+    { user: { login: "someone", type: "User" }, state: "CHANGES_REQUESTED", commit_id: "5".repeat(40), id: 55, body: record },
+  ];
+  const app = fakeApp(() => reviews);
+  const d = await createEffects({}, { app }).reviewDecision("TanksterAI/x", 3, "tankster-ai-review[bot]");
+  assert.deepEqual(d.changes, [{ id: 11, findings: true }, { id: 22, findings: false }, { id: 33, findings: false }]);
 });
 
 test("effects report the App's request count, or none when the App does not count", async () => {
@@ -315,7 +332,7 @@ test("reviewDecision: every standing approval of the App's, and a list too long 
   // as "never decided"), but an unknown state, marked truncated.
   const others = Array.from({ length: 100 }, (_, i) => ({ user: { login: "rishitank", type: "User" }, state: "APPROVED", commit_id: "5".repeat(40), id: i }));
   const u = await createEffects({}, { app: fakeApp(() => others) }).reviewDecision("TanksterAI/x", 3, "tankster-ai-review[bot]");
-  assert.deepEqual(u, { state: null, commitId: null, id: null, approvedIds: [], truncated: true });
+  assert.deepEqual(u, { state: null, commitId: null, id: null, approvedIds: [], changes: [], truncated: true });
 });
 
 const thread = (over = {}) => ({

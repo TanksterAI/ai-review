@@ -4,7 +4,7 @@
 // token, minted fresh for each run and never reused (it revokes it at the end).
 
 import { createGithubApp } from "./github-app.js";
-import { annotatePatch, codeSpan } from "./review.js";
+import { annotatePatch, codeSpan, parseFindingsBlock } from "./review.js";
 import { findingIdOf } from "./addressed.js";
 
 // A REST comment id from GraphQL's fullDatabaseId (a string) or an old Int.
@@ -419,6 +419,10 @@ export function createEffects(env, deps = {}) {
       const token = await app.installationToken([name], PR_SCOPE);
       let last = null;
       const approvedIds = [];
+      // Change requests of the App's that still count (a dismissed one reads
+      // as DISMISSED), each marked by whether a review's findings made it
+      // (its body carries the findings record) or a withdrawal did.
+      const changes = [];
       let truncated = false;
       for (let page = 1; page <= 10; page++) {
         const list = await app.call("GET", `/repos/${ORG}/${name}/pulls/${Number(pr)}/reviews?per_page=100&page=${page}`, { token });
@@ -426,14 +430,15 @@ export function createEffects(env, deps = {}) {
           if (r?.user?.type !== "Bot" || r.user.login !== botLogin || !DECISIONS.has(r.state)) continue;
           last = { state: r.state, commitId: r.commit_id ?? null, id: r.id ?? null };
           if (r.state === "APPROVED" && Number.isSafeInteger(r.id)) approvedIds.push(r.id);
+          if (r.state === "CHANGES_REQUESTED" && Number.isSafeInteger(r.id)) changes.push({ id: r.id, findings: parseFindingsBlock(r.body) !== null });
         }
         if (!list || list.length < 100) break;
         if (page === 10) truncated = true;
       }
       // Nothing of the App's in ten full pages is not "never decided": the
       // answer is unknown (state null), so a caller approves nothing.
-      if (!last) return truncated ? { state: null, commitId: null, id: null, approvedIds, truncated } : null;
-      return { ...last, approvedIds, truncated };
+      if (!last) return truncated ? { state: null, commitId: null, id: null, approvedIds, changes, truncated } : null;
+      return { ...last, approvedIds, changes, truncated };
     },
 
     // Withdraws one of the App's own reviews (an approval no longer true), as
