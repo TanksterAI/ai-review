@@ -38,7 +38,9 @@ import { config } from "./config.js";
 import { DEFAULT_SLUG, normalise, prKey, verifySignature } from "./webhook.js";
 import { objectOfJob } from "./pr-state.js";
 import { createEffects } from "./effects.js";
+import { WorkerEntrypoint } from "cloudflare:workers";
 import { handleMcp } from "./mcp.js";
+import { serveTrusted } from "./mcp-entrypoint.js";
 import { handleBench, runBench } from "./bench.js";
 import { appConfig, handleSetupCallback, handleSetupStart } from "./setup.js";
 import { report } from "./sentry.js";
@@ -49,6 +51,17 @@ import { lastResolution } from "./resolution.js";
 import { EVAL_HOUR_UTC, evalHealth, startEval } from "./eval-run.js";
 
 export { PrState } from "./pr-state.js";
+
+// The MCP server for the mcp-workers front door (docs/adr/0002): reachable only through a service binding, never by a
+// URL, and the only way into the App-identity mode of mcp.js. The public fetch above never calls it.
+export class McpEntrypoint extends WorkerEntrypoint {
+  async fetch(request) {
+    return serveTrusted(request, this.env, this.ctx, {
+      bench: (input) => runBench(this.env, input, { waitUntil: (p) => this.ctx?.waitUntil?.(p) }),
+      ask: (repo, pr, msg) => askPr(this.env, prKey(repo, pr), msg),
+    });
+  }
+}
 export { placeComments, titleLine } from "./review.js";
 export { draftWithChain, STEP_RESERVE } from "./draft.js";
 export { AppSecrets } from "./setup.js";

@@ -37,6 +37,10 @@
     { "tag": "v2", "new_sqlite_classes": ["EvalState"] }
   ],
   "vars": {
+    // MCP_OWNER_LOGIN (docs/adr/0002): the owner's GitHub login, the person McpEntrypoint acts as when the
+    // front door asks for a review. Deliberately unset until Rishi confirms the login: while it is unset,
+    // request_review and review_diff through the entrypoint are refused (the read-only tools still answer).
+    // To set it, add "MCP_OWNER_LOGIN": "<login>" here (a dashboard-only value is overwritten by the next deploy).
     // Only the App's runner, on main, may claim jobs.
     "RUNNER_REFS": "TanksterAI/ai-review/.github/workflows/runner.yml@refs/heads/main",
     // TanksterAI's numeric organisation id: the OIDC token must carry it.

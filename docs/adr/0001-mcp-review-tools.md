@@ -41,17 +41,15 @@ Limits as built: one run at a time (a KV lock whose TTL is the review deadline, 
 
 ## Authentication (the choice)
 
-The existing choice stands: the caller's own GitHub token as a Bearer token, checked against GitHub for every call, so a caller sees and does only what GitHub lets them. `review_diff` needs push access to the App's repository (`BENCH_REPO`, default `TanksterAI/ai-review`) in the owning organisation (`OWNER_ID`); `get_eval_and_calibration` needs to see it. That is a lower bar than `/v1/bench`, which runs the same `runBench` but needs admin on that repository. The difference is not yet justified in writing: whether `review_diff` should need admin too, or push is enough because it takes no chain, verify or cap argument, is open for the owner, together with the spend question above. The Worker is not registered anywhere in this PR.
+The existing choice stands: the caller's own GitHub token as a Bearer token, checked against GitHub for every call, so a caller sees and does only what GitHub lets them. `review_diff` needs push access to the App's repository (`BENCH_REPO`, default `TanksterAI/ai-review`) in the owning organisation (`OWNER_ID`); `get_eval_and_calibration` needs to see it. That is a lower bar than `/v1/bench`, which runs the same `runBench` but needs admin on that repository. The difference is not yet justified in writing: whether `review_diff` should need admin too, or push is enough because it takes no chain, verify or cap argument, is open for the owner, together with the spend question above. The Worker was not registered anywhere in this PR; ADR 0002 adds the second, service-binding route.
 
-**Follow-up, not built (mcp-workers #83 and #72 are open and shared with other sessions).** The other personal connectors are service-binding-only entrypoints on the front door (`front-door/wrangler.jsonc`). Registering this one the same way takes, in mcp-workers:
+**Follow-up, decided and built in [ADR 0002](0002-mcp-app-identity.md).** The other personal connectors are service-binding-only entrypoints on the front door (`front-door/wrangler.jsonc`). This Worker now has `McpEntrypoint extends WorkerEntrypoint`, reachable only by that binding, which calls `handleMcpTrusted`. The open decision recorded here (trust the binding and use an App-held identity, or have the front door store and forward a token) was taken on 10 Dec 2026 for the App-held identity; a forwarded token is rejected. Registering it in mcp-workers takes, there:
 
 1. `SERVICE_ORIGINS`: add `"ai-review":"AI_REVIEW"`.
 2. `services`: add `{ "binding": "AI_REVIEW", "service": "tankster-ai-review", "entrypoint": "McpEntrypoint" }` (CI there checks every named binding is declared).
 3. Do not add it to `APPROVAL_SERVERS`: no tool here holds a call for approval.
 
-And, in this repository, a named `McpEntrypoint extends WorkerEntrypoint` in the Worker, reachable only by that binding, which calls `handleMcp` with a trusted caller. Deploy this Worker before the front-door config that binds to it.
-
-Open decision to take before that: the public `/mcp` authenticates with a GitHub token, which must not appear in an agent's context, and Keymaster injects only into brokered HTTP calls, not MCP proxying. The entrypoint therefore cannot just forward a token. Either it trusts the binding (the front door has already authenticated the owner by Google sign-in and `ALLOWED_EMAIL`) and uses an App-held identity for the repository check, or the front door stores and forwards a token. The first keeps tokens out of every agent; it needs a small change to `appRepoAccess` and the PR checks, and its own review. The public Bearer route stays for local agents and CI.
+Deploy this Worker before the front-door config that binds to it. The public Bearer route is unchanged, for local agents and CI.
 
 **Benchmark route.** The same front door can later let `/v1/bench` be called with a Keymaster handle (`secret://…`, via `keymaster_http`) instead of a pasted admin token. Not built here.
 
