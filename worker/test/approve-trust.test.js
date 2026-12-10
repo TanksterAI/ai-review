@@ -727,8 +727,8 @@ test("an approval forgets a cleared block: a later reopen withdraws the approval
 // the dismissals may use only the room kept for the decision's own writes.
 // `room` is what is left before that reserve (negative once the reserve is
 // being drawn on); the first dismissal needs one write to spare.
-const clearArgs = (m, { room, usedRec = null } = {}) => ({ item: {}, seqAtSnapshot: 0, epoch0: 0, usedRec, room });
-const clearing = (m, changes, opts) => m.obj.clearResolvedChanges(m.fx, { repo: "TanksterAI/agent-os", pr: 53 }, HEAD, changesOnly(changes), clearArgs(m, opts));
+const clearArgs = ({ room, usedRec = null } = {}) => ({ item: {}, seqAtSnapshot: 0, epoch0: 0, usedRec, room });
+const clearing = (m, changes, opts) => m.obj.clearResolvedChanges(m.fx, { repo: "TanksterAI/agent-os", pr: 53 }, HEAD, changesOnly(changes), clearArgs(opts));
 
 test("clearing, positive control: with room to spare every change request is dismissed, newest first", async () => {
   const m = await make({ state: untrusted });
@@ -765,4 +765,16 @@ test("clearing: a writer's answer older than two hours is not relied on; one ins
   const fresh = await make({ state: untrusted });
   await clearing(fresh, [{ id: 61, findings: true }], { room: () => 20, usedRec: { at: NOW - 2 * 3600_000 + 1 } });
   assert.deepEqual(dismissed(fresh.calls), [61]);
+});
+
+test("clearing: at most one step's worth (10) is dismissed however much room there is, and the rest are held", async () => {
+  const m = await make({ state: untrusted });
+  const changes = Array.from({ length: 11 }, (_, i) => ({ id: 200 + i, findings: true }));
+  const out = await clearing(m, changes, { room: () => 1000 });
+  assert.deepEqual(dismissed(m.calls), [210, 209, 208, 207, 206, 205, 204, 203, 202, 201], "newest first; the oldest waits");
+  assert.ok(out && out.holdUntil > NOW, "held for the next alarm");
+  const exact = await make({ state: untrusted });
+  const done = await clearing(exact, changes.slice(0, 10), { room: () => 1000 });
+  assert.equal(dismissed(exact.calls).length, 10);
+  assert.equal(done, undefined, "exactly one step's worth needs no hold");
 });
