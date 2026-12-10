@@ -672,3 +672,52 @@ test("weak model: a pull request closed before the dismissal withdraws nothing",
   await decide(m);
   assert.deepEqual(dismissed(m.calls), []);
 });
+
+const nit = (id, resolved, resolvedBy) => ({ id, resolved, findingId: id, body: "**Trivial (maintainability): Name it better**\n<sub>Nitpick · finding `aaaaaaaa`</sub>\n\nx", ...(resolved ? { resolvedBy } : {}) });
+
+test("weak model: nitpick threads alone are no person's word, so the change request stays", async () => {
+  for (const threads of [[nit("n1", false)], [nit("n1", true, "tankster-ai-review")], [nit("n1", true, "rishitank")], []]) {
+    const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+    m.fx.ownThreads = async () => threads;
+    await decide(m);
+    assert.deepEqual(dismissed(m.calls), [], JSON.stringify(threads));
+  }
+});
+
+test("weak model: a nitpick beside a thread a writer resolved does not stop the clearing", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", true), nit("n1", false)];
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), [61]);
+});
+
+test("weak model: a retarget landing while the change request is being cleared withdraws nothing", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", true)];
+  const real = m.fx.pullRequest;
+  let reads = 0;
+  // The retarget bumps the base epoch; its own decision finds no complete review of the new base.
+  m.fx.pullRequest = async (...a) => {
+    if (++reads === 2) { const st = await m.storage.get("state"); await m.storage.put("state", { ...st, baseEpoch: 1, lastCompleteReviewed: null }); }
+    return real(...a);
+  };
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), []);
+});
+
+test("weak model: a draft before the dismissal withdraws nothing", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", true)];
+  let reads = 0;
+  m.fx.pullRequest = async () => ({ state: "open", draft: ++reads > 1, head: { sha: HEAD } });
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), []);
+});
+
+test("an approval forgets a cleared block: a later reopen withdraws the approval, it does not also request changes", async () => {
+  const m = await make({ state: { trustedThrough: HEAD, trustedBy: [SONNET], lastDrafters: [SONNET] } });
+  await m.storage.put("clearedChanges", OLD);
+  await decide(m);
+  assert.deepEqual(approved(m.calls), [["approve", HEAD]]);
+  assert.equal(await m.storage.get("clearedChanges"), undefined);
+});

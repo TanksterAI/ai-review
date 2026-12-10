@@ -1713,7 +1713,9 @@ export class PrState {
       // weak model too), not left open, and not an outsider's resolution a
       // later review accepted.
       if (untrustedHead && !open.length && !inBody.length) {
-        byPeople = own.length > 0 || all.length > 0;
+        // At least one thread a person resolved: with none (findings only in
+        // the review's body, or only nitpicks) nothing shows a person acted.
+        byPeople = own.length > 0;
         for (const t of own) {
           if (!t.resolved || !t.resolvedBy || t.resolvedBy === slug || t.resolvedBy === UNKNOWN_RESOLVER) { byPeople = false; break; }
           if (room() < 1) { short = true; break; }
@@ -1998,20 +2000,26 @@ export class PrState {
     }
     if (typeof fx.dismissReview !== "function") return undefined;
     const now = await fx.pullRequest(key.repo, key.pr);
-    if (now?.head?.sha !== head || now?.state !== "open") return undefined;
+    if (now?.head?.sha !== head || now?.state !== "open" || now.draft) return undefined;
     // As the approval: a reopen or a retarget since the snapshot decides
     // again, and an answer past its two hours is checked again.
     if (((await this.ctx.storage.get("reopenSeq")) ?? 0) !== seqAtSnapshot) { await this.outbox(this.sameDecision(item)); return undefined; }
     if (((await this.state()).baseEpoch ?? 0) !== epoch0) { await this.outbox(this.sameDecision(item)); return undefined; }
     if (usedRec && this.now() - usedRec.at >= WRITER_MAX_MS) return { holdUntil: this.now() + 1000 };
     const why = "Every thread of this review was resolved by a person with write access and the latest commit was reviewed with nothing open, so this change request no longer stands. The pull request is not approved: the model that reviewed it is not trusted to approve.";
-    // Recorded before the first dismissal: a reopen afterwards restores the block.
+    // Dismissals are the decision's own writes: they may use the room kept
+    // for them (DECIDE_RESERVE), as the approval does. Held only when even
+    // that is spent: the next alarm goes on.
+    const writes = () => room() + DECIDE_RESERVE;
+    if (writes() < 1) return { holdUntil: this.now() + 1000 };
+    // Recorded before the first dismissal (a reopen afterwards restores the
+    // block), and only when one can be made.
     await this.ctx.storage.put("clearedChanges", head);
     let dismissed = 0;
     // Newest first, as every withdrawal: the latest is the one GitHub counts.
     for (const c of [...changes].reverse().slice(0, UNTRUSTED_DISMISS_PER_STEP)) {
       // Within the room kept for the decision's own writes: the rest go next alarm.
-      if (room() < 1) break;
+      if (writes() < 1) break;
       if (!(await fx.dismissReview(key.repo, key.pr, c.id, why))) break;
       dismissed++;
     }
