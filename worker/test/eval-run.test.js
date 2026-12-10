@@ -28,7 +28,7 @@ function lineWith(text, needle) {
 
 // A fake transport: Gemini models draft (when asked for a review) or verify
 // (when asked about findings); Anthropic verifies. `verify` decides the verdict.
-function transport({ needles = DEFECTS, trap = false, verify = () => "confirmed", draftFail = null } = {}) {
+function transport({ needles = DEFECTS, trap = false, verify = () => "confirmed", draftFail = null, titles = {} } = {}) {
   const calls = [];
   const fetch = async (url, init) => {
     const body = JSON.parse(init.body);
@@ -42,7 +42,7 @@ function transport({ needles = DEFECTS, trap = false, verify = () => "confirmed"
       const findings = [];
       for (const n of trap ? [...needles, TRAP] : needles) {
         const at = lineWith(text, n);
-        if (at) findings.push({ ...at, severity: "minor", type: "issue", category: "bug", title: `Problem near ${n.slice(0, 20)}`, claim: "It is wrong.", symbols: [], body: "Fix it." });
+        if (at) findings.push({ ...at, severity: "minor", type: "issue", category: "bug", title: titles[n] ?? `Problem near ${n.slice(0, 20)}`, claim: "It is wrong.", symbols: [], body: "Fix it." });
       }
       return gem({ summary: "s", findings });
     }
@@ -108,6 +108,16 @@ test("one cell: a verifier that refutes the finding leaves nothing posted, and t
   assert.deepEqual({ posted: bug.posted, tp: bug.tp, missed: bug.missed }, { posted: 0, tp: 0, missed: 1 });
   const clean = await run("seed-clean-tests-only");
   assert.deepEqual({ posted: clean.posted, fp: clean.fp, missed: clean.missed }, { posted: 0, fp: 0, missed: 0 });
+});
+
+test("one cell: an accepted finding is recorded by place and title (acceptedAt), so a later change to the label can rescore it", async () => {
+  const s = setup({ models: transport({ needles: ["const start = (page - 1)", "i <= end"], titles: { "const start = (page - 1)": "No validation of page argument" } }) });
+  const [pair] = buildPairs(s.env, config(s.env));
+  const counted = countSubrequests({ env: s.env, deps: s.deps }, { left: STEP_SUBREQUESTS });
+  const r = await runCell({ env: counted.env, cfg: config(s.env), deps: counted.deps, pair, kase: SEEDED.find((c) => c.id === "seed-pagination-off-by-one"), budget: counted.budget });
+  assert.deepEqual({ tp: r.tp, accepted: r.accepted, fp: r.fp }, { tp: 1, accepted: 1, fp: 0 });
+  assert.deepEqual(r.acceptedAt, [{ path: "src/audit/paginate.js", line: 5, title: "No validation of page argument" }]);
+  assert.equal(r.falseAt, undefined);
 });
 
 test("one cell: a trap's context reaches the drafter, and a finding the verifier lets through there is a false positive", async () => {

@@ -196,6 +196,25 @@ export function falseFindings(posted, kase) {
   return out.slice(0, 5);
 }
 
+/**
+ * The findings scoreCell counts as accepted, by place and title, the second
+ * at a label marked dup, so a stored result can be scored again when its
+ * case's accept labels change (rescoreCell). At most five.
+ */
+export function acceptedFindings(posted, kase) {
+  const accept = kase.accept ?? [];
+  const taken = new Set();
+  const out = [];
+  for (const f of posted) {
+    if (kase.expect.some((l) => near(f, l))) continue;
+    const hit = accept.findIndex((l) => accepts(f, l));
+    if (hit < 0) continue;
+    out.push({ path: String(f.path ?? ""), line: Number.isInteger(f.line) ? f.line : null, title: String(f.title ?? "").slice(0, 120), ...(taken.has(hit) ? { dup: true } : {}) });
+    taken.add(hit);
+  }
+  return out.slice(0, 5);
+}
+
 const ratio = (a, b) => (b > 0 ? a / b : null);
 
 /**
@@ -223,31 +242,54 @@ export function standing(cells) {
 }
 
 /**
- * A stored cell scored against its case's accept labels as they are now,
- * from the false findings it recorded: each one an accept label takes moves
- * from fp to accepted (or to dup, for a label already taken). Exact when the
- * cell recorded every false finding (falseFindings keeps five); otherwise the
- * recorded ones are moved and the rest stay false, so it can only understate.
- * A cell scored with the labels already (scoreCell) recorded none of them, so
- * this changes nothing on it.
+ * A stored cell scored against its case's accept labels as they are now.
+ * The findings it recorded as false (falseAt, "exhaustive") or as accepted
+ * (acceptedAt) are sorted again: the first an accept label takes is
+ * accepted, a second at that label a duplicate, and the rest false (or
+ * unjudged, for a case that is not exhaustive). So an accept label added,
+ * tightened or removed later moves them either way. Exact when the cell
+ * recorded all of them (five of each are kept); past that the unrecorded
+ * ones keep how they were first scored. A cell whose counts do not add up
+ * with what it recorded is returned as it is.
  */
 export function rescoreCell(cell, kase) {
-  const accept = kase?.accept ?? [];
-  if (!accept.length || !Array.isArray(cell?.falseAt) || !cell.falseAt.length) return cell;
+  if (!cell || !kase) return cell;
+  const accept = kase.accept ?? [];
+  const falseAt = Array.isArray(cell.falseAt) ? cell.falseAt : [];
+  const acceptedAt = Array.isArray(cell.acceptedAt) ? cell.acceptedAt : [];
+  const pool = [...falseAt.filter((x) => x.why === "exhaustive"), ...acceptedAt];
+  if (!pool.length) return cell;
+  const traps = falseAt.filter((x) => x.why !== "exhaustive");
+  // What the recorded ones counted for, taken off before they are counted again.
+  const base = {
+    fp: (cell.fp ?? 0) - falseAt.filter((x) => x.why === "exhaustive").length,
+    accepted: (cell.accepted ?? 0) - acceptedAt.filter((x) => !x.dup).length,
+    dup: (cell.dup ?? 0) - acceptedAt.filter((x) => x.dup).length,
+  };
+  if (base.fp < 0 || base.accepted < 0 || base.dup < 0) return cell;
   const taken = new Set();
-  const left = [];
-  let accepted = 0;
-  let dup = 0;
-  for (const x of cell.falseAt) {
-    const hit = x.why === "exhaustive" ? accept.findIndex((l) => accepts(x, l)) : -1;
-    if (hit < 0) { left.push(x); continue; }
-    if (taken.has(hit)) dup++;
-    else { taken.add(hit); accepted++; }
+  const nextAccepted = [];
+  const nextFalse = [];
+  let unjudged = 0;
+  for (const x of pool) {
+    const hit = accept.findIndex((l) => accepts(x, l));
+    const { dup: _d, why: _w, ...place } = x;
+    if (hit >= 0) { nextAccepted.push({ ...place, ...(taken.has(hit) ? { dup: true } : {}) }); taken.add(hit); continue; }
+    if (kase.exhaustive) nextFalse.push({ ...place, why: "exhaustive" });
+    else unjudged++;
   }
-  if (!accepted && !dup) return cell;
-  const out = { ...cell, fp: Math.max(0, (cell.fp ?? 0) - accepted - dup), accepted: (cell.accepted ?? 0) + accepted, dup: (cell.dup ?? 0) + dup };
-  if (left.length) out.falseAt = left;
+  const out = {
+    ...cell,
+    fp: base.fp + nextFalse.length,
+    accepted: base.accepted + nextAccepted.filter((x) => !x.dup).length,
+    dup: base.dup + nextAccepted.filter((x) => x.dup).length,
+    unjudged: (cell.unjudged ?? 0) + unjudged,
+  };
+  const allFalse = [...traps, ...nextFalse];
+  if (allFalse.length) out.falseAt = allFalse;
   else delete out.falseAt;
+  if (nextAccepted.length) out.acceptedAt = nextAccepted;
+  else delete out.acceptedAt;
   return out;
 }
 
