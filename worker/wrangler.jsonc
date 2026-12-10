@@ -38,9 +38,10 @@
   ],
   "vars": {
     // MCP_OWNER_LOGIN (docs/adr/0002): the owner's GitHub login, the person McpEntrypoint acts as when the
-    // front door asks for a review. Deliberately unset until Rishi confirms the login: while it is unset,
-    // request_review and review_diff through the entrypoint are refused (the read-only tools still answer).
-    // To set it, add "MCP_OWNER_LOGIN": "<login>" here (a dashboard-only value is overwritten by the next deploy).
+    // front door asks for a review. Set to Rishi's login (id 3771081, the account that owns the org's pull
+    // requests). While it is unset, request_review and review_diff through the entrypoint are refused (the
+    // read-only tools still answer). A dashboard-only value is overwritten by the next deploy: change it here.
+    "MCP_OWNER_LOGIN": "rishitank",
     // Only the App's runner, on main, may claim jobs.
     "RUNNER_REFS": "TanksterAI/ai-review/.github/workflows/runner.yml@refs/heads/main",
     // TanksterAI's numeric organisation id: the OIDC token must carry it.
