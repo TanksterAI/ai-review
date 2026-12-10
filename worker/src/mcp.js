@@ -103,13 +103,69 @@ function target(args) {
   return { repo: { full: `${ORG}/${name}`, name }, pr };
 }
 
-// The reviewer's own repository, asked with the caller's token. Returns
-// {push} when the caller can see it and it belongs to the owning organisation.
-async function appRepoAccess(token, env, deps) {
-  const repo = typeof env?.BENCH_REPO === "string" && /^[\w.-]+\/[\w.-]+$/.test(env.BENCH_REPO) ? env.BENCH_REPO : `${ORG}/ai-review`;
-  const info = await gh(deps.fetch, token, `/repos/${repo}`);
-  if (!info || !env?.OWNER_ID || String(info.owner?.id) !== String(env.OWNER_ID)) return null;
-  return { push: info.permissions?.push === true };
+// The reviewer's own repository (BENCH_REPO, default TanksterAI/ai-review).
+function benchRepo(env) {
+  return typeof env?.BENCH_REPO === "string" && /^[\w.-]+\/[\w.-]+$/.test(env.BENCH_REPO) ? env.BENCH_REPO : `${ORG}/ai-review`;
+}
+
+// Who a call acts as. Every GitHub check in this file goes through one of these
+// two, so the two modes cannot drift apart:
+//   - bearerIdentity: the caller's own GitHub token (the public POST /mcp route). Each check is
+//     asked with that token, so a caller sees and does only what GitHub lets them.
+//   - trustedIdentity: the App's installation token, for McpEntrypoint (docs/adr/0002). The
+//     person is the owner, taken from MCP_OWNER_LOGIN, never from the request.
+// pull(full, n): the pull request, or null. repo(full): the repository, or null.
+// appRepo(env): {push} when the reviewer's own repository is visible and in the owning organisation.
+// requester(full): who asks for a review, {login} or {refusal}.
+function bearerIdentity(token, deps) {
+  return {
+    trusted: false,
+    pull: (full, n) => gh(deps.fetch, token, `/repos/${full}/pulls/${n}`),
+    async appRepo(env) {
+      const info = await gh(deps.fetch, token, `/repos/${benchRepo(env)}`);
+      if (!info || !env?.OWNER_ID || String(info.owner?.id) !== String(env.OWNER_ID)) return null;
+      return { push: info.permissions?.push === true };
+    },
+    async requester(full) {
+      const info = await gh(deps.fetch, token, `/repos/${full}`);
+      if (!info?.permissions?.push) return { refusal: "Requesting a review needs write access to the repository." };
+      const me = await gh(deps.fetch, token, "/user");
+      if (!me?.login) return { refusal: "GitHub did not say who you are." };
+      return { login: me.login };
+    },
+  };
+}
+
+// trusted: {get(path), canWrite(repoFull, login)} from the entrypoint (mcp-entrypoint.js). get answers only
+// /repos/TanksterAI/<name> and its /pulls/<n>, with an installation token; the organisation is checked there
+// and again here. The owner's login is a plain var; without a valid one nothing is done in the owner's name.
+const LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+const NO_OWNER = "The owner's GitHub login is not configured here (MCP_OWNER_LOGIN is unset or invalid), so this is refused.";
+export function ownerLogin(env) {
+  const v = env?.MCP_OWNER_LOGIN;
+  return typeof v === "string" && LOGIN_RE.test(v) ? v : null;
+}
+function trustedIdentity(trusted, env) {
+  const inOrg = (full) => String(full).split("/")[0] === ORG;
+  return {
+    trusted: true,
+    pull: (full, n) => (inOrg(full) ? trusted.get(`/repos/${full}/pulls/${n}`) : null),
+    async appRepo() {
+      const full = benchRepo(env);
+      if (!inOrg(full)) return null;
+      const info = await trusted.get(`/repos/${full}`);
+      if (!info || !env?.OWNER_ID || String(info.owner?.id) !== String(env.OWNER_ID)) return null;
+      const login = ownerLogin(env);
+      return { push: login ? (await trusted.canWrite(full, login)) === true : false };
+    },
+    async requester(full) {
+      if (!inOrg(full)) return { refusal: "That pull request is not in a TanksterAI repository." };
+      const login = ownerLogin(env);
+      if (!login) return { refusal: NO_OWNER };
+      if ((await trusted.canWrite(full, login)) !== true) return { refusal: "Requesting a review needs write access to the repository." };
+      return { login };
+    },
+  };
 }
 
 // MCP_DIFF_DAILY: runs a day. Unset (or empty) is 20; a positive integer is
@@ -157,7 +213,7 @@ async function takeDiffSlot(env, now) {
   };
 }
 
-async function reviewDiff(args, token, env, deps) {
+async function reviewDiff(args, who, env, deps) {
   const diff = args?.diff;
   if (typeof diff !== "string" || diff.trim() === "") return content("Give diff as unified diff text.", true);
   if (diff.length > MAX_DIFF_CHARS) return content(`The diff is over ${MAX_DIFF_CHARS} characters: send fewer files.`, true);
@@ -165,7 +221,7 @@ async function reviewDiff(args, token, env, deps) {
   if (diffDailyCap(env) === 0) return content({ status: "refused", reason: "off: diff reviews are switched off here (MCP_DIFF_DAILY=0)." });
   const title = typeof args.title === "string" ? args.title.slice(0, 200) : "";
   const body = typeof args.description === "string" ? args.description.slice(0, 2000) : "";
-  const access = await appRepoAccess(token, env, deps);
+  const access = await who.appRepo(env);
   if (!access?.push) return content("Reviewing a diff needs write access to the reviewer's repository.", true);
   const files = parseUnifiedDiff(diff);
   if (files.length === 0 || files.every((f) => !f.patch)) return content("No textual changes were found in that diff.", true);
@@ -209,8 +265,8 @@ async function reviewDiff(args, token, env, deps) {
   }
 }
 
-async function evalTool(token, env, deps) {
-  const access = await appRepoAccess(token, env, deps);
+async function evalTool(who, env) {
+  const access = await who.appRepo(env);
   if (!access) return content("Reading the evaluation needs access to the reviewer's repository.", true);
   const e = env?.LEDGER ? await evalHealth(env.LEDGER) : null;
   return content(e ? { eval: e } : { eval: null, note: "No evaluation has run yet (it runs nightly at 01:53 UTC)." });
@@ -235,13 +291,13 @@ async function readCapped(request, max) {
   return new TextDecoder().decode(all);
 }
 
-async function run(name, args, token, deps) {
-  if (name === "review_diff") return reviewDiff(args, token, deps.env, deps);
-  if (name === "get_eval_and_calibration") return evalTool(token, deps.env, deps);
+async function run(name, args, who, deps) {
+  if (name === "review_diff") return reviewDiff(args, who, deps.env, deps);
+  if (name === "get_eval_and_calibration") return evalTool(who, deps.env);
   const t = target(args);
   if (!t) return content("Give repository as TanksterAI/<name> and pull_number as a positive integer.", true);
   // The caller's own token must see the pull request.
-  const pull = await gh(deps.fetch, token, `/repos/${t.repo.full}/pulls/${t.pr}`);
+  const pull = await who.pull(t.repo.full, t.pr);
   if (!pull) return content("That pull request was not found, or your GitHub account cannot see it.", true);
   // GitHub's own spelling of the repository is its identity: names differ only
   // by case, but the reviewer's state is keyed on the name it is given.
@@ -261,17 +317,31 @@ async function run(name, args, token, deps) {
   }
   if (name === "list_review_threads") return content(await deps.ask(t.repo.full, t.pr, { op: "threads", slug, repo: t.repo, pr: t.pr, include_resolved: args.include_resolved === true }));
   // request_review: write access, as a slash command needs.
-  const info = await gh(deps.fetch, token, `/repos/${t.repo.full}`);
-  if (!info?.permissions?.push) return content("Requesting a review needs write access to the repository.", true);
-  const me = await gh(deps.fetch, token, "/user");
-  if (!me?.login) return content("GitHub did not say who you are.", true);
-  return content(await deps.ask(t.repo.full, t.pr, { op: "request", slug, login: me.login, repo: t.repo, pr: t.pr, full: args.full === true }));
+  const asker = await who.requester(t.repo.full);
+  if (asker.refusal) return content(asker.refusal, true);
+  return content(await deps.ask(t.repo.full, t.pr, { op: "request", slug, login: asker.login, repo: t.repo, pr: t.pr, full: args.full === true }));
 }
 
+// The public route: the caller's own GitHub token, as a Bearer token. Nothing in the request (a header, a query
+// string, the path) and nothing in deps can switch this onto the App's identity: that is handleMcpTrusted, which the
+// Worker's public fetch never calls.
 export async function handleMcp(request, env, deps) {
   if (request.method !== "POST") return new Response("POST only", { status: 405, headers: { allow: "POST" } });
   const auth = /^Bearer (\S+)$/.exec(request.headers.get("authorization") ?? "");
   if (!auth) return new Response("A GitHub token is needed.", { status: 401, headers: { "www-authenticate": 'Bearer realm="tankster-ai-review"' } });
+  return serve(request, env, deps, bearerIdentity(auth[1], deps));
+}
+
+// The service-binding route (McpEntrypoint, docs/adr/0002): the front door has already signed the owner in, so
+// no token is read, and every GitHub check uses the App's installation token (deps.trusted) instead. The request's own
+// headers are never consulted for identity.
+export async function handleMcpTrusted(request, env, deps) {
+  if (request.method !== "POST") return new Response("POST only", { status: 405, headers: { allow: "POST" } });
+  if (typeof deps?.trusted?.get !== "function" || typeof deps.trusted.canWrite !== "function") return new Response("The reviewer's GitHub App is not available here.", { status: 503 });
+  return serve(request, env, deps, trustedIdentity(deps.trusted, env));
+}
+
+async function serve(request, env, deps, who) {
   if (Number(request.headers.get("content-length")) > 300_000) return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Request too large" } }, { status: 413 });
   let msg;
   try {
@@ -310,11 +380,11 @@ export async function handleMcp(request, env, deps) {
       const name = msg.params?.name;
       if (!TOOLS.some((t) => t.name === name)) return fail(msg.id, -32602, `Unknown tool: ${String(name).slice(0, 60)}`);
       try {
-        return reply(msg.id, await run(name, msg.params?.arguments ?? {}, auth[1], { ...deps, env }));
+        return reply(msg.id, await run(name, msg.params?.arguments ?? {}, who, { ...deps, env }));
       } catch (e) {
         const g = e?.status;
-        return reply(msg.id, content(g === 401 ? "GitHub did not accept your token."
-          : g === 403 ? "GitHub refused the request (your token's permissions or a rate limit); try again later."
+        return reply(msg.id, content(g === 401 && !who.trusted ? "GitHub did not accept your token."
+          : g === 403 ? (who.trusted ? "GitHub refused the reviewer App's request (its permissions or a rate limit); try again later." : "GitHub refused the request (your token's permissions or a rate limit); try again later.")
           : "The reviewer could not answer just now; try again shortly.", true));
       }
     }

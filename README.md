@@ -225,6 +225,8 @@ Limits, all for Workers Free's 50 external requests per invocation: at most 30 r
 
 `POST /mcp` is a small MCP server (JSON-RPC over HTTP) so any agent can find out what the reviewer will do and ask it for something, without having to be taught. It is called with the caller's own GitHub token as a Bearer token; each call first checks that token can see the pull request, so a caller sees only what GitHub lets them see. Only `TanksterAI/*` repositories are served.
 
+There are two ways in, one server. The public `POST /mcp` takes the caller's own GitHub token, as above (local agents, CI). The mcp-workers front door reaches the same tools through a Cloudflare service binding to `McpEntrypoint` (`worker/src/index.js`; it serves `POST /mcp` only and has no URL): no token is sent, and every GitHub check uses the GitHub App's installation token, with the owner's login (`MCP_OWNER_LOGIN`, a plain var in `worker/wrangler.jsonc`) as the person who asks for a review. The front door has already signed the owner in. The tools, hard limits and caps are the same in both; the public route cannot enter the App-identity mode. While `MCP_OWNER_LOGIN` is unset, `request_review` and `review_diff` through the entrypoint are refused. See [docs/adr/0002-mcp-app-identity.md](docs/adr/0002-mcp-app-identity.md). Register it in mcp-workers only after a change like this one is merged and deployed.
+
 | Tool | What it does |
 | --- | --- |
 | `get_review_status` | Read-only. The PR's state (open, draft, reviewing, paused, closed), its head, the last reviewed head, `can_request_review` with the `reason` when not, and `next_action`: `wait`, `read_threads`, `mark_ready_for_review`, `resume`, `ask_a_writer_to_request_review` (a fork's pull request, reviewed only when someone with write access asks) or `none`. |
@@ -485,6 +487,8 @@ Paid pairs (an Anthropic candidate) run on Sundays, or every night up to and inc
 ```
 npm test
 ```
+
+`npm test` loads `worker/test/cloudflare-stub.js` (`node --import`), a stand-in for the runtime's `cloudflare:workers` module that `worker/src/index.js` imports. To run one file by hand: `node --import ./worker/test/cloudflare-stub.js --test worker/test/<file>.test.js`.
 
 This runs the following, against stand-ins:
 
