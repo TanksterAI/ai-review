@@ -721,3 +721,48 @@ test("an approval forgets a cleared block: a later reopen withdraws the approval
   assert.deepEqual(approved(m.calls), [["approve", HEAD]]);
   assert.equal(await m.storage.get("clearedChanges"), undefined);
 });
+
+// The budget guards of the clearing, called directly: the Worker's 50
+// subrequests per invocation are shared with the rest of the decision, and
+// the dismissals may use only the room kept for the decision's own writes.
+// `room` is what is left before that reserve (negative once the reserve is
+// being drawn on); the first dismissal needs one write to spare.
+const clearArgs = (m, { room, usedRec = null } = {}) => ({ item: {}, seqAtSnapshot: 0, epoch0: 0, usedRec, room });
+const clearing = (m, changes, opts) => m.obj.clearResolvedChanges(m.fx, { repo: "TanksterAI/agent-os", pr: 53 }, HEAD, changesOnly(changes), clearArgs(m, opts));
+
+test("clearing, positive control: with room to spare every change request is dismissed, newest first", async () => {
+  const m = await make({ state: untrusted });
+  const out = await clearing(m, [{ id: 61, findings: true }, { id: 62, findings: true }], { room: () => 20 });
+  assert.deepEqual(dismissed(m.calls), [62, 61]);
+  assert.equal(out, undefined);
+  assert.equal(await m.storage.get("clearedChanges"), HEAD);
+});
+
+test("clearing: with not even the decision's own reserve left, nothing is dismissed or recorded, and it is held", async () => {
+  const m = await make({ state: untrusted });
+  const out = await clearing(m, [{ id: 61, findings: true }], { room: () => -8 });
+  assert.deepEqual(dismissed(m.calls), []);
+  assert.equal(await m.storage.get("clearedChanges"), undefined, "recorded only when a dismissal can be made");
+  assert.ok(out && out.holdUntil > NOW, "held for the next alarm");
+});
+
+test("clearing: the room is re-read before each dismissal, so the reserve is never overdrawn", async () => {
+  const m = await make({ state: untrusted });
+  let used = 0;
+  m.fx.dismissReview = async (_r, _p, id) => { m.calls.push(["dismiss", id]); used++; return true; };
+  // One write to spare at the start, none after the first dismissal.
+  const out = await clearing(m, [{ id: 61, findings: true }, { id: 62, findings: true }, { id: 63, findings: true }], { room: () => -7 - used });
+  assert.deepEqual(dismissed(m.calls), [63], "one dismissal, newest first, then it stops");
+  assert.ok(out && out.holdUntil > NOW, "the rest are held for the next alarm");
+});
+
+test("clearing: a writer's answer older than two hours is not relied on; one inside it is", async () => {
+  const old = await make({ state: untrusted });
+  const out = await clearing(old, [{ id: 61, findings: true }], { room: () => 20, usedRec: { at: NOW - 2 * 3600_000 } });
+  assert.deepEqual(dismissed(old.calls), []);
+  assert.equal(await old.storage.get("clearedChanges"), undefined);
+  assert.ok(out && out.holdUntil > NOW);
+  const fresh = await make({ state: untrusted });
+  await clearing(fresh, [{ id: 61, findings: true }], { room: () => 20, usedRec: { at: NOW - 2 * 3600_000 + 1 } });
+  assert.deepEqual(dismissed(fresh.calls), [61]);
+});
