@@ -1,6 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { handleMcp, TOOLS, INSTRUCTIONS } from "../src/mcp.js";
+import { SKILL_URI } from "../src/mcp-skill.js";
+import { STATUS_VIEW_HTML, STATUS_VIEW_URI, VIEW_HELPERS_JS } from "../src/mcp-view.js";
+import { headerLine } from "../src/labels.js";
+import { loadView } from "./view-dom.js";
+import { SEVERITIES } from "../src/review.js";
 
 // A GitHub that knows one token: who it is, and what it may do on one repo.
 function github({ login = "rishitank", push = true, read = true } = {}) {
@@ -170,4 +175,220 @@ test("a pull request whose base repository is not in the organisation is refused
 test("the instructions say a writer's request_review is incremental by default, not only a full re-review", () => {
   assert.match(INSTRUCTIONS, /commits since the last one, or with full=true of every file again/);
   assert.doesNotMatch(INSTRUCTIONS, /full re-review only/);
+});
+
+test("the MCP App: get_review_status names the review status card, served as one ui:// resource beside the skill; no other tool has a view", async () => {
+  const deps = { fetch: github().fetchImpl, ...stub() };
+  const tools = (await (await handleMcp(post(rpc("tools/list")), {}, deps)).json()).result.tools;
+  const withView = tools.filter((t) => t._meta?.ui);
+  assert.deepEqual(withView.map((t) => [t.name, t._meta.ui.resourceUri, t._meta.ui.visibility]), [["get_review_status", STATUS_VIEW_URI, undefined]]);
+  const list = (await (await handleMcp(post(rpc("resources/list")), {}, deps)).json()).result.resources;
+  assert.deepEqual(list.map((r) => [r.uri, r.mimeType]), [[SKILL_URI, "text/markdown"], [STATUS_VIEW_URI, "text/html;profile=mcp-app"]]);
+  const read = (await (await handleMcp(post(rpc("resources/read", { uri: STATUS_VIEW_URI })), {}, deps)).json()).result;
+  assert.equal(read.contents.length, 1);
+  assert.deepEqual([read.contents[0].uri, read.contents[0].mimeType, read.contents[0].text === STATUS_VIEW_HTML, read.contents[0]._meta?.ui?.prefersBorder], [STATUS_VIEW_URI, "text/html;profile=mcp-app", true, true]);
+  // the control: an unknown resource is still refused
+  assert.equal((await (await handleMcp(post(rpc("resources/read", { uri: "ui://tankster-ai-review/other.html" })), {}, deps)).json()).error.code, -32602);
+});
+
+test("get_review_status: the text answer is unchanged; structuredContent adds which pull request it is for", async () => {
+  const status = { state: "open", head: "a".repeat(40), reviewed_head: "a".repeat(40), next_action: "read_threads", can_request_review: false, reason: "Already reviewed." };
+  const { ask } = stub({ status });
+  const res = await handleMcp(post(call("get_review_status", { repository: "TanksterAI/agent-os", pull_number: 3 })), {}, { fetch: github().fetchImpl, ask });
+  const r = (await res.json()).result;
+  assert.equal(r.content[0].text, JSON.stringify(status));
+  assert.deepEqual(r.structuredContent, { ...status, repository: "TanksterAI/agent-os", pull_number: 3 });
+  // the control: a refusal carries no structuredContent, so the card shows its text
+  const refused = (await (await handleMcp(post(call("get_review_status", { repository: "elsewhere/x", pull_number: 3 })), {}, { fetch: github().fetchImpl, ask })).json()).result;
+  assert.equal(refused.isError, true);
+  assert.equal(refused.structuredContent, undefined);
+});
+
+/** Code the card must never contain, matched loosely (any case, any spacing, bracket access), each with a sample it must catch. */
+const UNSAFE = [
+  [/\bfetch\s*\(/i, "window.fetch ("], [/xmlhttprequest/i, "new XMLHttpRequest()"], [/websocket/i, "new webSocket(u)"], [/eventsource/i, "new EventSource(u)"],
+  [/\bsrc\s*=/i, "<img SRC = x>"], [/\bhref\s*=/i, "<a HREF=x>"], [/@import/i, "@IMPORT x"], [/\burl\s*\(/i, "background:URL (x)"],
+  [/inner\s*html|outer\s*html/i, "e['innerHTML']=x"], [/insertadjacent/i, "e.insertAdjacentHTML(p,x)"], [/document\s*[.[]\s*['"]?\s*write/i, "document .write(x)"],
+  [/\beval\s*\(/i, "eval (x)"], [/\bFunction\s*\(/, "new Function (x)"], [/srcdoc/i, "f.srcDoc=x"], [/createcontextualfragment|domparser/i, "new DOMParser()"],
+  [/\bwindow\s*[.[]\s*['"]?\s*open\b/i, "window.open(u)"], [/\bopen\s*\(/, "open(u)"], [/\blocation\s*[.=[]/i, "location.href=u"], [/\bnavigator\s*\.\s*sendbeacon/i, "navigator.sendBeacon(u)"],
+  [/\.\s*src\s*=/i, "img.src=x"], [/\.\s*href\s*=/i, "a.href=x"],
+  [/ui\/message|ui\/update-model-context/, "'ui/message'"],
+];
+
+test("the card is one self-contained document: no network, host theming, text only through textContent", () => {
+  const h = STATUS_VIEW_HTML;
+  assert.ok(STATUS_VIEW_URI.startsWith("ui://"));
+  assert.ok(h.startsWith("<!DOCTYPE html>") && h.trimEnd().endsWith("</html>"));
+  for (const [pattern, sample] of UNSAFE) {
+    assert.ok(pattern.test(sample), `the control: ${pattern} catches ${sample}`);
+    assert.ok(!pattern.test(h), `no ${pattern}`);
+  }
+  for (const needed of ["'ui/initialize'", "'ui/notifications/initialized'", "'ui/notifications/tool-result'", "'ui/notifications/host-context-changed'", "'ui/notifications/size-changed'", "--color-background-primary", "--color-text-primary", "color-scheme", ".textContent="]) {
+    assert.ok(h.includes(needed), `has ${needed}`);
+  }
+  assert.ok(h.includes(VIEW_HELPERS_JS), "the card runs the helpers tested below");
+});
+
+test("the card calls one tool, list_review_threads, and names no other tool of this server", () => {
+  const h = STATUS_VIEW_HTML;
+  const calls = h.match(/tools\/call/g) ?? [];
+  const toThreads = h.match(/request\('tools\/call',\{name:'list_review_threads',arguments:\{repository:status\.repository,pull_number:status\.pull_number\}\}\)/g) ?? [];
+  assert.equal(calls.length, 1, "one tools/call in the card");
+  assert.equal(toThreads.length, 1, "and it is list_review_threads with the status's own pull request");
+  assert.ok(new RegExp("(?<![A-Za-z0-9_])request_review(?![A-Za-z0-9_])").test("request('tools/call',{name:'request_review'"), "the control: a call to request_review would be caught");
+  for (const t of TOOLS) {
+    if (t.name === "list_review_threads") assert.ok(h.includes(t.name), "the control: the one tool it calls is named");
+    // a whole name, not part of another word (next_action's ask_a_writer_to_request_review is not the tool)
+    else assert.ok(!new RegExp(`(?<![A-Za-z0-9_])${t.name}(?![A-Za-z0-9_])`, "i").test(h), `the card never names ${t.name}`);
+  }
+});
+
+/** The card's own helpers, as the card runs them (plain browser JavaScript, evaluated here). */
+const helpers = new Function(`${VIEW_HELPERS_JS}; return { sevClass, plainBody };`)();
+
+test("severity colours follow the reviewer's own scale: critical and major are danger, minor is a warning", () => {
+  assert.deepEqual(SEVERITIES, ["critical", "major", "minor", "trivial", "info"]);
+  assert.deepEqual(SEVERITIES.map((s) => helpers.sevClass(s)), ["sev-danger", "sev-danger", "sev-warning", "sev-quiet", "sev-quiet"]);
+  assert.equal(helpers.sevClass("high"), "sev-quiet", "a severity the reviewer does not use gets no colour");
+  assert.equal(helpers.sevClass(null), "sev-quiet");
+  assert.match(STATUS_VIEW_HTML, /\.sev-danger\{color:var\(--color-text-danger/);
+  assert.match(STATUS_VIEW_HTML, /\.sev-warning\{color:var\(--color-text-warning/);
+});
+
+test("a thread's markdown header reads as plain text: no literal asterisks; the rest of the body is kept as written", () => {
+  const body = `${headerLine({ severity: "major", category: "security", effort: "quick" })}\n\n**Title** with \`a ** b\` in code`;
+  const out = helpers.plainBody(body);
+  const [first, ...rest] = out.split("\n");
+  assert.ok(!first.includes("*"), first);
+  assert.match(first, /Major · Security & Privacy · Quick win/);
+  assert.deepEqual(rest, body.split("\n").slice(1), "the control: only the header line changes");
+  assert.equal(helpers.plainBody("no header here **kept**"), "no header here **kept**", "a first line that is not a header is left alone");
+  assert.equal(helpers.plainBody(null), "");
+});
+
+// The card's own script, run against a stand-in DOM and host (test/view-dom.js): what it renders,
+// and what it asks of the host.
+const STATUS = { state: "open", head: "a".repeat(40), reviewed_head: "a".repeat(40), next_action: "read_threads", can_request_review: false, reason: null, repository: "TanksterAI/agent-os", pull_number: 12 };
+const THREAD = { id: 1, resolved: false, outdated: false, path: "src/a.ts", line: 42, severity: "major", category: "security", body: `${headerLine({ severity: "major", category: "security", effort: "quick" })}\n\n<script>x</script> **kept** as written` };
+const threadsAnswer = (threads) => ({ content: [{ type: "text", text: JSON.stringify({ threads }) }] });
+
+async function openCard() {
+  const view = loadView(STATUS_VIEW_HTML);
+  await view.connect();
+  view.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { content: [{ type: "text", text: JSON.stringify(STATUS) }], structuredContent: STATUS } });
+  await view.settle();
+  return view;
+}
+
+test("the rendered card: the status in words, and the threads with the reviewer's severity colours and plain headers", async () => {
+  const view = await openCard();
+  assert.equal(view.byId("title").textContent, "TanksterAI/agent-os #12");
+  assert.match(view.byId("next").textContent, /read the open threads/);
+  assert.equal(view.byId("threads").hidden, false);
+  view.byId("threads").click();
+  await view.settle();
+  const call = view.last("tools/call");
+  assert.deepEqual(call.params, { name: "list_review_threads", arguments: { repository: "TanksterAI/agent-os", pull_number: 12 } });
+  view.answer("tools/call", threadsAnswer([THREAD, { ...THREAD, id: 2, severity: "minor" }, { ...THREAD, id: 3, severity: "trivial" }]));
+  await view.settle();
+  const items = view.byId("items");
+  const articles = items.find((e) => e.tagName === "article");
+  assert.equal(articles.length, 3);
+  const badges = articles.map((a) => a.find((e) => e.tagName === "b")[0]);
+  assert.deepEqual(badges.map((b) => [b.textContent, b.className]), [["MAJOR", "sev-danger"], ["MINOR", "sev-warning"], ["TRIVIAL", "sev-quiet"]], "the rendered colours are the reviewer's scale");
+  const body = articles[0].find((e) => e.className === "body")[0].textContent;
+  assert.equal(body.split("\n")[0], "🟠 Major · Security & Privacy · Quick win", "the header reads as plain text");
+  assert.match(body, /<script>x<\/script> \*\*kept\*\* as written$/, "the control: the rest is kept as written, as text");
+  assert.ok(view.byId("liststatus").textContent.startsWith("3 open threads."));
+});
+
+test("threads asked for again before the first answer render once: a stale answer, or a stale error, is ignored", async () => {
+  const view = await openCard();
+  const open = async () => { view.byId("threads").click(); await view.settle(); return view.last("tools/call"); };
+  const first = await open();
+  view.byId("back").click();
+  const second = await open();
+  assert.notEqual(first.id, second.id);
+  view.deliver({ jsonrpc: "2.0", id: second.id, result: threadsAnswer([THREAD]) });
+  await view.settle();
+  view.deliver({ jsonrpc: "2.0", id: first.id, result: threadsAnswer([THREAD, { ...THREAD, id: 2 }, { ...THREAD, id: 3 }]) });
+  await view.settle();
+  assert.equal(view.byId("items").find((e) => e.tagName === "article").length, 1, "the current answer, once; the stale one is dropped");
+  assert.ok(view.byId("liststatus").textContent.startsWith("1 open thread."));
+  // a stale error does not replace the current list either
+  view.byId("back").click();
+  const third = await open();
+  view.byId("back").click();
+  const fourth = await open();
+  view.deliver({ jsonrpc: "2.0", id: fourth.id, result: threadsAnswer([THREAD, { ...THREAD, id: 2 }]) });
+  view.deliver({ jsonrpc: "2.0", id: third.id, error: { message: "late" } });
+  await view.settle();
+  assert.equal(view.byId("items").find((e) => e.tagName === "article").length, 2);
+  assert.ok(!view.byId("liststatus").textContent.includes("late"), view.byId("liststatus").textContent);
+  // the control: an answer to the current opening is shown
+  view.byId("back").click();
+  const fifth = await open();
+  view.deliver({ jsonrpc: "2.0", id: fifth.id, error: { message: "GitHub refused" } });
+  await view.settle();
+  assert.equal(view.byId("liststatus").textContent, "GitHub refused");
+});
+
+test("Back while the switch to the side panel is still on its way still returns the card inline", async () => {
+  const view = await openCard();
+  view.byId("threads").click();
+  await view.settle();
+  const toPanel = view.last("ui/request-display-mode");
+  assert.deepEqual(toPanel.params, { mode: "fullscreen" });
+  view.byId("back").click(); // the host has not switched yet
+  await view.settle();
+  view.deliver({ jsonrpc: "2.0", id: toPanel.id, result: { mode: "fullscreen" } });
+  view.deliver({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { displayMode: "fullscreen" } });
+  await view.settle();
+  assert.deepEqual(view.last("ui/request-display-mode").params, { mode: "inline" }, "it asks to go back inline");
+  assert.equal(view.byId("list").hidden, true);
+  // the host may report the switch before (or without) answering the request: that alone sends it back too
+  const early = await openCard();
+  early.byId("threads").click();
+  await early.settle();
+  early.byId("back").click();
+  early.deliver({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { displayMode: "fullscreen" } });
+  await early.settle();
+  assert.deepEqual(early.last("ui/request-display-mode").params, { mode: "inline" });
+  // and an answer to the switch alone does too
+  const answered = await openCard();
+  answered.byId("threads").click();
+  await answered.settle();
+  answered.byId("back").click();
+  answered.answer("ui/request-display-mode", { mode: "fullscreen" });
+  await answered.settle();
+  assert.deepEqual(answered.last("ui/request-display-mode").params, { mode: "inline" });
+  // the control: opened and left open, the panel is not sent back
+  const view2 = await openCard();
+  view2.byId("threads").click();
+  await view2.settle();
+  const req = view2.last("ui/request-display-mode");
+  view2.deliver({ jsonrpc: "2.0", id: req.id, result: { mode: "fullscreen" } });
+  view2.deliver({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { displayMode: "fullscreen" } });
+  await view2.settle();
+  assert.equal(view2.sent.filter((m) => m.method === "ui/request-display-mode").length, 1);
+});
+
+test("a cancelled tool call stops the card waiting, and says so", async () => {
+  const view = loadView(STATUS_VIEW_HTML);
+  await view.connect();
+  assert.match(view.byId("state").textContent, /Waiting/);
+  view.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-cancelled", params: { reason: "The user stopped it." } });
+  await view.settle();
+  assert.equal(view.byId("state").textContent, "The call was cancelled: The user stopped it.");
+  const bare = loadView(STATUS_VIEW_HTML);
+  await bare.connect();
+  bare.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-cancelled", params: {} });
+  await bare.settle();
+  assert.equal(bare.byId("state").textContent, "The call was cancelled.");
+  // the control: a message from anywhere but the host is ignored
+  const other = loadView(STATUS_VIEW_HTML);
+  await other.connect();
+  other.deliverFromElsewhere({ jsonrpc: "2.0", method: "ui/notifications/tool-cancelled", params: {} });
+  await other.settle();
+  assert.match(other.byId("state").textContent, /Waiting/);
 });
