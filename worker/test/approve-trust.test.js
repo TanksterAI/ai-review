@@ -507,3 +507,217 @@ test("an agent's approve holds only for the head it checked: a push before the d
   await run(m);
   assert.equal(approved(m.calls).length, 0);
 });
+
+// A weak model's complete review of the head, with every thread resolved by a
+// writer and no approval of the App's standing, withdraws the change requests
+// its findings made: it never approves, and never keeps blocking for nothing.
+const thread = (id, resolved, resolvedBy = "rishitank") => ({ id, resolved, findingId: id, ...(resolved ? { resolvedBy } : {}) });
+const untrusted = { trustedThrough: null, lastDrafters: [LITE] };
+const changesOnly = (changes) => ({ state: "CHANGES_REQUESTED", commitId: OLD, id: changes.at(-1).id, approvedIds: [], changes });
+const dismissed = (calls) => calls.filter((c) => c[0] === "dismiss").map((c) => c[1]);
+
+test("weak model, every thread resolved by a writer: the findings' change request is withdrawn, nothing approved", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", true)];
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), [61]);
+  assert.equal(approved(m.calls).length, 0);
+  assert.equal(m.calls.filter((c) => c[0] === "postReview").length, 0);
+  assert.match(m.w.summary, /Automatic approval withheld/);
+});
+
+test("weak model: a thread still open keeps the change request", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", true), thread("t2", false)];
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), []);
+  assert.equal(approved(m.calls).length, 0);
+});
+
+test("weak model: a thread resolved by someone without write access keeps the change request", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", true, "outsider")];
+  m.fx.canWrite = async (_r, login) => login !== "outsider";
+  m.fx.writers = async () => ({ logins: new Set(["rishitank"]), complete: true });
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), []);
+});
+
+test("weak model: a change request standing in for a withdrawn approval is never withdrawn, nor any beside it", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }, { id: 62, findings: false }]) });
+  m.fx.ownThreads = async () => [thread("t1", true)];
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), []);
+});
+
+test("weak model: an approval of the App's still standing is withdrawn first, and the change request stays", async () => {
+  const m = await make({ state: untrusted, decision: { state: "CHANGES_REQUESTED", commitId: OLD, id: 61, approvedIds: [41], changes: [{ id: 61, findings: true }] } });
+  m.fx.ownThreads = async () => [thread("t1", true)];
+  // GitHub refuses to withdraw the approval: a change request stands in for it.
+  m.fx.dismissReview = async (_r, _p, id) => { m.calls.push(["dismiss", id]); return false; };
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), [41], "only the approval was tried");
+  assert.deepEqual(m.calls.filter((c) => c[0] === "postReview"), [["postReview", "REQUEST_CHANGES"]]);
+});
+
+test("weak model: a review list too long to read whole withdraws nothing", async () => {
+  const m = await make({ state: untrusted, decision: { ...changesOnly([{ id: 61, findings: true }]), truncated: true } });
+  m.fx.ownThreads = async () => [thread("t1", true)];
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), []);
+});
+
+test("weak model: a head that moved since the review withdraws nothing", async () => {
+  const m = await make({ state: { ...untrusted, lastCompleteReviewed: HEAD }, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", true)];
+  let reads = 0;
+  m.fx.pullRequest = async () => { reads++; return { state: "open", draft: false, head: { sha: reads > 1 ? OLD : HEAD } }; };
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), []);
+});
+
+test("a trusted model's review still approves, and withdraws nothing", async () => {
+  const m = await make({ state: { trustedThrough: HEAD, trustedBy: [SONNET], lastDrafters: [SONNET] }, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", true)];
+  await decide(m);
+  assert.deepEqual(approved(m.calls), [["approve", HEAD]]);
+  assert.deepEqual(dismissed(m.calls), []);
+});
+
+// Only people's word clears it: the review that cleared too eagerly let the
+// App's own "addressed" check (a weak model), a thread left open, or an
+// outsider's resolution a later review accepted stand in for a writer.
+test("weak model: a thread the App resolved itself keeps the change request", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", true, "tankster-ai-review")];
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), []);
+});
+
+test("weak model: a thread left open (unresolved on GitHub) keeps the change request", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", false)];
+  await m.storage.put({ "accepted:t1": true, "leftopen:t1": true });
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), []);
+});
+
+test("weak model: an outsider's resolution a later review accepted keeps the change request", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", true, "outsider")];
+  m.fx.canWrite = async (_r, login) => login !== "outsider";
+  await m.storage.put("accepted:t1", true);
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), []);
+});
+
+test("weak model: a reopen landing while the change request is being cleared withdraws nothing", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", true)];
+  // The reopen's bump lands during the last read before the dismissal.
+  const real = m.fx.pullRequest;
+  let reads = 0;
+  // A real reopen: its webhook bumps the count, and the thread is unresolved.
+  m.fx.pullRequest = async (...a) => {
+    if (++reads === 2) { await m.storage.put("reopenSeq", 5); m.fx.ownThreads = async () => [thread("t1", false)]; }
+    return real(...a);
+  };
+  await decide(m);
+  assert.ok(reads >= 2, "the head was read again before dismissing");
+  assert.deepEqual(dismissed(m.calls), []);
+});
+
+test("weak model: a reopen after the change request was cleared puts the block back", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", true)];
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), [61]);
+  m.w.decision = { state: "DISMISSED", commitId: OLD, id: 61, approvedIds: [], changes: [] };
+  m.fx.ownThreads = async () => [thread("t1", false)];
+  await decide(m, { reopened: true });
+  assert.deepEqual(m.calls.filter((c) => c[0] === "postReview"), [["postReview", "REQUEST_CHANGES"]]);
+  assert.equal(await m.storage.get("clearedChanges"), undefined, "restored once");
+});
+
+test("weak model: more change requests than one step dismisses go on next alarm, newest first", async () => {
+  const changes = Array.from({ length: 12 }, (_, i) => ({ id: 100 + i, findings: true }));
+  const m = await make({ state: untrusted, decision: changesOnly(changes) });
+  m.fx.ownThreads = async () => [thread("t1", true)];
+  m.fx.dismissReview = async (_r, _p, id) => {
+    m.calls.push(["dismiss", id]);
+    m.w.decision = { ...m.w.decision, changes: m.w.decision.changes.filter((c) => c.id !== id) };
+    return true;
+  };
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), [111, 110, 109, 108, 107, 106, 105, 104, 103, 102], "one step's worth, newest first");
+  const held = ((await m.storage.get("outbox")) ?? []).find((x) => x.type === "decide");
+  assert.ok(held && held.notBefore > NOW, "the rest are held for the next alarm");
+});
+
+test("weak model: an approval of the App's listed in the snapshot withdraws no change request", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", true)];
+  // withholdUntrusted saw none; the snapshot's own read lists one.
+  let n = 0;
+  m.fx.reviewDecision = async () => (++n === 1 ? m.w.decision : { ...m.w.decision, approvedIds: [41] });
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), []);
+});
+
+test("weak model: a pull request closed before the dismissal withdraws nothing", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", true)];
+  let reads = 0;
+  m.fx.pullRequest = async () => ({ state: ++reads > 1 ? "closed" : "open", draft: false, head: { sha: HEAD } });
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), []);
+});
+
+const nit = (id, resolved, resolvedBy) => ({ id, resolved, findingId: id, body: "**Trivial (maintainability): Name it better**\n<sub>Nitpick · finding `aaaaaaaa`</sub>\n\nx", ...(resolved ? { resolvedBy } : {}) });
+
+test("weak model: nitpick threads alone are no person's word, so the change request stays", async () => {
+  for (const threads of [[nit("n1", false)], [nit("n1", true, "tankster-ai-review")], [nit("n1", true, "rishitank")], []]) {
+    const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+    m.fx.ownThreads = async () => threads;
+    await decide(m);
+    assert.deepEqual(dismissed(m.calls), [], JSON.stringify(threads));
+  }
+});
+
+test("weak model: a nitpick beside a thread a writer resolved does not stop the clearing", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", true), nit("n1", false)];
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), [61]);
+});
+
+test("weak model: a retarget landing while the change request is being cleared withdraws nothing", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", true)];
+  const real = m.fx.pullRequest;
+  let reads = 0;
+  // The retarget bumps the base epoch; its own decision finds no complete review of the new base.
+  m.fx.pullRequest = async (...a) => {
+    if (++reads === 2) { const st = await m.storage.get("state"); await m.storage.put("state", { ...st, baseEpoch: 1, lastCompleteReviewed: null }); }
+    return real(...a);
+  };
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), []);
+});
+
+test("weak model: a draft before the dismissal withdraws nothing", async () => {
+  const m = await make({ state: untrusted, decision: changesOnly([{ id: 61, findings: true }]) });
+  m.fx.ownThreads = async () => [thread("t1", true)];
+  let reads = 0;
+  m.fx.pullRequest = async () => ({ state: "open", draft: ++reads > 1, head: { sha: HEAD } });
+  await decide(m);
+  assert.deepEqual(dismissed(m.calls), []);
+});
+
+test("an approval forgets a cleared block: a later reopen withdraws the approval, it does not also request changes", async () => {
+  const m = await make({ state: { trustedThrough: HEAD, trustedBy: [SONNET], lastDrafters: [SONNET] } });
+  await m.storage.put("clearedChanges", OLD);
+  await decide(m);
+  assert.deepEqual(approved(m.calls), [["approve", HEAD]]);
+  assert.equal(await m.storage.get("clearedChanges"), undefined);
+});
