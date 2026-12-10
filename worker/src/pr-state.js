@@ -837,7 +837,10 @@ export class PrState {
         if (item.type === "status" && item.gate) await this.outbox({ type: "comment", template: "gave_up", reason: `the status of commit ${String(item.sha).slice(0, 7)} could not be reset to pending, so treat it as not reviewed`, tries: item.attempts, replyTo: { login: "tankster-ai-review", kind: "gave_up" } });
         // Its job would never get a runner: it must not stand in for later pushes.
         if (item.jobId) {
-          if (item.type !== "ack") await this.ackEnded(await this.ctx.storage.get(`job:${item.jobId}`), "The review could not start.");
+          const dropped = await this.ctx.storage.get(`job:${item.jobId}`);
+          if (item.type !== "ack") await this.ackEnded(dropped, "The review could not start.");
+          // Its delayed success must not outlive it: the commit goes back to waiting.
+          await this.releaseHeld(dropped);
           await this.ctx.storage.delete(`job:${item.jobId}`);
         }
       } else {
@@ -904,15 +907,25 @@ export class PrState {
       // no status of its own and the required check would read as missing.
       let heldStatus = held.heldStatus;
       let heldSha = held.heldSha;
+      // Best effort: a failed read or write must not count against the held
+      // dispatch, which would be dropped after MAX_ATTEMPTS; the next look
+      // tries again.
       if (typeof fx.pullRequest === "function" && typeof fx.setStatus === "function") {
-        const head = (await fx.pullRequest(held.repo.full, held.pr))?.head?.sha;
-        const st = await this.state();
-        if (head && head !== heldSha && head !== st.lastCompleteReviewed) {
-          const when = Number.isFinite(cap.retryAt) ? ` at ${new Date(cap.retryAt).toISOString().slice(11, 16)} UTC` : "";
-          await fx.setStatus(held.repo.full, head, "success", `Review delayed: no model has capacity now; it is reviewed when one resets${when}.`);
-          heldSha = head;
+        try {
+          const head = (await fx.pullRequest(held.repo.full, held.pr))?.head?.sha;
+          const st = await this.state();
+          if (head && head !== heldSha && head !== st.lastCompleteReviewed) {
+            const when = Number.isFinite(cap.retryAt) ? ` at ${new Date(cap.retryAt).toISOString().slice(11, 16)} UTC` : "";
+            await fx.setStatus(held.repo.full, head, "success", `Review delayed: no model has capacity now; it is reviewed when one resets${when}.`);
+            // The head marked before goes back to waiting: only the head
+            // that will be reviewed may pass while the review is delayed.
+            if (heldSha) await this.outbox({ type: "status", sha: heldSha, waiting: true, gate: true });
+            heldSha = head;
+          }
+          heldStatus = true;
+        } catch (err) {
+          console.log(JSON.stringify({ svc: "ai-review", ev: "held_status_failed", error: String(err?.name ?? "Error") }));
         }
-        heldStatus = true;
       }
       await this.ctx.storage.put(`job:${jobId}`, { ...held, heldStatus, heldSha, createdAt: this.now() });
       console.log(JSON.stringify({ svc: "ai-review", ev: "dispatch_held", retry_at: new Date(cap.retryAt).toISOString() }));

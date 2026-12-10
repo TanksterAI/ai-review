@@ -906,9 +906,58 @@ test("no model capacity: a push while the review is held gets the neutral status
   assert.deepEqual(statuses()[1].slice(2, 4), [head, "success"]);
   assert.match(statuses()[1][4], /^Review delayed: /);
   assert.equal((await storage.get(`job:${out.jobId}`)).heldSha, head, "a later release resets the head that now passes");
+  // The head marked before goes back to waiting: only the head to be reviewed passes.
+  const resets = ((await storage.get("outbox")) ?? []).filter((x) => x.type === "status" && x.gate && x.waiting);
+  assert.deepEqual(resets.map((x) => x.sha), ["9".repeat(40)]);
   // Same head again: nothing more.
   await advance(obj, (v) => { t = v; }, NOW + 2 * 3600_000);
   assert.equal(statuses().length, 2);
+});
+
+test("no model capacity: a GitHub read that keeps failing while held never drops the job or strands its delayed success", async () => {
+  let t = NOW;
+  const storage = memoryStorage();
+  const fx = fakeEffects({ writers: ["rishitank"] });
+  const head = "9".repeat(40);
+  let failing = false;
+  fx.pullRequest = async () => { if (failing) throw new Error("GitHub 502"); return { state: "open", draft: false, head: { sha: head } }; };
+  fx.setStatus = async (...a) => { fx.calls.push(["setStatus", ...a]); return true; };
+  const cap = { ok: false, retryAt: NOW + 10 * 3600_000 };
+  const obj = new PrState(doCtx(storage), RUNNER, { now: () => t, effects: fx, capacity: async () => cap });
+  const out = await obj.onEvent({ delivery: "d1", ev: review() });
+  await fire(obj);
+  failing = true;
+  for (let i = 1; i <= 8; i++) await advance(obj, (v) => { t = v; }, NOW + i * 3600_000);
+  const job = await storage.get(`job:${out.jobId}`);
+  assert.ok(job, "still held, not dropped");
+  assert.equal(job.heldSha, head);
+  const box = (await storage.get("outbox")) ?? [];
+  assert.equal(box.filter((x) => x.type === "dispatch").length, 1);
+  assert.equal(box.find((x) => x.type === "dispatch").attempts, 0, "failed reads are not failed attempts");
+});
+
+test("a dispatch given up on after its attempts resets the delayed success it set", async () => {
+  let t = NOW;
+  const storage = memoryStorage();
+  const fx = fakeEffects({ writers: ["rishitank"] });
+  const head = "9".repeat(40);
+  fx.pullRequest = async () => ({ state: "open", draft: false, head: { sha: head } });
+  fx.setStatus = async (...a) => { fx.calls.push(["setStatus", ...a]); return true; };
+  let cap = { ok: false, retryAt: NOW + 3600_000 };
+  const obj = new PrState(doCtx(storage), RUNNER, { now: () => t, effects: fx, capacity: async () => cap });
+  const out = await obj.onEvent({ delivery: "d1", ev: review() });
+  await fire(obj);
+  assert.equal((await storage.get(`job:${out.jobId}`)).heldSha, head);
+  // Capacity returns but every dispatch fails until the item is given up on.
+  cap = { ok: true };
+  fx.dispatch = async () => { throw new Error("runner down"); };
+  t = NOW + 3600_000;
+  for (let i = 0; i < 5; i++) await assert.rejects(fire(obj));
+  await fire(obj);
+  assert.equal(await storage.get(`job:${out.jobId}`), undefined, "the job was given up on");
+  const box = (await storage.get("outbox")) ?? [];
+  assert.ok(box.some((x) => x.type === "status" && x.gate && x.waiting && x.sha === head),
+    `the delayed success on ${head.slice(0, 7)} goes back to waiting (outbox: ${JSON.stringify(box).slice(0, 300)})`);
 });
 
 test("a held dispatch does not block other side effects behind it", async () => {
