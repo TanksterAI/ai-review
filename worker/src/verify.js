@@ -43,10 +43,11 @@ export const VERIFY_BUDGET_MS = 150_000;
 // The whole review's limit (drafting and verifying), from when it started.
 export const REVIEW_DEADLINE_MS = 270_000;
 export const VERDICTS = ["confirmed", "refuted", "uncertain"];
-// Why a finding was not confirmed: refuted or unsure on the first check (a
-// verifier that answers but leaves a finding out counts as unsure); on the
-// second (critical and major), refuted, unsure or no verifier; or no verdict
-// in time (or none at all).
+// Why a finding was not confirmed: on the first check, refuted, unsure (the
+// checker said uncertain) or no-answer (it left the finding out, gave a word
+// that is not a verdict, or contradicted itself); on the second (critical and
+// major), the same three, second-, or no second verifier (second-missing); or
+// no verdict in time, or none at all (no-verdict).
 export const CAUSES = ["refuted", "unsure", "no-answer", "second-refuted", "second-unsure", "second-no-answer", "second-missing", "no-verdict"];
 const SEVERE = new Set(["critical", "major"]);
 
@@ -136,9 +137,10 @@ export function verifierPrompt({ title, body, diff, findings, tag, context = nul
 // contradicted itself about it said: nothing, which is not doubt.
 const NO_ANSWER = Object.freeze({ verdict: "none", severity: null, suggestionOk: false, promptOk: false });
 
-// One verdict per id asked about. An unknown verdict is uncertain; a missing
-// or non-boolean suggestion_ok or prompt_ok is false; two verdicts for one id
-// that differ count as none. Ids nobody asked about are ignored.
+// One verdict per id asked about. A word that is not a verdict, or two
+// verdicts for one id that differ, count as none (NO_ANSWER), which is not
+// doubt; a missing or non-boolean suggestion_ok or prompt_ok is false. Ids
+// nobody asked about are ignored.
 export function readVerdicts(text, ids) {
   const answer = parseAnswer(text);
   const out = new Map();
@@ -424,10 +426,11 @@ export function applyVerdicts(classified, dropped, verdicts, { showUnsure = fals
       const v = verdicts.get(f.id) ?? { status: "unconfirmed", by: [], why: "no verdict", cause: "no-verdict" };
       const base = { ...f, status: v.status, verifiedBy: v.by, weak: Boolean(v.weak), reason: v.why, ...(v.cause ? { verdictCause: v.cause } : {}), ...(v.note ? { checkerNote: v.note } : {}) };
       // showUnsure: a checker that could neither confirm nor refute a finding
-      // (it said so; no verdict in time is not that) does not hide it. It is
-      // shown marked unverified, at the drafter's severity, with no suggestion
-      // and no agent prompt, since nobody passed them. Only a refutation, or a
-      // second model's, hides it then.
+      // (it said uncertain; no verdict in time, or no usable verdict, is not
+      // that) does not hide it. It is shown marked unverified, at the drafter's
+      // severity, with no suggestion and no agent prompt, since nobody passed
+      // them. A refutation, a second model's, no-answer or no verdict still
+      // hides it.
       if (v.status === "unconfirmed" && showUnsure && UNSURE_CAUSES.has(v.cause)) {
         shown[group].push({ ...base, unverified: true, suggestion: null, prompt: "" });
         continue;

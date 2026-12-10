@@ -304,6 +304,10 @@ test("renderReview: an unverified finding says so under its title, and its machi
   const minorUnsure = { ...classified.inline[1], unverified: true };
   const q = renderReview({ answer, classified: { inline: [minorUnsure], general: [] }, prepared, meta: { model: "m", neurons: 1, spent: 1, cap: 10, profile: "quiet" } });
   assert.match(q.body, /Checked\*\* _\(unverified\)_ \(/);
+  // The outside-diff list too: a general finding (no line in the diff).
+  const general = { ...classified.inline[1], id: "0abc1234", line: null, unverified: true };
+  const g = renderReview({ answer, classified: { inline: [], general: [general] }, prepared, meta: { model: "m", neurons: 1, spent: 1, cap: 10 } });
+  assert.match(g.body, /Outside diff range comments[\s\S]*Checked\*\* _\(unverified\)_ \(/);
 });
 
 test("renderReview builds a COMMENT body with the marker and RIGHT-side comments", () => {

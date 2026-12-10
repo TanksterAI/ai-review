@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { CAUSES } from "../src/verify.js";
 import { benchTick, lastBench, parseRequest, parseSuite, scoreCase, totals, splitOf, summarise, CASES_PER_TICK, MAX_REPEATS } from "../src/bench-suite.js";
 import worker from "../src/index.js";
 import { memoryKv, responsesResult, GROUNDED_PATCH, OWNER_ID } from "./helpers.js";
@@ -44,6 +45,14 @@ test("parseRequest: refute is a boolean, kept only when true; anything else refu
   assert.equal(parseRequest(JSON.stringify({ id: "r8", refute: "yes" })), null);
 });
 
+test("lastBench: /healthz shows how many findings were shown unverified, and how many of those were real", async () => {
+  const kv = memoryKv();
+  await kv.put("bench:last", JSON.stringify({ id: "r8", unsure: "show", tp: 3, shown: 5, unverifiedShown: 2, unverifiedTp: 1, refusedReal: [{ reason: "private" }] }));
+  const b = await lastBench({ LEDGER: kv });
+  assert.deepEqual([b.unverifiedShown, b.unverifiedTp, b.unsure], [2, 1, "show"]);
+  assert.equal(b.refusedReal, undefined);
+});
+
 test("parseRequest: unsure is \"show\" or absent; anything else refuses the request", () => {
   assert.equal(parseRequest(JSON.stringify({ id: "r8", unsure: "show" })).unsure, "show");
   assert.equal(parseRequest(JSON.stringify({ id: "r8" })).unsure, undefined);
@@ -74,6 +83,10 @@ test("scoreCase counts a finding within two lines of a defect as a hit and the r
   const t = totals([{ ok: true, ...u }, { ok: true, ...u }, { ok: true, ...scoreCase(defects, [{ path: "src/a.js", line: 15 }]) }]);
   assert.deepEqual([t.unverifiedShown, t.unverifiedTp], [4, 2]);
   assert.equal(totals([{ ok: true, ...scoreCase(defects, []) }]).unverifiedShown, undefined);
+  // The splits and /healthz carry them too.
+  const sum = summarise([{ ok: true, rep: 0, split: "tune", id: "a", ...u }, { ok: true, rep: 0, split: "holdout", id: "b", ...scoreCase(defects, []) }], 2, 1);
+  assert.deepEqual([sum.splits.tune.unverifiedShown, sum.splits.tune.unverifiedTp], [2, 1]);
+  assert.equal(sum.splits.holdout.unverifiedShown, undefined);
 });
 
 test("no request file, an old id or a bad suite spend nothing", async () => {
@@ -429,7 +442,9 @@ test("lostWhy always adds up to lostChecker: causes come from the same one-findi
   // Random cases: the two counts never differ.
   let seed = 7;
   const rand = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
-  const causes = ["refuted", "unsure", "second-refuted", "second-unsure", "second-missing", "no-verdict"];
+  const causes = ["refuted", "unsure", "no-answer", "second-refuted", "second-unsure", "second-no-answer", "second-missing", "no-verdict"];
+  // Every cause the checker can give is one the bench counts by name.
+  assert.deepEqual([...CAUSES].sort(), [...causes].sort());
   for (let i = 0; i < 3000; i++) {
     const defects = Array.from({ length: 1 + rand(4) }, () => { const f = rand(30); return { path: "a.js", from: f, to: f + rand(3) }; });
     const at = () => ({ path: "a.js", line: rand(34) });

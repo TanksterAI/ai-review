@@ -634,7 +634,7 @@ test("mergeResults: a confirmed copy of a finding takes the place of an unverifi
   const v = { off: false, weak: false, fallback: false, fallbackBy: [], selfExcluded: [] };
   const m = mergeResults([
     { shown: { inline: [f("aa", { unverified: true })], general: [] }, hidden: [], verification: v },
-    { shown: { inline: [f("aa", { verifiedBy: ["anthropic:claude-haiku-5-5"] })], general: [] }, hidden: [], verification: v },
+    { shown: { inline: [f("bb", { verifiedBy: ["anthropic:claude-haiku-5-5"] })], general: [] }, hidden: [], verification: v },
   ]);
   assert.equal(m.shown.inline.length, 1);
   assert.equal(m.shown.inline[0].id, "aa");
