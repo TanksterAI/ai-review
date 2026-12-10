@@ -143,7 +143,10 @@ export function scoreCase(defects, shown) {
   let found = 0;
   for (let di = 0; di < defects.length; di++) if (place(di, new Array(shown.length).fill(false))) found += 1;
   const tp = shown.filter((f) => defects.some((d) => hit(f, d))).length;
-  return { defects: defects.length, found, shown: shown.length, tp, fp: shown.length - tp };
+  // Of those, the ones shown unverified (unsure: "show"), so precision can be split.
+  const unsure = shown.filter((f) => f.unverified === true);
+  const extra = unsure.length ? { unverifiedTp: unsure.filter((f) => defects.some((d) => hit(f, d))).length, unverifiedShown: unsure.length } : {};
+  return { defects: defects.length, found, shown: shown.length, tp, fp: shown.length - tp, ...extra };
 }
 
 /**
@@ -196,6 +199,7 @@ export function totals(results) {
   for (const r of results) {
     if (!r.ok) { t.failed += 1; continue; }
     t.defects += r.defects; t.found += r.found; t.shown += r.shown; t.tp += r.tp; t.fp += r.fp;
+    if (Number.isFinite(r.unverifiedShown)) { t.unverifiedShown = (t.unverifiedShown ?? 0) + r.unverifiedShown; t.unverifiedTp = (t.unverifiedTp ?? 0) + (r.unverifiedTp ?? 0); }
     if (Number.isFinite(r.draftedFound)) { t.draftedFound = (t.draftedFound ?? 0) + r.draftedFound; t.lostGrounding = (t.lostGrounding ?? 0) + r.lostGrounding; t.lostChecker = (t.lostChecker ?? 0) + r.lostChecker; }
     for (const [k, n] of Object.entries(r.lostWhy ?? {})) if ((CAUSES.includes(k) || k === "other") && Number.isFinite(n)) { t.lostWhy ??= {}; t.lostWhy[k] = (t.lostWhy[k] ?? 0) + n; }
   }

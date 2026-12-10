@@ -629,6 +629,31 @@ test("findings from several batches merge into one review: unique ids, and one s
   assert.equal(m.verification.off, false);
 });
 
+test("mergeResults: a confirmed copy of a finding takes the place of an unverified one, keeping its id", () => {
+  const f = (id, extra = {}) => ({ id, path: "x.js", line: 1, title: "T", severity: "minor", ...extra });
+  const v = { off: false, weak: false, fallback: false, fallbackBy: [], selfExcluded: [] };
+  const m = mergeResults([
+    { shown: { inline: [f("aa", { unverified: true })], general: [] }, hidden: [], verification: v },
+    { shown: { inline: [f("aa", { verifiedBy: ["anthropic:claude-haiku-5-5"] })], general: [] }, hidden: [], verification: v },
+  ]);
+  assert.equal(m.shown.inline.length, 1);
+  assert.equal(m.shown.inline[0].id, "aa");
+  assert.equal(m.shown.inline[0].unverified, undefined);
+  // The other way round, the confirmed one stays.
+  const r = mergeResults([
+    { shown: { inline: [f("aa")], general: [] }, hidden: [], verification: v },
+    { shown: { inline: [f("aa", { unverified: true })], general: [] }, hidden: [], verification: v },
+  ]);
+  assert.equal(r.shown.inline[0].unverified, undefined);
+});
+
+test("keepPosted: a finding shown unverified is kept with no verifiers, so it counts as unverified at merge", async () => {
+  const storage = memoryStorage();
+  const body = (id) => `**Minor**\n<sub>Potential issue · finding \`${id}\`</sub>\n\ntext`;
+  await keepPosted(storage, [{ body: body("aaaaaaaa") }], [{ id: "aaaaaaaa", line: 3, draftedBy: "anthropic:claude-sonnet-5-5", verifiedBy: ["anthropic:claude-haiku-5-5"], severity: "minor", unverified: true }]);
+  assert.deepEqual((await storage.get("posted:aaaaaaaa@3")).v, []);
+});
+
 test("worst case, every free model refusing: still within 50 subrequests a step, and Claude drafts so nothing waits", async () => {
   const many = Array.from({ length: 120 }, (_, i) => file(`src/f${i}.js`, added(80, `w${i}_`)));
   const github = fakeGithub({ files: many });

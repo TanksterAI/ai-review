@@ -68,6 +68,12 @@ test("scoreCase counts a finding within two lines of a defect as a hit and the r
   const s = scoreCase(defects, [{ path: "src/a.js", line: 14 }, { path: "src/a.js", line: 15 }, { path: "src/a.js", line: null }]);
   assert.deepEqual(s, { defects: 2, found: 1, shown: 3, tp: 1, fp: 2 });
   assert.deepEqual(scoreCase([], [{ path: "x", line: 1 }]), { defects: 0, found: 0, shown: 1, tp: 0, fp: 1 }); // a clean case expects nothing
+  // Shown unverified: counted apart, so precision can be split (and summed by totals).
+  const u = scoreCase(defects, [{ path: "src/a.js", line: 14, unverified: true }, { path: "src/a.js", line: 90, unverified: true }, { path: "src/a.js", line: 15 }]);
+  assert.deepEqual([u.unverifiedShown, u.unverifiedTp], [2, 1]);
+  const t = totals([{ ok: true, ...u }, { ok: true, ...u }, { ok: true, ...scoreCase(defects, [{ path: "src/a.js", line: 15 }]) }]);
+  assert.deepEqual([t.unverifiedShown, t.unverifiedTp], [4, 2]);
+  assert.equal(totals([{ ok: true, ...scoreCase(defects, []) }]).unverifiedShown, undefined);
 });
 
 test("no request file, an old id or a bad suite spend nothing", async () => {

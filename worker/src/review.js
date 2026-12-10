@@ -536,6 +536,8 @@ export function classifyFindings(answer, commentable, lineText = null) {
 const LABEL = { critical: "Critical", major: "Major", minor: "Minor", trivial: "Trivial", info: "Info" };
 const TYPE_LABEL = { issue: "Potential issue", nitpick: "Nitpick", refactor: "Refactor suggestion" };
 // Under the title of a finding the checker could not decide (verify.js showUnsure).
+// In the body's lists, after the title.
+const UNVERIFIED_TAG = " _(unverified)_";
 const UNVERIFIED_NOTE = "_Unverified: the checker could neither confirm nor refute it from the code shown. Check it before acting on it._";
 
 // A fence longer than any run of backticks in the text, so the text cannot
@@ -635,7 +637,7 @@ export function findingsBlock(classified, headSha, { hidden = [], inlineIds = nu
     (f) => ({ ...f, suggestion: f.suggestion ? { start_line: f.suggestion.start_line, end_line: f.suggestion.end_line } : null, prompt: "" }),
     (f) => ({
       id: f.id, path: f.path.slice(0, 120), line: f.line, inline: f.inline, severity: f.severity, type: f.type, category: f.category,
-      title: f.title.slice(0, 40), prompt: "", suggestion: null, status: f.status, verified_by: f.verified_by, ...(f.weak ? { weak: true } : {}), reason: f.reason,
+      title: f.title.slice(0, 40), prompt: "", suggestion: null, status: f.status, ...(f.unverified ? { unverified: true } : {}), verified_by: f.verified_by, ...(f.weak ? { weak: true } : {}), reason: f.reason,
     }),
   ];
   let out = "";
@@ -707,8 +709,9 @@ function workerSummary(confirmed, prepared, verification) {
 
 // The footer's verification line: what was confirmed, by whom, and how many
 // findings were not shown and why (counts only).
-function verificationLine(confirmed, hidden, v) {
+function verificationLine(confirmed, hidden, v, unsure = 0) {
   if (v.off) return "- Not verified (verification is switched off).";
+  const shownUnsure = unsure ? ` ${plural(unsure, "finding")} the checker could neither confirm nor refute ${unsure === 1 ? "is" : "are"} shown marked unverified.` : "";
   const first = confirmed.map((f) => f.verifiedBy?.[0]).filter(Boolean);
   const second = confirmed.map((f) => f.verifiedBy?.[1]).filter(Boolean);
   const count = (pred) => hidden.filter(pred).length;
@@ -722,7 +725,7 @@ function verificationLine(confirmed, hidden, v) {
   ].filter(([n]) => n > 0).map(([n, w]) => `${n} ${w}`);
   const notShown = hidden.length ? `${hidden.length} not shown (${why.join(", ")})` : "nothing hidden";
   let line;
-  if (!confirmed.length && !hidden.length) line = "- Verified: there were no findings to check.";
+  if (!confirmed.length && !hidden.length && !unsure) line = "- Verified: there were no findings to check.";
   else if (!confirmed.length) line = `- Verified: no finding was confirmed; ${notShown}.`;
   else {
     const by = first.length ? ` by ${names(first)}` : "";
@@ -736,7 +739,7 @@ function verificationLine(confirmed, hidden, v) {
     line += ` Some findings were checked by a fallback model${v.fallbackBy?.length ? ` (${names(v.fallbackBy)})` : ""}, because the usual verifier could not run.`;
   }
   if (v.weak) line += " Some were checked by a model of the same kind as the one that wrote them, which is a weaker check.";
-  return line;
+  return line + shownUnsure;
 }
 
 /**
@@ -811,7 +814,7 @@ export function renderReview({ answer: _drafted, classified, prepared, meta, hid
   if (nitpicks.length) {
     lines.push("<details>", `<summary>🧹 Nitpick comments (${nitpicks.length})</summary>`, "");
     for (const f of nitpicks) {
-      lines.push(`- **${LABEL[f.severity]} · ${CATEGORY_LABEL[f.category] ?? f.category}: ${f.title}** (${at(f)}, finding \`${f.id}\`)  `);
+      lines.push(`- **${LABEL[f.severity]} · ${CATEGORY_LABEL[f.category] ?? f.category}: ${f.title}**${f.unverified ? UNVERIFIED_TAG : ""} (${at(f)}, finding \`${f.id}\`)  `);
       // As in an inline comment, the agent prompt (verbatim, in the Worker's
       // own fence) comes before the body: every line indented, so it stays in
       // this list item. No suggestion block: one cannot be committed here.
@@ -827,7 +830,7 @@ export function renderReview({ answer: _drafted, classified, prepared, meta, hid
   if (outside.length) {
     lines.push("<details>", `<summary>Outside diff range comments (${outside.length})</summary>`, "");
     for (const f of outside) {
-      lines.push(`- **${LABEL[f.severity]} · ${CATEGORY_LABEL[f.category] ?? f.category}: ${f.title}** (${at(f)}, finding \`${f.id}\`)  `, `  ${f.body.replace(/\n/g, "\n  ")}`);
+      lines.push(`- **${LABEL[f.severity]} · ${CATEGORY_LABEL[f.category] ?? f.category}: ${f.title}**${f.unverified ? UNVERIFIED_TAG : ""} (${at(f)}, finding \`${f.id}\`)  `, `  ${f.body.replace(/\n/g, "\n  ")}`);
     }
     lines.push("", "</details>", "");
   }
@@ -880,7 +883,7 @@ export function renderReview({ answer: _drafted, classified, prepared, meta, hid
     "<details><summary>About this review</summary>",
     "",
     meta.modelLine ?? `- Model: \`${meta.model}\` on Cloudflare Workers AI, free daily allocation; it never bills.`,
-    ...(verification ? [verificationLine(confirmed, hidden, verification)] : []),
+    ...(verification ? [verificationLine(confirmed, hidden, verification, unsure)] : []),
     reviewedLine,
     ...(meta.contextLine ? [meta.contextLine] : []),
     ...(meta.conversationLine ? [meta.conversationLine] : []),
