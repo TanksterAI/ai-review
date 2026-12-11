@@ -93,16 +93,15 @@
     "EVAL_USD_CAP": "0.25",
     "EVAL_MAX_PAIRS": "3",
     "EVAL_MAX_CELLS": "40",
-    // Measuring Sonnet 5.5 as a drafter (README.md, "Adding a model"): paid
-    // pairs run every night until EVAL_PAID_UNTIL, up to EVAL_USD_CAP a run.
-    // About 5 nights x $0.25 = $1.25 with the 11 Dec night (a run can pass its limit by one cell; the
-    // $6/day cap still bounds everything). Revert these, and EVAL_USD_CAP to
-    // 0.15 (it applies on Sundays too meanwhile), once it is measured.
-    // Extended one night (Rishi, 10 Dec) to re-measure Sonnet>Haiku after the
-    // pagination case accepts the page-validation finding.
-    "EVAL_CANDIDATES": "anthropic:claude-sonnet-5-5",
-    "EVAL_CANDIDATE_ROLE": "drafter",
-    "EVAL_PAID_UNTIL": "2026-12-11",
+    // Measuring Opus 5.5 as a verifier (README.md, "Adding a model"), for the one
+    // night of 12 Dec, up to EVAL_USD_CAP (0.25; Rishi approved at most $0.50 in
+    // all, 11 Dec). Only the lead drafter is paired with Opus that night, so it may
+    // finish under 20 judged findings (reported as insufficient). Clear all three
+    // after the 12 Dec run and before the Sunday 13 Dec 01:53 UTC run: the paid
+    // pairs also run on Sundays while a candidate is set.
+    "EVAL_CANDIDATES": "anthropic:claude-opus-5-5",
+    "EVAL_CANDIDATE_ROLE": "verifier",
+    "EVAL_PAID_UNTIL": "2026-12-12",
     // Whose reviews may approve (pr-state.js, approveDrafters): a review drafted
     // by any other model sets the status but approves nothing, and an earlier
     // approval of the App's is withdrawn. Unset: every complete review approves.
