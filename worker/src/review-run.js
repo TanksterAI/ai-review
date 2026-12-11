@@ -1550,9 +1550,12 @@ async function stageThreads(ctx, run, save) {
     x.state = "closed";
   }
   // A finding still there after a change near it: one reply on its thread
-  // for this head, never a second, and none on a thread a person reopened,
-  // answered or left open. A failed reply never stops the review.
+  // for this head, never a second, and none on a thread a person reopened
+  // or left open. A person's plain reply does not stop it: the note is said
+  // once per head, so a new commit that still does not fix it says so again.
+  // A failed reply never stops the review.
   const told = th.items.filter((x) => x.still !== undefined);
+  let replied = false;
   for (const x of told.slice(0, APPLIES_PER_STEP)) {
     const why = x.still;
     delete x.still;
@@ -1560,15 +1563,19 @@ async function stageThreads(ctx, run, save) {
     if ((await reopenMark(ctx.storage, x.threadId)) !== undefined) continue;
     if ((await ctx.storage.get(`${LEFT_OPEN}${x.threadId}`)) === true) continue;
     if ((await ctx.storage.get(`${STILL_TOLD}${x.threadId}`)) === run.headSha) continue;
+    if (typeof fx.replyToThread !== "function") continue;
     // Remembered before it is sent, so a retried step cannot post it twice.
     await ctx.storage.put(`${STILL_TOLD}${x.threadId}`, run.headSha);
+    replied = true;
     try {
       await fx.replyToThread(run.repo.full, run.pr, x.commentId, stillNote(run.headSha, why));
     } catch (e) {
       ctx.deps.log?.({ ev: "still_reply_failed", repository: run.repo.full, pr: run.pr, thread: x.threadId, error: String(e?.message ?? e).slice(0, 160) });
     }
   }
-  if (told.length > APPLIES_PER_STEP) { await ctx.storage.put(threadsKey(run.id), th); return again(th); }
+  // A step that sent replies ends there, so the resolving below starts with
+  // a fresh subrequest budget.
+  if (replied || told.length > APPLIES_PER_STEP) { await ctx.storage.put(threadsKey(run.id), th); return again(th); }
   const fixed = th.items.filter((x) => x.state === "fixed");
   // Read again for each thread, and again after each GitHub call: a thread
   // reopened by hand while this review ran (a webhook can land while a call

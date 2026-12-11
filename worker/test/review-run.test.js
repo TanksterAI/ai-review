@@ -976,7 +976,7 @@ function threadsGithub({ threads = [], since = () => ({ status: "ahead", files: 
 }
 
 // Claude Haiku verifies findings, and judges whether threads were addressed.
-function judging(statuses) {
+function judging(statuses, onJudge) {
   const judged = [];
   const models = fakeModels({
     flag: "nothing-here.js",
@@ -986,6 +986,7 @@ function judging(statuses) {
       if (items) {
         const list = JSON.parse(items[2]);
         judged.push(list);
+        onJudge?.();
         const out = JSON.stringify({ results: list.map((x) => ({ id: x.id, status: statuses[x.id] ?? "uncertain", reason: "r" })) });
         return reply(200, { content: [{ type: "text", text: out }], stop_reason: "end_turn", usage: { input_tokens: 100, output_tokens: 10 } });
       }
@@ -1925,11 +1926,11 @@ test("lessons: what a maintainer taught is read, shown to the drafter, and named
 
 // --- our own thread, a change near it that did not fix it: told once per head ---
 
-function stillSetup(status, { env = {}, seed } = {}) {
+function stillSetup(status, { env = {}, onJudge } = {}) {
   const github = threadsGithub({ files: SMALL, threads: [ownThread()], since: () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }] }) });
   github.replies = [];
   github.replyToThread = async (_r, _p, id, body) => { github.calls.push(`reply:${id}`); github.replies.push({ id, body }); };
-  const models = judging({ "t:PRRT_a": status });
+  const models = judging({ "t:PRRT_a": status }, onJudge);
   const s = setup({ github, models, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5", ...env } });
   return { s, github, models };
 }
@@ -1963,6 +1964,24 @@ test("still there: said once for a head; a thread a person reopened or left open
   await runAll(fixed.s);
   assert.deepEqual(fixed.github.replies, [], "fixed is resolved, not told");
   assert.deepEqual(fixed.github.resolved, ["PRRT_a"]);
+});
+
+test("still there: a thread reopened or left open while the check ran, and a peer's thread, get none", async () => {
+  // The marks are set after the thread list was read, as a webhook can land mid-run.
+  const markedAfter = (mark, value) => {
+    const t = stillSetup("present", { onJudge: () => { t.s.storage.put(mark, value); } });
+    return t;
+  };
+  const r = markedAfter("reopened:PRRT_a", 1);
+  await runAll(r.s);
+  assert.deepEqual(r.github.replies, [], "reopened during the run");
+  const l = markedAfter("leftopen:PRRT_a", true);
+  await runAll(l.s);
+  assert.deepEqual(l.github.replies, [], "left open during the run");
+
+  const peers = peerSetup(twoOpinions(() => "present"));
+  await runAll(peers);
+  assert.deepEqual(peers.github.replies, [], "another reviewer's thread is never told");
 });
 
 test("still there: a reply GitHub refuses never fails the review", async () => {

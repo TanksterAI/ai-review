@@ -22,7 +22,7 @@ import { POSTED, RESOLUTION_KEY, addTally, tallyMerge } from "./resolution.js";
 // A thread reopened at any time before merge (see the thread event).
 const EVER_REOPENED = "everReopened:";
 const idsUnderPrefix = async (storage, prefix) => [...(await storage.list({ prefix })).keys()].map((k) => k.slice(prefix.length));
-import { ACCEPTED, LEFT_OPEN, MAX_RUN_LIFE_MS, REOPENED, RUN, RUN_META, SUMMARY_BASE, SUMMARY_KEY, SUMMARY_NOTICE, withNotice, acceptThreads, acceptedSet, activeRun, clearOpenFindings, clearPrefix, dropRun, leaveOpen, leftOpenSet, listOpenFindings, refusedForGood, reopenMark, reopenedSet, startRun, stepRun } from "./review-run.js";
+import { ACCEPTED, LEFT_OPEN, MAX_RUN_LIFE_MS, REOPENED, RUN, RUN_META, STILL_TOLD, SUMMARY_BASE, SUMMARY_KEY, SUMMARY_NOTICE, withNotice, acceptThreads, acceptedSet, activeRun, clearOpenFindings, clearPrefix, dropRun, leaveOpen, leftOpenSet, listOpenFindings, refusedForGood, reopenMark, reopenedSet, startRun, stepRun } from "./review-run.js";
 
 // Resolves one of the App's threads for a writer's command: true, false, or
 // REFUSED when GitHub will not let the App resolve it (isRefusal). The
@@ -558,6 +558,7 @@ export class PrState {
         await clearPrefix(this.ctx.storage, EVER_REOPENED);
         await clearPrefix(this.ctx.storage, ACCEPTED);
         await clearPrefix(this.ctx.storage, LEFT_OPEN);
+        await clearPrefix(this.ctx.storage, STILL_TOLD);
         await clearOpenFindings(this.ctx.storage);
       }
       await this.ctx.storage.delete(["debounce", "runFailures", "runRetryAt"]);
