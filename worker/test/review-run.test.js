@@ -160,6 +160,18 @@ test("batches running together draw on different free models, and the paid one i
   assert.deepEqual(rotatedChain(chain, 5).map((x) => x.model), ["c", "a", "b", "h"]);
 });
 
+test("a paid model listed before the first free one leads every batch; the other paid ones stay last", () => {
+  const chain = [{ kind: "anthropic", model: "s" }, { kind: "gemini", model: "a" }, { kind: "gemini", model: "b" }, { kind: "anthropic", model: "h" }];
+  assert.deepEqual(rotatedChain(chain, 0).map((x) => x.model), ["s", "a", "b", "h"]);
+  assert.deepEqual(rotatedChain(chain, 1).map((x) => x.model), ["s", "b", "a", "h"]);
+  // Demoted free ones still come before the trailing paid one, never before the leader.
+  assert.deepEqual(rotatedChain(chain, 0, ["gemini:a"]).map((x) => x.model), ["s", "b", "a", "h"]);
+  // A paid model that is not before the first free one is not a leader.
+  assert.deepEqual(rotatedChain([{ kind: "gemini", model: "a" }, { kind: "anthropic", model: "s" }], 0).map((x) => x.model), ["a", "s"]);
+  // An all-paid chain keeps its order.
+  assert.deepEqual(rotatedChain([{ kind: "anthropic", model: "s" }, { kind: "anthropic", model: "h" }], 3).map((x) => x.model), ["s", "h"]);
+});
+
 test("a model out of quota mid-review hands its batch to the next model at once: nothing waits", async () => {
   // Flash-Lite answers once, then is out for the day.
   const models = fakeModels({ gemini: { "gemini-3.5-flash-lite": (n) => (n > 1 ? geminiDay : null) } });
