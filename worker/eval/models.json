@@ -26,6 +26,12 @@
     },
     "anthropic:claude-haiku-5-5": {
       "status": "grandfathered"
+    },
+    "anthropic:claude-sonnet-5-5": {
+      "status": "measured",
+      "precision": 0.957,
+      "judged": 23,
+      "at": "2026-12-11"
     }
   },
   "verifiers": {
