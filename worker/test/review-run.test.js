@@ -1942,14 +1942,20 @@ test("still there: a change near a finding that did not fix it gets one reply on
   assert.match(github.replies[0].body, /^↻ Still present at commit aaaaaaa: a later change near this line did not fix it\. The check said: `r`$/);
   assert.deepEqual([github.resolved, github.edits], [[], []], "not resolved, and the finding's own text is untouched");
   assert.match(github.summaries[0].body, /1 still open/);
-  assert.equal(await s.storage.get("stilltold:PRRT_a"), HEAD);
+  assert.equal(await s.storage.get(`stilltold:PRRT_a:${HEAD}`), 1);
 });
 
 test("still there: said once for a head; a thread a person reopened or left open, or one the model was unsure about, gets none", async () => {
   const again = stillSetup("present");
-  await again.s.storage.put("stilltold:PRRT_a", HEAD);
+  await again.s.storage.put(`stilltold:PRRT_a:${HEAD}`, 1);
   await runAll(again.s);
   assert.deepEqual(again.github.replies, [], "already told at this head");
+
+  const other = stillSetup("present");
+  await other.s.storage.put(`stilltold:PRRT_a:${"b".repeat(40)}`, 1);
+  await runAll(other.s);
+  assert.deepEqual(other.github.replies.map((r) => r.id), [71], "told at another head: this head is told too");
+  assert.equal(await other.s.storage.get(`stilltold:PRRT_a:${"b".repeat(40)}`), 1, "and the other head's marker is kept");
 
   const reopened = stillSetup("present");
   await reopened.s.storage.put("reopened:PRRT_a", 1);

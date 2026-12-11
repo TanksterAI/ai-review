@@ -2427,7 +2427,7 @@ test("at merge, its posted findings are counted from their threads into one KV r
   // cleared at merge, so it must travel with the count.
   await m.storage.put("reopened:t3", 1);
   // A reply told on a thread for a head is not kept past the merge.
-  await m.storage.put("stilltold:t2", "a".repeat(40));
+  await m.storage.put(`stilltold:t2:${"a".repeat(40)}`, 1);
   // t1 was reopened and then resolved again by a writer: the resolve clears
   // its reopened mark, but not that it was ever reopened. Not fixed either.
   await m.obj.onEvent({ delivery: "r1", ev: { kind: "thread", action: "unresolved", repo, pr: 39, threadId: "t1", sender: { login: "rishitank", bot: false } } });

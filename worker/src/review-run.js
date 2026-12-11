@@ -1562,10 +1562,13 @@ async function stageThreads(ctx, run, save) {
     if (x.state !== "open" || x.kind !== "thread") continue;
     if ((await reopenMark(ctx.storage, x.threadId)) !== undefined) continue;
     if ((await ctx.storage.get(`${LEFT_OPEN}${x.threadId}`)) === true) continue;
-    if ((await ctx.storage.get(`${STILL_TOLD}${x.threadId}`)) === run.headSha) continue;
+    // One marker per thread and head, so a branch that returns to an earlier
+    // head (and a full review there) is not told a second time.
+    const toldKey = `${STILL_TOLD}${x.threadId}:${run.headSha}`;
+    if ((await ctx.storage.get(toldKey)) !== undefined) continue;
     if (typeof fx.replyToThread !== "function") continue;
     // Remembered before it is sent, so a retried step cannot post it twice.
-    await ctx.storage.put(`${STILL_TOLD}${x.threadId}`, run.headSha);
+    await ctx.storage.put(toldKey, 1);
     replied = true;
     try {
       await fx.replyToThread(run.repo.full, run.pr, x.commentId, stillNote(run.headSha, why));
