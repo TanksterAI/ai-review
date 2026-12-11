@@ -129,6 +129,22 @@ export function readResults(text, ids) {
   return out;
 }
 
+// The reason a model gave for each id it answered (at most 200 characters),
+// for the ids asked about. It is the model's text about code the PR's author
+// controls: shown only through codeSpan, never as markup.
+export function readReasons(text, ids) {
+  const answer = parseAnswer(text);
+  const out = new Map();
+  for (const x of Array.isArray(answer?.results) ? answer.results : []) {
+    if (!x || typeof x !== "object") continue;
+    const id = String(x.id ?? "");
+    if (!ids.has(id) || out.has(id)) continue;
+    const why = String(x.reason ?? "").trim().slice(0, 200);
+    if (why) out.set(id, why);
+  }
+  return out;
+}
+
 // From our comment's label line ("**Major (security): …**"): whether a
 // finding needs two models to agree it is fixed.
 export function severeFinding(body) {
@@ -208,7 +224,7 @@ export const isAddressedNote = (line) => EARLIER_NOTE.test(String(line ?? "").tr
  */
 export async function judgeAddressed({ items, env, cfg, deps }) {
   const spend = { neurons: 0, usd: 0 };
-  if (!items.length) return { results: new Map(), outcome: { kind: "ok" }, ...spend, by: null };
+  if (!items.length) return { results: new Map(), reasons: new Map(), outcome: { kind: "ok" }, ...spend, by: null };
   const providers = createProviders(env, cfg, parseChain(env.ADDRESSED_CHAIN || DEFAULT_ADDRESSED_CHAIN), deps);
   const reasons = [];
   // The first provider not of a kind in `skip` that answers about `list`.
@@ -235,12 +251,12 @@ export async function judgeAddressed({ items, env, cfg, deps }) {
       deps.log?.({ ev: "addressed_checked", provider: p.id, items: list.length, answered: results.size });
       // No usable answer at all (not JSON, no ids): the next provider.
       if (!results.size) { reasons.push(`${p.id} gave no usable answer`); continue; }
-      return { results, by: p.id, kind: p.kind };
+      return { results, reasons: readReasons(r.text, ids), by: p.id, kind: p.kind };
     }
     return null;
   }
   const first = await ask(items, new Set());
-  if (!first) return { results: new Map(), outcome: { kind: "unavailable", reason: reasons.at(-1) ?? "no model is set up to check them" }, ...spend, by: null };
+  if (!first) return { results: new Map(), reasons: new Map(), outcome: { kind: "unavailable", reason: reasons.at(-1) ?? "no model is set up to check them" }, ...spend, by: null };
   const results = first.results;
   const severe = items.filter((x) => x.severe && results.get(x.id) === "fixed");
   if (severe.length) {
@@ -249,5 +265,5 @@ export async function judgeAddressed({ items, env, cfg, deps }) {
     const second = await ask(severe, new Set([first.kind]));
     for (const x of severe) if (second?.results.get(x.id) !== "fixed") results.set(x.id, "uncertain");
   }
-  return { results, outcome: { kind: "ok" }, ...spend, by: first.by };
+  return { results, reasons: first.reasons, outcome: { kind: "ok" }, ...spend, by: first.by };
 }
