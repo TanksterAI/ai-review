@@ -1,8 +1,9 @@
 {
-  "id": "r7f",
+  "id": "r7e",
   "chain": "anthropic:claude-sonnet-5-5",
   "verify_chain": "gemini:gemini-3.5-flash-lite,gemini:gemini-3.1-flash-lite",
   "verify": false,
+  "refute": true,
   "repeats": 2,
-  "max_usd": 1.4
+  "max_usd": 1.6
 }
