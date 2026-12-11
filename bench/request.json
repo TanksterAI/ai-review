@@ -1,9 +1,9 @@
 {
-  "id": "r7g",
+  "id": "r7h",
   "chain": "anthropic:claude-sonnet-5-5",
   "verify_chain": "anthropic:claude-haiku-5-5",
   "escalate_chain": "anthropic:claude-opus-5-5",
   "unsure": "show",
-  "repeats": 1,
-  "max_usd": 0.8
+  "repeats": 2,
+  "max_usd": 2.6
 }

@@ -64,7 +64,7 @@ test("parseRequest and parseSuite refuse anything unusable", () => {
   assert.equal(parseRequest("nope"), null);
   assert.equal(parseRequest('{"id":"a b"}'), null);
   assert.equal(parseRequest('{"id":"r1","chain":"openai:gpt"}'), null);
-  assert.equal(parseRequest('{"id":"r1","max_usd":50}').maxUsd, 2); // never above the ceiling
+  assert.equal(parseRequest('{"id":"r1","max_usd":50}').maxUsd, 2.6); // never above the ceiling
   assert.equal(parseRequest('{"id":"r1","max_usd":-1}').maxUsd, 1);
   assert.equal(parseSuite("{}"), null);
   assert.equal(parseSuite(JSON.stringify({ cases: [{ id: "a", files, defects: [{ path: "x", from: 5, to: 2 }] }] })), null);
