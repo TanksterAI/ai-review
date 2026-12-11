@@ -904,17 +904,20 @@ async function loadPlan(ctx, run) {
 const asPlan = (plan, batches) => ({ ...plan, batches: batches.map((b) => b.parts) });
 
 // The drafting chain for batch i: the free models rotated, so batches drafted
-// together draw on different free quotas; the paid ones (the plan's credit)
-// always last.
+// together draw on different free quotas. A paid model listed before the first
+// free one in the chain leads (the plan's credit pays for it, within
+// ANTHROPIC_DAILY_USD_CAP); every other paid model comes last.
 // demoted: ids the nightly evaluation found below its precision gate
 // (eval-core.js); they come after the other free ones, before the paid.
 export function rotatedChain(chain, i, demoted = []) {
   const low = new Set(demoted);
+  const firstFree = chain.findIndex((x) => x.kind !== "anthropic");
+  const lead = firstFree < 0 ? [] : chain.slice(0, firstFree);
   const free = chain.filter((x) => x.kind !== "anthropic" && !low.has(`${x.kind}:${x.model}`));
   const slow = chain.filter((x) => x.kind !== "anthropic" && low.has(`${x.kind}:${x.model}`));
-  const paid = chain.filter((x) => x.kind === "anthropic");
+  const paid = chain.filter((x) => x.kind === "anthropic" && !lead.includes(x));
   const k = free.length ? i % free.length : 0;
-  return [...free.slice(k), ...free.slice(0, k), ...slow, ...paid];
+  return [...lead, ...free.slice(k), ...free.slice(0, k), ...slow, ...paid];
 }
 
 // Steps that may end with no answer and no wait before one counts as a failed try, and how long a
