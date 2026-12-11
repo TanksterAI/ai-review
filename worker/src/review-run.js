@@ -167,6 +167,8 @@ export async function acceptThreads(storage, ids) {
 // recorded while a thread was resolved never does, so a reopen whose webhook
 // was lost still blocks. Cleared with the acceptance, on a reopen or merge.
 export const LEFT_OPEN = "leftopen:";
+// The head a thread was last told "still there" at: one such reply per head.
+export const STILL_TOLD = "stilltold:";
 export const leftOpenSet = (storage) => idsUnder(storage, LEFT_OPEN);
 export async function leaveOpen(storage, ids) {
   for (let i = 0; i < ids.length; i += 64) await storage.put(Object.fromEntries(ids.slice(i, i + 64).flatMap((id) => [[`${ACCEPTED}${id}`, true], [`${LEFT_OPEN}${id}`, true]])));
@@ -1526,7 +1528,12 @@ async function stageThreads(ctx, run, save) {
       th.unchecked = out.outcome.reason ?? "no model could check them";
       for (const x of toJudge) x.state = "open";
     } else {
-      for (const x of batch) x.state = out.results.get(x.id) === "fixed" ? "fixed" : "open";
+      for (const x of batch) {
+        x.state = out.results.get(x.id) === "fixed" ? "fixed" : "open";
+        // The model said the problem is still there after a change near it:
+        // our own thread is told once for this head (stillNote), with its reason.
+        if (x.kind === "thread" && out.results.get(x.id) === "present") x.still = out.reasons?.get(x.id) ?? "";
+      }
     }
     for (const x of batch) delete x.near;
     return again(th);
@@ -1542,6 +1549,36 @@ async function stageThreads(ctx, run, save) {
     th.open = Math.max(0, th.open - 1);
     x.state = "closed";
   }
+  // A finding still there after a change near it: one reply on its thread
+  // for this head, never a second, and none on a thread a person reopened
+  // or left open. A person's plain reply does not stop it: the note is said
+  // once per head, so a new commit that still does not fix it says so again.
+  // A failed reply never stops the review.
+  const told = th.items.filter((x) => x.still !== undefined);
+  let replied = false;
+  for (const x of told.slice(0, APPLIES_PER_STEP)) {
+    const why = x.still;
+    delete x.still;
+    if (x.state !== "open" || x.kind !== "thread") continue;
+    if ((await reopenMark(ctx.storage, x.threadId)) !== undefined) continue;
+    if ((await ctx.storage.get(`${LEFT_OPEN}${x.threadId}`)) === true) continue;
+    // One marker per thread and head, so a branch that returns to an earlier
+    // head (and a full review there) is not told a second time.
+    const toldKey = `${STILL_TOLD}${x.threadId}:${run.headSha}`;
+    if ((await ctx.storage.get(toldKey)) !== undefined) continue;
+    if (typeof fx.replyToThread !== "function") continue;
+    // Remembered before it is sent, so a retried step cannot post it twice.
+    await ctx.storage.put(toldKey, 1);
+    replied = true;
+    try {
+      await fx.replyToThread(run.repo.full, run.pr, x.commentId, stillNote(run.headSha, why));
+    } catch (e) {
+      ctx.deps.log?.({ ev: "still_reply_failed", repository: run.repo.full, pr: run.pr, thread: x.threadId, error: String(e?.message ?? e).slice(0, 160) });
+    }
+  }
+  // A step that sent replies ends there, so the resolving below starts with
+  // a fresh subrequest budget.
+  if (replied || told.length > APPLIES_PER_STEP) { await ctx.storage.put(threadsKey(run.id), th); return again(th); }
   const fixed = th.items.filter((x) => x.state === "fixed");
   // Read again for each thread, and again after each GitHub call: a thread
   // reopened by hand while this review ran (a webhook can land while a call
@@ -1659,6 +1696,14 @@ export function peerNote(sha, first = null) {
   const last = String(sha).slice(0, 7);
   const from = first && first !== sha ? `commits ${String(first).slice(0, 7)} to ${last}` : `commit ${last}`;
   return `${ADDRESSED_MARK} Addressed in ${from}. Tankster AI Review compared the code this comment pointed at before and after, and a second model agreed it is fixed. Reopen this thread if that is wrong.`;
+}
+
+// The reply under our own thread when a change near it did not fix it. The
+// reason is a model's words about the author's code: a code span only.
+export function stillNote(sha, why) {
+  const note = `↻ Still present at commit ${String(sha).slice(0, 7)}: a later change near this line did not fix it.`;
+  const reason = String(why ?? "").trim();
+  return reason ? `${note} The check said: \`${codeSpan(reason)}\`` : note;
 }
 
 // --- summary: the one comment, edited in place ------------------------------

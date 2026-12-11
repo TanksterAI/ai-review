@@ -1,6 +1,7 @@
 import { findingIdOf } from "../src/addressed.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { stillNote } from "../src/review-run.js";
 import { acceptThreads, keepPosted, leaveOpen, movedTo, DRAFT_PARALLEL, STALLS_AT_ONCE, STALLS_PER_TRY, STEP_SUBREQUESTS, stallBackoffMs, dropRun, summaryText, activeRun, keepOpenFindings, listOpenFindings, mergeResults, rotatedChain, startRun, stepRun } from "../src/review-run.js";
 import { config } from "../src/config.js";
 import { parseFindingsBlock } from "../src/review.js";
@@ -975,7 +976,7 @@ function threadsGithub({ threads = [], since = () => ({ status: "ahead", files: 
 }
 
 // Claude Haiku verifies findings, and judges whether threads were addressed.
-function judging(statuses) {
+function judging(statuses, onJudge) {
   const judged = [];
   const models = fakeModels({
     flag: "nothing-here.js",
@@ -985,6 +986,7 @@ function judging(statuses) {
       if (items) {
         const list = JSON.parse(items[2]);
         judged.push(list);
+        onJudge?.();
         const out = JSON.stringify({ results: list.map((x) => ({ id: x.id, status: statuses[x.id] ?? "uncertain", reason: "r" })) });
         return reply(200, { content: [{ type: "text", text: out }], stop_reason: "end_turn", usage: { input_tokens: 100, output_tokens: 10 } });
       }
@@ -1920,6 +1922,89 @@ test("lessons: what a maintainer taught is read, shown to the drafter, and named
   await runAll(broken);
   assert.equal(broken.done[0].gaveUp, false);
   assert.ok(broken.models.calls.some((c) => c.text && /OTHER PEOPLE AND BOTS/.test(c.text)), "the conversation is still used");
+});
+
+// --- our own thread, a change near it that did not fix it: told once per head ---
+
+function stillSetup(status, { env = {}, onJudge } = {}) {
+  const github = threadsGithub({ files: SMALL, threads: [ownThread()], since: () => ({ status: "ahead", files: [{ filename: "worker/src/m3.js", status: "modified", patch: NEAR_20 }] }) });
+  github.replies = [];
+  github.replyToThread = async (_r, _p, id, body) => { github.calls.push(`reply:${id}`); github.replies.push({ id, body }); };
+  const models = judging({ "t:PRRT_a": status }, onJudge);
+  const s = setup({ github, models, env: { ADDRESSED_CHAIN: "anthropic:claude-haiku-5-5", ...env } });
+  return { s, github, models };
+}
+
+test("still there: a change near a finding that did not fix it gets one reply on its thread, and the thread stays open", async () => {
+  const { s, github } = stillSetup("present");
+  await runAll(s);
+  assert.deepEqual(github.replies.map((r) => r.id), [71]);
+  assert.match(github.replies[0].body, /^↻ Still present at commit aaaaaaa: a later change near this line did not fix it\. The check said: `r`$/);
+  assert.deepEqual([github.resolved, github.edits], [[], []], "not resolved, and the finding's own text is untouched");
+  assert.match(github.summaries[0].body, /1 still open/);
+  assert.equal(await s.storage.get(`stilltold:PRRT_a:${HEAD}`), 1);
+});
+
+test("still there: said once for a head; a thread a person reopened or left open, or one the model was unsure about, gets none", async () => {
+  const again = stillSetup("present");
+  await again.s.storage.put(`stilltold:PRRT_a:${HEAD}`, 1);
+  await runAll(again.s);
+  assert.deepEqual(again.github.replies, [], "already told at this head");
+
+  const other = stillSetup("present");
+  await other.s.storage.put(`stilltold:PRRT_a:${"b".repeat(40)}`, 1);
+  await runAll(other.s);
+  assert.deepEqual(other.github.replies.map((r) => r.id), [71], "told at another head: this head is told too");
+  assert.equal(await other.s.storage.get(`stilltold:PRRT_a:${"b".repeat(40)}`), 1, "and the other head's marker is kept");
+
+  const reopened = stillSetup("present");
+  await reopened.s.storage.put("reopened:PRRT_a", 1);
+  await runAll(reopened.s);
+  assert.deepEqual(reopened.github.replies, [], "a person's thread is theirs");
+
+  const unsure = stillSetup("uncertain");
+  await runAll(unsure.s);
+  assert.deepEqual(unsure.github.replies, [], "unsure is not 'still there'");
+
+  const fixed = stillSetup("fixed");
+  await runAll(fixed.s);
+  assert.deepEqual(fixed.github.replies, [], "fixed is resolved, not told");
+  assert.deepEqual(fixed.github.resolved, ["PRRT_a"]);
+});
+
+test("still there: a thread reopened or left open while the check ran, and a peer's thread, get none", async () => {
+  // The marks are set after the thread list was read, as a webhook can land mid-run.
+  const markedAfter = (mark, value) => {
+    const t = stillSetup("present", { onJudge: () => { t.s.storage.put(mark, value); } });
+    return t;
+  };
+  const r = markedAfter("reopened:PRRT_a", 1);
+  await runAll(r.s);
+  assert.deepEqual(r.github.replies, [], "reopened during the run");
+  const l = markedAfter("leftopen:PRRT_a", true);
+  await runAll(l.s);
+  assert.deepEqual(l.github.replies, [], "left open during the run");
+
+  const peers = peerSetup(twoOpinions(() => "present"));
+  await runAll(peers);
+  assert.deepEqual(peers.github.replies, [], "another reviewer's thread is never told");
+});
+
+test("still there: a reply GitHub refuses never fails the review", async () => {
+  const { s, github } = stillSetup("present");
+  github.replyToThread = async () => { throw new Error("404 comment deleted"); };
+  const logs = [];
+  s.ctx.deps.log = (e) => logs.push(e);
+  await runAll(s);
+  assert.equal(s.done[0].gaveUp, false);
+  assert.ok(logs.some((e) => e.ev === "still_reply_failed" && e.thread === "PRRT_a"));
+});
+
+test("still there: the reason is a model's words about the author's code, so only ever a code span", () => {
+  const note = stillNote("a".repeat(40), "see @maintainer `x` [click](http://evil)\n# Heading");
+  assert.doesNotMatch(note.split("The check said: ")[1], /\n/);
+  assert.match(note, /The check said: `[^`]*`$/, "one code span, no backtick breaks out of it");
+  assert.equal(stillNote("a".repeat(40), ""), "↻ Still present at commit aaaaaaa: a later change near this line did not fix it.");
 });
 
 // --- other bots' threads: replied to and resolved once a later commit fixes them ---
