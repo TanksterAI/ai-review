@@ -29,7 +29,8 @@ test("cleanChain accepts known providers and plain model ids only", () => {
   assert.equal(cleanChain("anthropic:claude-haiku-5-5, gemini:gemini-3.5-flash-lite"), "anthropic:claude-haiku-5-5,gemini:gemini-3.5-flash-lite");
   assert.equal(cleanChain("workers-ai:@cf/openai/gpt-oss-120b"), "workers-ai:@cf/openai/gpt-oss-120b");
   assert.equal(cleanChain("anthropic:claude-opus-5-5"), "anthropic:claude-opus-5-5");
-  assert.equal(cleanChain("anthropic:claude-fable-5-2"), null); // no listed price, would be costed below its real rate
+  assert.equal(cleanChain("anthropic:claude-fable-5-2"), "anthropic:claude-fable-5-2");
+  assert.equal(cleanChain("anthropic:claude-fable-5-1"), null); // no listed price, would be costed below its real rate
   assert.equal(cleanChain("workers-ai:@cf/qwen/qwen2.5-coder-32b-instruct"), null); // no neuron rate, would be costed at the fallback
   for (const bad of ["", "openai:gpt", "anthropic:", "anthropic:a b", "anthropic:x;y", "anthropic:a,,", 5, null, Array(9).fill("gemini:g").join(",")]) assert.equal(cleanChain(bad), null, String(bad));
 });

@@ -103,8 +103,8 @@ test("Anthropic: cached instructions, effort not temperature, cost recorded agai
   assert.equal(no.resetAt, nextUtcMidnight(NOW));
   // Longer than the cheap tier: never priced higher, just refused.
   assert.equal((await p.affordable(400_000, 10)).resetAt, null);
-  // An unknown model is priced at the dearest rate listed (Opus).
-  assert.equal(anthropicUsd("claude-x", { input_tokens: 1e6 }), 4);
+  // An unknown model is priced at the dearest rate listed (Fable).
+  assert.equal(anthropicUsd("claude-x", { input_tokens: 1e6 }), 8);
 });
 
 test("Anthropic: spent credit defers and marks the provider; busy is unavailable", async () => {
