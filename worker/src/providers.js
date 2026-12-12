@@ -25,6 +25,7 @@ import {
   nextMidnightIn, nextUtcMidnight,
 } from "./budget.js";
 import { extractText } from "./review.js";
+import { ANTHROPIC_PRICES } from "./anthropic-prices.js";
 
 export class ProviderError extends Error {
   constructor(kind, reason, { resetAt = null, status = null } = {}) {
@@ -39,13 +40,8 @@ export class ProviderError extends Error {
 const CAPACITY_RETRY_MS = 3000;
 const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models";
 const ANTHROPIC_URL = "https://api.anthropic.com/v1/messages";
-// Dollars per million tokens (platform.claude.com, Oct 2026), for prompts up
-// to 100,000 tokens; longer prompts are refused rather than priced higher.
-export const ANTHROPIC_PRICES = {
-  "claude-haiku-5-5": { in: 0.10, out: 0.50, cacheRead: 0.01, cacheWrite: 0.125 },
-  "claude-sonnet-5-5": { in: 2.0, out: 10.0, cacheRead: 0.10, cacheWrite: 2.5 },
-  "claude-opus-5-5": { in: 4.0, out: 20.0, cacheRead: 0.40, cacheWrite: 5.0 },
-};
+// The price table lives in anthropic-prices.js, with its source and the date it was checked.
+export { ANTHROPIC_PRICES };
 // An unlisted model is estimated at the dearest rate listed here.
 const ANTHROPIC_FALLBACK = Object.values(ANTHROPIC_PRICES).reduce((a, b) => (b.in + b.out > a.in + a.out ? b : a));
 const ANTHROPIC_MAX_PROMPT_TOKENS = 90_000;
