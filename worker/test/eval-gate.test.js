@@ -95,5 +95,13 @@ test("the evaluation is wired in the Worker's configuration: the object, its mig
   assert.deepEqual(wrangler.triggers.crons, ["23 * * * *", "53 * * * *"], "Workers Free allows 5 Cron Triggers an account and this account uses all 5: the evaluation rides the benchmark's");
   const total = Number(wrangler.vars.DAILY_NEURON_CAP) + Number(wrangler.vars.EVAL_NEURON_CAP);
   assert.ok(total <= 10_000, `live ${wrangler.vars.DAILY_NEURON_CAP} + eval ${wrangler.vars.EVAL_NEURON_CAP} neurons must fit the 10,000 free a day`);
-  assert.ok(Number(wrangler.vars.EVAL_USD_CAP) <= 0.25, "the eval's own dollar limit stays small");
+  // 0.25 a night. The 1.00 Rishi approved on 12 Dec for the one Opus night holds only while a candidate is
+  // set AND the paid window ends by 13 Dec: another candidate, or a later window, needs a new approval (and
+  // an edit here), and the cap goes back with the candidate.
+  const approvedNight = String(wrangler.vars.EVAL_CANDIDATES ?? "").trim() && /^\d{4}-\d{2}-\d{2}$/.test(String(wrangler.vars.EVAL_PAID_UNTIL ?? "")) && wrangler.vars.EVAL_PAID_UNTIL <= "2026-12-13";
+  const usdCeiling = approvedNight ? 1.0 : 0.25;
+  assert.ok(Number(wrangler.vars.EVAL_USD_CAP) <= usdCeiling, "the eval's own dollar limit stays small");
+  // A moved start hour is part of that night only: with no candidate the evaluation starts at 01:53 again.
+  if (!String(wrangler.vars.EVAL_CANDIDATES ?? "").trim()) assert.equal(wrangler.vars.EVAL_HOUR_UTC, undefined, "the start hour goes back with the candidate");
+  if (wrangler.vars.EVAL_HOUR_UTC !== undefined) assert.ok(/^\d{1,2}$/.test(String(wrangler.vars.EVAL_HOUR_UTC)) && Number(wrangler.vars.EVAL_HOUR_UTC) <= 23, "EVAL_HOUR_UTC is an hour, 0 to 23");
 });

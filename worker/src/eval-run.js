@@ -10,7 +10,9 @@
 //   - its own neuron ledger and exhausted-flags (every KV key but the Anthropic
 //     dollars is prefixed "eval:"), with its own cap, EVAL_NEURON_CAP;
 //   - the Anthropic dollars are the live ledger's, so the eval's spend counts
-//     against the same daily cap, and it also stops at EVAL_USD_CAP a run;
+//     against the same daily cap, and a run is held to EVAL_USD_CAP: a hard limit
+//     (a call whose worst case does not fit in what is left is never sent:
+//     providers.js, worstCaseUsd), with the old soft rule in front of it;
 //   - Anthropic pairs only on Sundays (UTC);
 //   - at most EVAL_MAX_PAIRS pairs and EVAL_MAX_CELLS cells a night.
 // It never posts, comments or writes to GitHub.
@@ -35,6 +37,13 @@ import { acceptedFindings, buildPairs, caseRev, demotedDrafters, falseFindings, 
 // The UTC hour at which the benchmark's cron (53 * * * *) also starts a run: 01:53, just after the
 // free neurons reset. It shares that cron because Workers Free allows 5 Cron Triggers an account.
 export const EVAL_HOUR_UTC = 1;
+// EVAL_HOUR_UTC in the environment (0 to 23) moves the start for a measurement that must be spent
+// before a given time (the Opus night of 12 Dec, to use credit that lapses at 00:00 UTC on 13 Dec).
+// One hour only: each start gets the run's whole dollar limit. Unset or unreadable: 01.
+export function evalHour(env) {
+  const v = String(env?.EVAL_HOUR_UTC ?? "").trim();
+  return /^\d{1,2}$/.test(v) && Number(v) <= 23 ? Number(v) : EVAL_HOUR_UTC;
+}
 export const SUMMARY_KEY = "eval:summary";
 export const DEMOTED_KEY = "eval:demoted"; // review-run.js reads the same key
 export const ALERT_KEY = "eval:alert";
@@ -223,7 +232,7 @@ export class EvalState {
     if (!run) return;
     const now = this.now();
     if (now - run.startedAt > MAX_RUN_LIFE_MS) return this.give(run, "the run took too long");
-    const counted = this.counted();
+    const counted = this.counted(run);
     try {
       if (run.stage === "plan") await this.plan(counted, run);
       else if (run.stage === "cells") await this.cell(counted, run);
@@ -245,8 +254,10 @@ export class EvalState {
 
   // The env and deps for one step: the eval's own KV namespace, every KV
   // call, fetch and AI call counted against the step's subrequests.
-  counted() {
-    const base = { env: { ...this.env, LEDGER: this.env.LEDGER && scopedKv(this.env.LEDGER) }, deps: { now: this.now, sleep: this.sleep, fetch: this.fetchImpl, log: this.log } };
+  counted(run = null) {
+    // The run's dollars still free: what every call in this step may spend, held and settled by the Anthropic provider.
+    const runUsd = { left: Math.max(0, evalConfig(this.env).usdCap - (run?.spend?.usd ?? 0)), used: 0 };
+    const base = { env: { ...this.env, LEDGER: this.env.LEDGER && scopedKv(this.env.LEDGER) }, deps: { now: this.now, sleep: this.sleep, fetch: this.fetchImpl, log: this.log, runUsd } };
     const c = countSubrequests(base, { left: STEP_SUBREQUESTS });
     // Private cases and the summary are the live namespace's: counted too, unscoped.
     const raw = this.env.LEDGER && {
@@ -296,11 +307,17 @@ export class EvalState {
     // kept to within what one cell can overshoot by (the daily ledger stops
     // every Anthropic call at ANTHROPIC_DAILY_USD_CAP regardless).
     if (pair.paid && run.spend.usd + (run.maxCellUsd ?? 0) >= ev.usdCap) { run.skippedPaid = (run.skippedPaid ?? 0) + 1; run.index = done; if (run.index >= run.queue.length) run.stage = "finish"; return; }
-    const result = await runCell({ env: c.env, cfg: c.cfg, deps: c.deps, pair, kase, budget: c.budget });
-    // What the cell spent is spent whether or not its result is stored.
+    let result;
+    try {
+      result = await runCell({ env: c.env, cfg: c.cfg, deps: c.deps, pair, kase, budget: c.budget });
+    } finally {
+      // What the cell spent is spent whether or not it finished or its result is stored. The provider's own
+      // count (every call settled at its cost, any still in flight at its worst case) is the one the hard limit keeps.
+      const cellUsd = c.deps.runUsd.used;
+      run.spend.usd += cellUsd;
+      run.maxCellUsd = Math.max(run.maxCellUsd ?? 0, cellUsd);
+    }
     run.spend.neurons += result.neurons ?? 0;
-    run.spend.usd += result.usd ?? 0;
-    run.maxCellUsd = Math.max(run.maxCellUsd ?? 0, result.usd ?? 0);
     const stored = { pair: pair.id, caseId: kase.id, rev: caseRev(kase), at: this.now(), ...result };
     // A night that could not run a cell (out of quota, busy) must not erase the last good result.
     const kept = result.error ? await this.ctx.storage.get(cellKey(pair.id, kase.id)) : null;

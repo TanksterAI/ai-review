@@ -54,6 +54,19 @@ export function anthropicUsd(model, usage = {}) {
 }
 
 /**
+ * The most one Anthropic call can cost, for a hard dollar limit: every input
+ * character taken as half a token (more than code ever takes), at the dearer
+ * of the input and cache-write rates, plus the whole output allowance (reasoning
+ * counts as output and max_tokens bounds it). The real cost is below this, and
+ * the limit is kept with it rather than with what a call is guessed to cost.
+ */
+export function worstCaseUsd(model, chars, maxOutput) {
+  const p = ANTHROPIC_PRICES[model] ?? ANTHROPIC_FALLBACK;
+  const n = (v) => (Number.isFinite(v) && v > 0 ? v : 0);
+  return (Math.ceil(n(chars) / 2) * Math.max(p.in, p.cacheWrite) + n(maxOutput) * p.out) / 1e6;
+}
+
+/**
  * Parses a chain such as "gemini:gemini-3.5-flash-lite, workers-ai:@cf/zai-org/glm-4.7-flash"
  * into [{kind, model}]. Unknown kinds and empty entries are dropped.
  */
@@ -233,6 +246,69 @@ function anthropic(env, cfg, model, deps) {
   const cap = Number.isFinite(Number(env.ANTHROPIC_DAILY_USD_CAP)) && Number(env.ANTHROPIC_DAILY_USD_CAP) >= 0
     ? Number(env.ANTHROPIC_DAILY_USD_CAP) : 5;
   const price = ANTHROPIC_PRICES[model] ?? ANTHROPIC_FALLBACK;
+  // deps.runUsd, when given ({left, used}: the nightly evaluation's hard dollar
+  // limit for one run, eval-run.js): a call whose worst case does not fit in
+  // `left` is refused before it is sent, and holds that worst case while it is
+  // in flight, so calls made at once cannot together pass the limit. `used` is
+  // what the run has spent plus what its calls in flight hold. Reviews pass none.
+  const run = deps.runUsd ?? null;
+  async function call({ system, user, maxOutput, low = false, effort = low ? "low" : cfg.effort, schema = null }) {
+    const body = {
+      model,
+      max_tokens: maxOutput,
+      // The instructions are the same for every review: cached, read at a tenth of the price.
+      system: [{ type: "text", text: system, cache_control: { type: "ephemeral" } }],
+      messages: [{ role: "user", content: user }],
+      output_config: { effort, ...(schema ? { format: { type: "json_schema", schema } } : {}) },
+    };
+    let res;
+    try {
+      res = await deps.fetch(ANTHROPIC_URL, {
+        method: "POST",
+        headers: { "x-api-key": env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    } catch {
+      // The request may have been served and its answer lost: it may have been billed.
+      throw Object.assign(new ProviderError("unavailable", "the Anthropic API could not be reached"), { billable: true });
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const type = String(data?.error?.type ?? "");
+      const message = String(data?.error?.message ?? "");
+      deps.log({ ev: "model_error", provider: "anthropic", model, status: res.status, error: type.slice(0, 60) });
+      if (res.status === 402 || type === "billing_error" || /credit balance/i.test(message)) {
+        // The month's credit is spent: look again in six hours (it renews monthly).
+        const resetAt = await markExhausted(env.LEDGER, scope, now() + 6 * 3600 * 1000, now());
+        throw new ProviderError("deferred", "the plan's Anthropic API credit is used up", { resetAt, status: res.status });
+      }
+      if (res.status === 400 && /usage limit|spend limit|regain access/i.test(message)) {
+        // A workspace or organisation spend limit (the one README.md asks
+        // for): "... regain access on <date>". Out until then, or six hours.
+        const named = Date.parse(String(/regain access on (.+?)(?:\.\s|\.$|$)/i.exec(message)?.[1] ?? "").replace(/ at /i, " "));
+        const until = Number.isFinite(named) && named > now() ? named : now() + 6 * 3600 * 1000;
+        const resetAt = await markExhausted(env.LEDGER, scope, until, now());
+        throw new ProviderError("deferred", "the Anthropic workspace's spend limit is reached", { resetAt, status: res.status });
+      }
+      const retryAfter = res.headers?.get?.("retry-after");
+      if (res.status === 429 && !retryAfter) {
+        // A 429 without retry-after is the usage tier's monthly spend cap.
+        const resetAt = await markExhausted(env.LEDGER, scope, now() + 6 * 3600 * 1000, now());
+        throw new ProviderError("deferred", "the Anthropic API's spend cap is reached", { resetAt, status: res.status });
+      }
+      if (res.status === 429 || res.status === 529 || type === "rate_limit_error" || type === "overloaded_error") {
+        const wait = retryAfterMs(retryAfter, 60_000);
+        throw new ProviderError("unavailable", "the Anthropic API is busy; try again later", { resetAt: now() + wait, status: res.status });
+      }
+      if (res.status >= 500) throw new ProviderError("unavailable", "the Anthropic API is unavailable; try again later", { status: res.status });
+      throw new ProviderError("failed", "the Anthropic API refused the request", { status: res.status });
+    }
+    const blocks = Array.isArray(data?.content) ? data.content : [];
+    const text = blocks.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text).join("");
+    const cost = anthropicUsd(model, data?.usage);
+    const spent = await usd.add(cost);
+    return { text, incomplete: data?.stop_reason === "max_tokens", usage: data?.usage ?? {}, usd: cost, spentUsd: spent, capUsd: cap };
+  }
   return {
     id: `anthropic:${model}`, kind: "anthropic", model, scope,
     label: `\`${model}\` on the Anthropic API, paid from the plan's monthly API credit (no training on our code).`,
@@ -242,65 +318,32 @@ function anthropic(env, cfg, model, deps) {
       const tokens = Math.ceil(chars / 3);
       if (tokens > ANTHROPIC_MAX_PROMPT_TOKENS) return { ok: false, reason: "the prompt is too long for this provider", resetAt: null };
       const estimate = (tokens * price.in + maxOutput * price.out) / 1e6;
+      if (run && worstCaseUsd(model, chars, maxOutput) > run.left) {
+        return { ok: false, estimate, resetAt: nextUtcMidnight(now()), reason: `this run's dollar limit is reached ($${run.used.toFixed(4)} spent or held, $${run.left.toFixed(4)} left)` };
+      }
       const spent = await usd.spent();
       if (spent + estimate <= cap) return { ok: true, spent, estimate };
       return { ok: false, spent, estimate, resetAt: nextUtcMidnight(now()), reason: `today's Anthropic budget is spent ($${spent.toFixed(2)} of $${cap.toFixed(2)})` };
     },
-    async complete({ system, user, maxOutput, low = false, effort = low ? "low" : cfg.effort, schema = null }) {
-      const body = {
-        model,
-        max_tokens: maxOutput,
-        // The instructions are the same for every review: cached, read at a tenth of the price.
-        system: [{ type: "text", text: system, cache_control: { type: "ephemeral" } }],
-        messages: [{ role: "user", content: user }],
-        output_config: { effort, ...(schema ? { format: { type: "json_schema", schema } } : {}) },
-      };
-      let res;
+    async complete(req) {
+      if (!run) return call(req);
+      const held = worstCaseUsd(model, String(req.system ?? "").length + String(req.user ?? "").length, req.maxOutput);
+      if (held > run.left) throw new ProviderError("deferred", "this run's dollar limit would be passed by this call", { resetAt: nextUtcMidnight(now()) });
+      // Taken before anything is awaited, so calls made at once cannot both see the room.
+      run.left -= held;
+      run.used += held;
+      let cost = 0;
       try {
-        res = await deps.fetch(ANTHROPIC_URL, {
-          method: "POST",
-          headers: { "x-api-key": env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-          body: JSON.stringify(body),
-        });
-      } catch {
-        throw new ProviderError("unavailable", "the Anthropic API could not be reached");
+        const out = await call(req);
+        cost = Number.isFinite(out.usd) ? out.usd : held;
+        return out;
+      } catch (e) {
+        cost = e?.billable ? held : 0;
+        throw e;
+      } finally {
+        run.left += held - cost;
+        run.used += cost - held;
       }
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const type = String(data?.error?.type ?? "");
-        const message = String(data?.error?.message ?? "");
-        deps.log({ ev: "model_error", provider: "anthropic", model, status: res.status, error: type.slice(0, 60) });
-        if (res.status === 402 || type === "billing_error" || /credit balance/i.test(message)) {
-          // The month's credit is spent: look again in six hours (it renews monthly).
-          const resetAt = await markExhausted(env.LEDGER, scope, now() + 6 * 3600 * 1000, now());
-          throw new ProviderError("deferred", "the plan's Anthropic API credit is used up", { resetAt, status: res.status });
-        }
-        if (res.status === 400 && /usage limit|spend limit|regain access/i.test(message)) {
-          // A workspace or organisation spend limit (the one README.md asks
-          // for): "... regain access on <date>". Out until then, or six hours.
-          const named = Date.parse(String(/regain access on (.+?)(?:\.\s|\.$|$)/i.exec(message)?.[1] ?? "").replace(/ at /i, " "));
-          const until = Number.isFinite(named) && named > now() ? named : now() + 6 * 3600 * 1000;
-          const resetAt = await markExhausted(env.LEDGER, scope, until, now());
-          throw new ProviderError("deferred", "the Anthropic workspace's spend limit is reached", { resetAt, status: res.status });
-        }
-        const retryAfter = res.headers?.get?.("retry-after");
-        if (res.status === 429 && !retryAfter) {
-          // A 429 without retry-after is the usage tier's monthly spend cap.
-          const resetAt = await markExhausted(env.LEDGER, scope, now() + 6 * 3600 * 1000, now());
-          throw new ProviderError("deferred", "the Anthropic API's spend cap is reached", { resetAt, status: res.status });
-        }
-        if (res.status === 429 || res.status === 529 || type === "rate_limit_error" || type === "overloaded_error") {
-          const wait = retryAfterMs(retryAfter, 60_000);
-          throw new ProviderError("unavailable", "the Anthropic API is busy; try again later", { resetAt: now() + wait, status: res.status });
-        }
-        if (res.status >= 500) throw new ProviderError("unavailable", "the Anthropic API is unavailable; try again later", { status: res.status });
-        throw new ProviderError("failed", "the Anthropic API refused the request", { status: res.status });
-      }
-      const blocks = Array.isArray(data?.content) ? data.content : [];
-      const text = blocks.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text).join("");
-      const cost = anthropicUsd(model, data?.usage);
-      const spent = await usd.add(cost);
-      return { text, incomplete: data?.stop_reason === "max_tokens", usage: data?.usage ?? {}, usd: cost, spentUsd: spent, capUsd: cap };
     },
   };
 }

@@ -48,7 +48,7 @@ import { isKvDailyLimit } from "./kv-limit.js";
 import { lastSweep, sweep } from "./sweep.js";
 import { BENCH_CRON, benchTick, lastBench } from "./bench-suite.js";
 import { lastResolution } from "./resolution.js";
-import { EVAL_HOUR_UTC, evalHealth, startEval } from "./eval-run.js";
+import { evalHealth, evalHour, startEval } from "./eval-run.js";
 
 export { PrState } from "./pr-state.js";
 
@@ -492,10 +492,10 @@ export default {
     const work = (async () => {
       try {
         // The nightly shadow evaluation (eval-run.js) rides the benchmark's cron once a day,
-        // at EVAL_HOUR_UTC: Workers Free allows 5 Cron Triggers an account, and this account
+        // at EVAL_HOUR_UTC (01 unless the environment says otherwise): Workers Free allows 5 Cron Triggers an account, and this account
         // uses all 5. It needs no GitHub App, so it starts before the App is looked up, and a
         // failure there is logged, never thrown, and does not stop the benchmark.
-        if (event?.cron === BENCH_CRON && new Date(event.scheduledTime ?? Date.now()).getUTCHours() === EVAL_HOUR_UTC) {
+        if (event?.cron === BENCH_CRON && new Date(event.scheduledTime ?? Date.now()).getUTCHours() === evalHour(env)) {
           try {
             const r = await startEval(env);
             log({ ev: "eval_cron", started: r.started, reason: r.reason ?? null });
