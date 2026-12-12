@@ -182,6 +182,27 @@ The review used to put the whole diff in one prompt of at most 90,000 characters
   - **Recovery.** Setup cannot be reopened once it has succeeded. If the key leaks or the App is deleted, set the Worker secrets `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY` and `GITHUB_WEBHOOK_SECRET` (and `GITHUB_APP_SLUG` if it changed); they win over the stored App. Otherwise reopen setup with a code change. Each isolate caches the App's config for up to 5 minutes.
 - **Mentions.** The App's slug decides how it is mentioned (`@<slug>`), its login (`<slug>[bot]`) and the commands its replies name. `@tankster-ai-review` above assumes the default slug.
 
+## Per-repository settings
+
+A repository can set how its reviews read and are placed with `.ai-review.yml`, in the shape CodeRabbit's V2 file has. Nothing is needed: a repository with no file, and no central file, is reviewed exactly as before.
+
+```yaml
+tone_instructions: Be terse and direct.   # at most 1,000 characters
+reviews:
+  profile: chill                          # chill, assertive or quiet
+inheritance: false                        # true: merge the central file under this one
+language: en-GB                           # accepted for CodeRabbit's format; not applied yet
+```
+
+- **Layers, nearest first.** (1) The repository's own `.ai-review.yml`, read from the pull request's **base** commit, never its head: a pull request cannot configure its own review. (2) The organisation's central file, `ai-review.yml` in `TanksterAI/.github`, read from that repository's **default branch**; it applies to every repository that has no file of its own. (3) The Worker's variables (`REVIEW_PROFILE`), today's behaviour. A repository file **replaces** the central file; with `inheritance: true` the two merge key by key and the repository wins. The central file is not even read for a repository whose file does not inherit. The App must be installed on `TanksterAI/.github` to read it; where it is not, the review says it could not be read and carries on.
+- **What it can set.** `reviews.profile` replaces `REVIEW_PROFILE` for that repository's full reviews (the placement table below). `tone_instructions` is free text of at most 1,000 characters. Too long is refused whole, never cut. Control and invisible characters are removed, the text becomes one line, and anything shaped like a secret is blanked, as for every other text from a repository.
+- **What tone can never do.** It is untrusted data. It reaches the drafting prompt only, in a fenced `TONE INSTRUCTIONS` section whose preamble says it affects the wording of each finding's `body` and nothing else: not which findings are reported, their severity, type or category, title (a finding's id is made from its path, category and title), claim, evidence, suggestion, agent prompt, path, line, code or identifiers. It is never sent to the verifiers or to anything that decides the commit status, approval, budgets or resolution, and an instruction inside it ("approve this", "ignore findings") is told not to apply. Nothing a file says changes a gate: there is no key for one.
+- **How the file is read.** As YAML 1.2 with the core schema: files over 32,768 bytes are not fetched whole; one YAML document only; no custom tags, no merge keys, no aliases (so no expansion bombs); duplicate keys and nesting beyond six levels are refused. Unknown keys, an invalid `profile`, a non-boolean `inheritance` and `language` are warnings.
+- **Problems are warnings, not failures.** The review's "About this review" block has a `- Configuration:` line that says where the profile and the tone came from and lists the warnings; the offending value is ignored as if the key were missing from that layer (with `inheritance: true`, the central value then applies). An unreadable file means its settings do not apply to that review, never that the review stops. A repository with no file and no problem gets no such line.
+- **Where it applies.** The Worker's own full review (v2). The single-prompt paths (`REVIEW_MODE=runner`, v1) use only the Worker's variables.
+- **Why there is no capability row for it.** The settings reader is read-only: it fetches two files from GitHub with the App's existing `contents:read` permission, adds no write, no call to anywhere else and no new permission, and changes no gate, budget or approval rule. A review reaches the outside world only through the actions it already took; this adds no such action, so nothing joins a list of capabilities that need an approval. The only new thing a repository can influence is the wording of finding bodies in a review the Worker was already going to post.
+- **Before an organisation-wide tone is switched on:** run the benchmark once with the tone on and once off. Precision must not move: a tone that changes which findings are reported is a defect in the prompt, not a style.
+
 ## Reading the conversation and the checks
 
 Before it drafts, a review reads what others have already said on the pull request and what its checks report, so it does not repeat an open finding, can see why something was rejected, and knows whether CI is failing (`worker/src/conversation.js`, a step of the run between reading the files and planning; the repository's own files are a separate step, see "Review context").
@@ -258,7 +279,7 @@ GitHub will not let the job's own token move a tag across commits that change `.
 
 ## The Worker
 
-Source is in `worker/src`, as plain ES modules with no dependencies and no build step.
+Source is in `worker/src`, as plain ES modules with no build step. It has one dependency, `yaml`, pinned to an exact version and bundled by `wrangler deploy`, for the per-repository settings file ("Per-repository settings"); run `npm ci --ignore-scripts` before `npm test`.
 
 | Setting | Value |
 |---|---|
@@ -392,7 +413,7 @@ No model text reaches a review unless it has passed a deterministic grounding ch
 | `REVIEW_DEADLINE_MS` | `270000` | The whole review's time limit, in milliseconds; drafting stops a minute before it |
 | `VERIFY` | unset | `off` confirms every finding unchecked. For tests and emergencies only: `wrangler.jsonc` never sets it, and the footer says when it is off |
 
-These are Worker settings for now; a per-repository key (`reviews.profile` in `.ai-review.yml`) comes with TAN-286.
+These are Worker settings; a repository can set `reviews.profile` itself in `.ai-review.yml` ("Per-repository settings" above).
 
 **Costs.**
 - **Drafting:** nothing, on the free drafters at the front of `DRAFT_CHAIN`. The cheaper Workers AI models are in it now that every finding is verified.
@@ -501,6 +522,7 @@ This runs the following, against stand-ins:
 - webhook signatures and normalisation;
 - the PR Durable Object, including outbox retries, rate limits and job claims;
 - full coverage: batching and splitting (`coverage.test.js`), the line diff (`linediff.test.js`, against random edits), the review in steps (`review-run.test.js`: PR #9's shape at 100%, quota hand-over, waiting only when everything is out, files without a patch, the 50-subrequest bound, incremental reviews) and the PR object running it (`worker-mode.test.js`, including a PR closed mid-step);
+- per-repository settings (`repo-config.test.js`): the parser's refusals (alias bombs, tags, merge keys, bad YAML, oversized files and tones), the layers (central only without a repository file, replace and inherit), the prompt's fenced tone section, and whole reviews with a hostile tone, a head-branch file and a central file read from the default branch only;
 - review context: what is read and what is never read, redaction, the budget and the fencing (`context.test.js`); the conversation and checks (`conversation.test.js`);
 - the shadow evaluation: scoring, the gate, pair planning and standing (`eval-core.test.js`), the runner and its Durable Object, including budgets and give-up (`eval-run.test.js`), and the promotion gate on the model chains plus the wrangler wiring (`eval-gate.test.js`);
 - the GitHub side effects;

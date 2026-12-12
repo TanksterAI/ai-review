@@ -10,5 +10,8 @@
   },
   "scripts": {
     "test": "node --import ./worker/test/cloudflare-stub.js --test --test-concurrency=1 \"worker/test/*.test.js\""
+  },
+  "dependencies": {
+    "yaml": "2.9.1"
   }
 }
