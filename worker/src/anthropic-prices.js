@@ -1,6 +1,7 @@
 // What the Anthropic API charges, in dollars per million tokens, for prompts up
-// to 100,000 tokens (longer prompts are refused by the provider, not priced
-// higher). No Anthropic API returns a price (the Models API lists capabilities
+// to 100,000 tokens. Haiku is priced higher above that size, but the Worker
+// never sends such a prompt (it refuses anything over ANTHROPIC_MAX_PROMPT_TOKENS
+// in providers.js), so only the lower rates apply. No Anthropic API returns a price (the Models API lists capabilities
 // and token limits only), so this table is typed from the pricing page and
 // carries where it came from and when it was last checked against it.
 //
