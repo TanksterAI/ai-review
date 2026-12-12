@@ -77,3 +77,4 @@ test("Anthropic: a run's hard dollar limit refuses a call whose worst case does 
   // The worst case is never below the real cost of a cache write (dearer than plain input), nor of a prompt at 2 characters a token.
   assert.ok(worstCaseUsd("claude-sonnet-5-5", 2000, 0) >= anthropicUsd("claude-sonnet-5-5", { cache_creation_input_tokens: 1000 }));
 });
+
