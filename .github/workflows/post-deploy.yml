@@ -1,0 +1,116 @@
+# After a push to main, Cloudflare Workers Builds deploys the Worker (no
+# Cloudflare token lives in GitHub). This run waits until the version built
+# from this very commit is serving, then checks it is healthy, so a broken or
+# missing deploy shows up as a failed check on the commit instead of going
+# unseen.
+#
+# How it knows the commit: the Workers Build trigger deploys with
+#   npx wrangler deploy -c worker/wrangler.jsonc --keep-vars --tag "$WORKERS_CI_COMMIT_SHA"
+# and /healthz reports that tag as "commit". It compares SHAs, never times, so
+# a commit's own date, clock skew and builds finishing out of order cannot
+# make an older deploy count.
+#
+# The trigger builds on pushes to main touching worker/* (its watch path);
+# "paths" below must stay the same, or a push could wait for a build that
+# never comes.
+#
+# Healthy: /healthz answers 200 with ok true. A 503 for the KV daily limit
+# (degraded "kv_daily_limit") is a Cloudflare free-plan quota that ends at
+# midnight UTC, not a broken deploy: it passes with a warning. Three other
+# answers in a row from the new version, or no new version within 15
+# minutes, fail. /healthz deliberately throws on any other error (so the
+# runtime and Sentry see it), and Cloudflare's error page then names no
+# commit: a version that is live but crashing shows as the timeout, and the
+# message says so when the last answers were server errors.
+#
+# A manual run checks whatever version is serving now, by the commit it
+# reports: guessing which commit Workers Builds last deployed from git history
+# is wrong for merge commits (path history can return a side-branch commit)
+# and for pushes that mix worker/ and other commits (the head is deployed).
+name: post-deploy
+
+on:
+  push:
+    branches: [main]
+    paths: ["worker/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: post-deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  live:
+    name: live
+    # This repository is public: GitHub-hosted runners are free and unlimited
+    # here, and the org's own runners refuse public repositories.
+    runs-on: ubuntu-latest # hosted-only: public repository
+    timeout-minutes: 20
+    steps:
+      - name: Wait for this commit's version and check its health
+        shell: bash
+        env:
+          URL: https://tankster-ai-review.rishi-tank.workers.dev/healthz
+          # A push waits for its own commit; a manual run takes the serving one.
+          COMMIT: ${{ github.event_name == 'push' && github.sha || 'serving' }}
+          WAIT_SECONDS: "900"
+          BAD_IN_A_ROW: "3"
+        run: |
+          set -euo pipefail
+          target="${COMMIT}"
+          if [ "${COMMIT}" = serving ]; then target="a version that reports its commit"; fi
+          deadline=$(( $(date +%s) + WAIT_SECONDS ))
+          bad=0
+          last=""
+          while :; do
+            rm -f body.json
+            code=$(curl -sS -m 20 -o body.json -w '%{http_code}' "${URL}" 2>/dev/null) || code=000
+            field() { jq -r "$1 // empty" body.json 2>/dev/null || true; }
+            commit=$(field .commit)
+            version=$(field .version)
+            if [ -n "${commit}" ] && { [ "${COMMIT}" = serving ] || [ "${commit}" = "${COMMIT}" ]; }; then
+              ok=$(field .ok)
+              degraded=$(field .degraded)
+              if [ "${code}" = 200 ] && [ "${ok}" = true ]; then
+                echo "Version ${version}, built from ${commit}, is serving and healthy."
+                exit 0
+              fi
+              if [ "${code}" = 503 ] && [ "${degraded}" = kv_daily_limit ]; then
+                echo "::warning title=KV daily limit::Version ${version}, built from ${commit}, is serving; KV is over its free daily limit until $(field .resets_at)."
+                exit 0
+              fi
+              bad=$((bad + 1))
+              echo "Version ${version} answers HTTP ${code} (${bad} of ${BAD_IN_A_ROW} in a row)."
+              if [ "${bad}" -ge "${BAD_IN_A_ROW}" ]; then
+                echo "::error title=Unhealthy deploy::Version ${version}, built from ${commit}, answers HTTP ${code}: $(head -c 500 body.json 2>/dev/null || true)"
+                exit 1
+              fi
+            else
+              bad=0
+              # A manual run has nothing to wait for: a serving version that
+              # answers but names no commit was deployed before tagging, or by
+              # hand without --tag.
+              if [ "${COMMIT}" = serving ] && [ -n "${version}" ] && [ -z "${commit}" ]; then
+                echo "::error title=Serving version names no commit::Version ${version} answers HTTP ${code} but does not report its commit (deployed before tagging, or by hand without --tag <sha>). Redeploy it through Workers Builds."
+                exit 1
+              fi
+              now="HTTP ${code}, serving commit ${commit:-unknown}"
+              if [ "${now}" != "${last}" ]; then
+                echo "Waiting for ${target}: ${now}"
+                last="${now}"
+              fi
+            fi
+            if [ "$(date +%s)" -ge "${deadline}" ]; then
+              if [ "${COMMIT}" = serving ]; then
+                echo "::error title=No healthy answer::No answer from the serving version named its commit within ${WAIT_SECONDS}s (last: HTTP ${code}). Check the Worker's logs and Sentry."
+              elif [ "${code}" -ge 500 ] 2>/dev/null && [ -z "${commit}" ]; then
+                echo "::error title=Deploy may be live and failing::No answer named ${target} within ${WAIT_SECONDS}s, and the last answers were HTTP ${code} with no commit: the new version is probably serving and throwing. Check the Worker's logs and Sentry, then this commit's Workers Build."
+              else
+                echo "::error title=No deploy of this commit::${target} was not serving within ${WAIT_SECONDS}s (last: HTTP ${code}, serving ${commit:-unknown}). Check this commit's Workers Build in Cloudflare."
+              fi
+              exit 1
+            fi
+            sleep 20
+          done

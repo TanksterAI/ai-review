@@ -5,12 +5,45 @@
   "main": "src/index.js",
   "compatibility_date": "2026-11-01",
   "workers_dev": true,
+  // The hourly sweep (src/sweep.js): replays what lost webhooks missed. Free. The benchmark's
+  // cron also starts the nightly evaluation at 01:53 UTC (src/eval-run.js): Workers Free allows
+  // 5 Cron Triggers an account and this account uses all 5.
+  "triggers": { "crons": ["23 * * * *", "53 * * * *"] },
   "ai": { "binding": "AI" },
+  // The deployed version id: the Sentry release unless SENTRY_RELEASE is set (releaseOf in src/observability.ts).
+  "version_metadata": { "binding": "CF_VERSION_METADATA" },
   "kv_namespaces": [
-    // ai-review-ledger: daily neuron spend and reviewed commits.
-    { "binding": "LEDGER", "id": "REPLACED_AT_DEPLOY" }
+    // ai-review-ledger: daily neuron spend and reviewed commits. The id is not a secret, and
+    // Workers Builds (README.md, "Deploying") deploys this file as it stands.
+    { "binding": "LEDGER", "id": "9b531a34354543aa932df69a5ae24029" }
+  ],
+  // What the reviewer has been taught (src/memory.js; schema in migrations/). Free plan.
+  "d1_databases": [
+    { "binding": "MEMORY", "database_name": "ai-review-memory", "database_id": "da557de6-32af-4f12-8170-c0258d051b30" }
+  ],
+  // v2: one Durable Object per pull request (SQLite-backed, on Workers Free).
+  // AppSecrets: the GitHub App's id, slug, key and webhook secret, stored by
+  // the one-time manifest flow (GET /v1/setup/github-app). No person handles them.
+  "durable_objects": {
+    "bindings": [
+      { "name": "PR_STATE", "class_name": "PrState" },
+      { "name": "APP_SECRETS", "class_name": "AppSecrets" },
+      // The nightly shadow evaluation (eval-run.js).
+      { "name": "EVAL_STATE", "class_name": "EvalState" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["PrState", "AppSecrets"] },
+    { "tag": "v2", "new_sqlite_classes": ["EvalState"] }
   ],
   "vars": {
+    // MCP_OWNER_LOGIN (docs/adr/0002): the owner's GitHub login, the person McpEntrypoint acts as when the
+    // front door asks for a review. Set to Rishi's login (id 3771081, the account that owns the org's pull
+    // requests). While it is unset, request_review and review_diff through the entrypoint are refused (the
+    // read-only tools still answer). A dashboard-only value is overwritten by the next deploy: change it here.
+    "MCP_OWNER_LOGIN": "rishitank",
+    // Only the App's runner, on main, may claim jobs.
+    "RUNNER_REFS": "TanksterAI/ai-review/.github/workflows/runner.yml@refs/heads/main",
     // TanksterAI's numeric organisation id: the OIDC token must carry it.
     "OWNER_ID": "259206056",
     "AUDIENCE": "tankster-ai-review",
@@ -18,13 +51,61 @@
     // Comma-separated; an entry ending in * is a prefix. Whoever can move v1
     // or push to main (write access to ai-review) is trusted: see README.md.
     "WORKFLOW_REFS": "TanksterAI/ai-review/.github/workflows/review.yml@refs/tags/v1,TanksterAI/ai-review/.github/workflows/review.yml@refs/heads/main",
+    // Providers in order; an entry whose key is not set is skipped. See
+    // README.md, "Model providers". The cheaper drafters are here because every
+    // finding is now verified (README.md, "Verified findings").
+    // Each Gemini model has its own free quota, so more of them is more free
+    // capacity: a large pull request's batches spread across them (rotated)
+    // rather than waiting on one model's per-minute limit.
+    "DRAFT_CHAIN": "gemini:gemini-3.5-flash-lite,gemini:gemini-3.1-flash-lite,gemini:gemma-4-31b-it,gemini:gemma-4-26b-a4b-it,workers-ai:@cf/zai-org/glm-4.7-flash,workers-ai:@cf/google/gemma-4-26b-a4b-it,workers-ai:@cf/openai/gpt-oss-120b,anthropic:claude-haiku-5-5",
+    // Checks every finding; never the drafter's own model.
+    "VERIFY_CHAIN": "anthropic:claude-haiku-5-5",
+    // A second check that critical and major findings need.
+    "ESCALATE_CHAIN": "anthropic:claude-sonnet-5-5",
+    // Verifiers when no VERIFY_CHAIN one can run; another kind than the drafter's first.
+    "VERIFY_FALLBACK": "gemini:gemini-3.5-flash-lite,gemini:gemini-3.1-flash-lite,workers-ai:@cf/openai/gpt-oss-120b,workers-ai:@cf/zai-org/glm-4.7-flash",
+    // Nitpicks: chill (collapsed in the body), assertive (inline) or quiet (left out).
+    "REVIEW_PROFILE": "chill",
+    // Dollars a day of the plan's Anthropic API credit (it stops at zero; never bills).
+    "ANTHROPIC_DAILY_USD_CAP": "6",
     "MODEL": "@cf/openai/gpt-oss-120b",
     "REASONING_EFFORT": "medium",
     // Of the account's 10,000 free neurons a day; the rest stays for other Workers.
-    "DAILY_NEURON_CAP": "6000",
+    // 8,000 is what the live Worker has run since the API deploys; with EVAL_NEURON_CAP it stays
+    // inside the 10,000 (eval-gate.test.js checks the sum).
+    "DAILY_NEURON_CAP": "8000",
+    // The single-prompt paths only (v1 and REVIEW_MODE=runner).
     "MAX_DIFF_CHARS": "90000",
+    // worker (default): the PR's Durable Object reviews every file itself, in
+    // steps (review-run.js). runner: the earlier light-lane runner path.
+    "REVIEW_MODE": "worker",
+    // A batch of the diff per model call; past MAX_PR_CHARS the rest is named
+    // as not covered and the commit status fails (never dropped silently).
+    "BATCH_CHARS": "60000",
+    "MAX_PR_CHARS": "5000000",
     // Reasoning counts as output: room for both, all reserved in the budget check.
-    "MAX_OUTPUT_TOKENS": "12000"
+    "MAX_OUTPUT_TOKENS": "12000",
+    // The nightly shadow evaluation (README.md, "Measuring precision"). Its own
+    // neurons, apart from DAILY_NEURON_CAP; its Anthropic dollars count against
+    // ANTHROPIC_DAILY_USD_CAP as well as this run limit. EVAL=off stops it.
+    "EVAL": "on",
+    "EVAL_NEURON_CAP": "1500",
+    "EVAL_USD_CAP": "0.25",
+    "EVAL_MAX_PAIRS": "3",
+    "EVAL_MAX_CELLS": "40",
+    // Measuring Opus 5.5 as a verifier (README.md, "Adding a model"), for the one
+    // night of 12 Dec, up to EVAL_USD_CAP (0.25; Rishi approved at most $0.50 in
+    // all, 11 Dec). Only the lead drafter is paired with Opus that night, so it may
+    // finish under 20 judged findings (reported as insufficient). Clear all three
+    // after the 12 Dec run and before the Sunday 13 Dec 01:53 UTC run: the paid
+    // pairs also run on Sundays while a candidate is set.
+    "EVAL_CANDIDATES": "anthropic:claude-opus-5-5",
+    "EVAL_CANDIDATE_ROLE": "verifier",
+    "EVAL_PAID_UNTIL": "2026-12-12",
+    // Whose reviews may approve (pr-state.js, approveDrafters): a review drafted
+    // by any other model sets the status but approves nothing, and an earlier
+    // approval of the App's is withdrawn. Unset: every complete review approves.
+    "APPROVE_DRAFTERS": "anthropic:claude-sonnet-5-5,anthropic:claude-opus-5-5"
   },
   "observability": { "enabled": true, "head_sampling_rate": 1 }
 }

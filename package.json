@@ -6,9 +6,9 @@
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.18"
   },
   "scripts": {
-    "test": "node --test \"worker/test/*.test.js\""
+    "test": "node --import ./worker/test/cloudflare-stub.js --test --test-concurrency=1 \"worker/test/*.test.js\""
   }
 }

@@ -1,0 +1,152 @@
+# The Tankster AI Review App's runner (v2).
+#
+# The Worker starts this with a workflow_dispatch whose only input is one job
+# id (the App needs just actions:write on this repository for that).
+# Everything the job may do (which repository, which pull request, which
+# commits) is decided and held by the Worker; this run proves who it is with
+# its OIDC token and asks.
+#
+# What this run gets: one read-only installation token for the one repository
+# in the job (contents and pull requests: read), revoked at the end. What it
+# never gets: the App's key, any write token, or any model key. The Worker
+# runs the model and posts the review as tankster-ai-review[bot].
+#
+# This run executes no code from the reviewed repository: it reads the diff
+# through the API. Anything that runs repository code (tests, repo-declared
+# scripts) belongs in a separate job with no credentials (design §5a, C1).
+name: ai-review-runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: Job id minted by the Worker. Useless without the Worker's record of it.
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: ai-review-runner-${{ inputs.job }}
+  cancel-in-progress: false
+
+jobs:
+  review:
+    name: Review
+    # This repository is public: GitHub-hosted runners are free and unlimited
+    # here, and the org's own runners refuse public repositories.
+    runs-on: ubuntu-latest # hosted-only: public repository
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+    steps:
+      - name: Run the job
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          # Passed as data, never interpolated into the script.
+          JOB: ${{ inputs.job }}
+        with:
+          # The script below is tested as-is by worker/test/runner.test.js.
+          script: |
+            const AUDIENCE = "tankster-ai-review";
+            const ENDPOINT = "https://tankster-ai-review.rishi-tank.workers.dev";
+            const job = String(process.env.JOB || "");
+            if (!/^[0-9a-f]{64}\.[0-9a-f]{32}$/.test(job)) {
+              core.setFailed("This run carries no valid job id.");
+              return;
+            }
+
+            // Every call to the Worker carries a fresh OIDC token: each one is
+            // good for one request.
+            async function call(path, body) {
+              const id = await core.getIDToken(AUDIENCE);
+              const res = await fetch(`${ENDPOINT}${path}`, {
+                method: "POST",
+                headers: { authorization: `Bearer ${id}`, "content-type": "application/json" },
+                body: JSON.stringify({ job, ...body }),
+                signal: AbortSignal.timeout(12 * 60 * 1000),
+              });
+              let out;
+              try {
+                out = await res.json();
+              } catch {
+                out = { status: "failed", reason: `HTTP ${res.status} without a JSON body` };
+              }
+              return { res, out };
+            }
+
+            const session = await call("/v1/runner/session", {});
+            if (!session.res.ok || !session.out.token) {
+              core.setFailed(`The Worker refused this job: ${session.out.reason ?? `HTTP ${session.res.status}`}`);
+              return;
+            }
+            const { job: j, token } = session.out;
+            core.setSecret(token);
+            // Octokit's own logger would print request URLs (on a deprecation
+            // notice, say), and they name the PR: it says nothing here.
+            const quiet = () => {};
+            const gh = getOctokit(token, { log: { debug: quiet, info: quiet, warn: quiet, error: quiet } });
+            const [owner, repo] = j.repo.full.split("/");
+            // This repository is public, and so are its runs' logs: they say
+            // what happened, never which repository, PR, commit or model, nor
+            // what it cost. The Worker's own logs hold those. So the Worker's
+            // reasons are not printed, and no error is rethrown: a thrown
+            // Octokit error prints its request URL, which names the PR.
+            try {
+              const { data: pr } = await gh.rest.pulls.get({ owner, repo, pull_number: j.pr });
+              if (pr.state !== "open") {
+                core.notice(`The pull request is ${pr.state}; nothing to review.`);
+                return;
+              }
+
+              // Incremental when the last reviewed commit is still behind the
+              // head (no force-push since): only what changed after it.
+              let files = null;
+              let since = null;
+              if (j.since && j.since !== pr.head.sha) {
+                try {
+                  const { data: cmp } = await gh.rest.repos.compareCommitsWithBasehead({
+                    owner, repo, basehead: `${j.since}...${pr.head.sha}`,
+                  });
+                  if (cmp.status === "ahead") {
+                    files = cmp.files ?? [];
+                    since = j.since;
+                  }
+                } catch (e) {
+                  if (e.status !== 404) throw e;
+                }
+              }
+              files ??= await gh.paginate(gh.rest.pulls.listFiles, { owner, repo, pull_number: j.pr, per_page: 100 });
+
+              // The Worker has 10 ms of CPU: send it little more than it reads.
+              const PER_FILE = 20_000;
+              let room = 120_000;
+              const payload = {
+                head_sha: pr.head.sha,
+                title: pr.title,
+                body: pr.body ?? "",
+                since,
+                files: files.map((f) => {
+                  const out = { filename: f.filename, status: f.status, additions: f.additions, deletions: f.deletions };
+                  if (typeof f.patch !== "string") return out;
+                  const patch = f.patch.length > PER_FILE ? f.patch.slice(0, PER_FILE) : f.patch;
+                  if (patch.length > room) return { ...out, patch_omitted: true };
+                  room -= patch.length;
+                  return { ...out, patch };
+                }),
+              };
+
+              const { res, out } = await call("/v1/runner/review", payload);
+              if (res.status === 409) core.notice("This commit was already reviewed.");
+              else if (res.status === 429) core.warning(`Review deferred: no model has quota now. It is queued and runs again after ${out.resets_at}.`);
+              else if (res.status === 503) core.warning("Review not run yet. It is queued and tried again in about 5 minutes.");
+              else if (res.status === 502) core.warning("Review failed. It is queued and tried again in about 15 minutes (3 tries in all).");
+              else if (res.ok && out.status === "skipped") core.notice("Nothing to review.");
+              else if (res.ok && out.status === "reviewed") core.notice(`Reviewed: ${out.inline ?? 0} inline comment(s).`);
+              else core.setFailed(`Review failed (HTTP ${res.status}).`);
+            } catch (e) {
+              core.setFailed(e?.status ? `A GitHub API call failed (HTTP ${e.status}).` : `The run failed (${e?.name ?? "Error"}).`);
+            } finally {
+              // The token dies with the run, whatever happened.
+              await gh.request("DELETE /installation/token").catch(() => {});
+            }
