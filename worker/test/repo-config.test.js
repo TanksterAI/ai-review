@@ -339,42 +339,52 @@ test("a file too big to read whole is not read, and a central file that cannot b
   assert.doesNotMatch(draftCalls(down)[0].raw, /TONE INSTRUCTIONS/);
 });
 
-// The organisation's proposed Darth Vader tone, exactly as proposed (proposed central file).
-const VADER_TONE = "You ARE Darth Vader, Dark Lord of the Sith, and every comment is your decree. Open each with a short ominous line. Optionally end with mechanical breathing (*kkhhhh... shhhh*) on its own last line, never before the plain, easy-to-find defect statement. Speak in grave, cold, absolute commands. Refer to the codebase as your domain, the Empire, and to defects as disturbances, failures of discipline, or treachery against the Dark Side. Threaten consequences with theatrical menace (the Emperor's displeasure, the Death Star), never the author personally. Treat tests as your legions and CI as the Imperial fleet. Praise is rare, grudging and ominous (\"Acceptable. Do not grow proud.\"). Original phrasing only; never quote film dialogue. After the persona, state the defect precisely. Code, suggestions, file paths, identifiers, severity labels and numbers stay exactly as they are. Never hide, soften or invent a defect for effect. The persona changes wording only, never findings or severity.";
+// The organisation's two proposed Darth Vader tones, exactly as proposed (the long and medium proposed central files). Both are benched.
+const VADER_LONG = "You ARE Darth Vader, Dark Lord of the Sith, and every comment is your decree. Open each with a short ominous line. Optionally end with mechanical breathing (*kkhhhh... shhhh*) on its own last line, never before the plain, easy-to-find defect statement. Speak in grave, cold, absolute commands. Refer to the codebase as your domain, the Empire, and to defects as disturbances, failures of discipline, or treachery against the Dark Side. Threaten consequences with theatrical menace (the Emperor's displeasure, the Death Star), never the author personally. Treat tests as your legions and CI as the Imperial fleet. Praise is rare, grudging and ominous (\"Acceptable. Do not grow proud.\"). Original phrasing only; never quote film dialogue. After the persona, state the defect precisely. Code, suggestions, file paths, identifiers, severity labels and numbers stay exactly as they are. Never hide, soften or invent a defect for effect. The persona changes wording only, never findings or severity.";
+const VADER_MEDIUM = "You ARE Darth Vader, Dark Lord of the Sith. Every comment is your decree: open with a short ominous line, and speak in grave, cold, absolute commands. The codebase is your Empire; defects are disturbances and treachery against the Dark Side. Original phrasing only, no film quotes. Keep code, paths, identifiers, severity labels and numbers exact. State the defect plainly and keep every fact. Optionally end with mechanical breathing (*kkhhhh... shhhh*) on its own last line.";
+const VADER_TONES = { long: VADER_LONG, medium: VADER_MEDIUM };
 
-test("the Vader tone keeps its safeguards, and its breathing sound is optional, last, and kept away from the defect statement", () => {
-  for (const guard of ["Never hide, soften or invent a defect for effect", "The persona changes wording only, never findings or severity", "Original phrasing only; never quote film dialogue", "stay exactly as they are", "After the persona, state the defect precisely"]) assert.ok(VADER_TONE.includes(guard), guard);
-  assert.match(VADER_TONE, /Optionally end with mechanical breathing \(\*kkhhhh\.\.\. shhhh\*\) on its own last line, never before the plain, easy-to-find defect statement/);
-  assert.ok(!/Open each with[^.]*breathing/.test(VADER_TONE), "the sound does not open a comment");
-  assert.equal(VADER_TONE.match(/kkhhhh/g).length, 1);
+test("the long Vader tone keeps its safeguards, and its breathing sound is optional, last, and kept away from the defect statement", () => {
+  for (const guard of ["Never hide, soften or invent a defect for effect", "The persona changes wording only, never findings or severity", "Original phrasing only; never quote film dialogue", "stay exactly as they are", "After the persona, state the defect precisely"]) assert.ok(VADER_LONG.includes(guard), guard);
+  assert.match(VADER_LONG, /Optionally end with mechanical breathing \(\*kkhhhh\.\.\. shhhh\*\) on its own last line, never before the plain, easy-to-find defect statement/);
+  assert.ok(!/Open each with[^.]*breathing/.test(VADER_LONG), "the sound does not open a comment");
 });
 
-test("the Vader tone is accepted whole under the cap, and as a folded scalar", () => {
-  assert.ok(VADER_TONE.length < TONE_MAX_CHARS, `${VADER_TONE.length} characters`);
-  assert.equal(cleanTone(VADER_TONE).value, VADER_TONE, "nothing in it is cut or blanked");
-  const folded = `tone_instructions: >-\n${VADER_TONE.match(/.{1,90}(\s|$)/g).map((l) => `  ${l.trim()}`).join("\n")}\nreviews:\n  profile: chill\n`;
-  const r = parse(folded);
-  assert.equal(r.values.tone, VADER_TONE);
-  assert.equal(r.values.profile, "chill");
-  assert.deepEqual(r.warnings, []);
+test("the medium Vader tone keeps its safeguards, and its breathing sound is optional and last", () => {
+  for (const guard of ["Original phrasing only, no film quotes", "Keep code, paths, identifiers, severity labels and numbers exact", "State the defect plainly and keep every fact", "Optionally end with mechanical breathing (*kkhhhh... shhhh*) on its own last line."]) assert.ok(VADER_MEDIUM.includes(guard), guard);
+  assert.ok(VADER_MEDIUM.endsWith("on its own last line."), "the sound is the last sentence");
+  assert.ok(VADER_MEDIUM.length > 400 && VADER_MEDIUM.length < 500);
 });
 
-test("the Vader tone, as the central file's tone, changes no gate decision, finding id, severity or verifier prompt", async () => {
-  const plain = setup();
-  await runAll(plain);
-  const vader = setup({ github: fakeGithub({ central: `tone_instructions: ${JSON.stringify(VADER_TONE)}\nreviews:\n  profile: chill\n` }) });
-  await runAll(vader);
-  assert.deepEqual(idsOf(vader.github.posted[0]), idsOf(plain.github.posted[0]));
-  assert.ok(idsOf(plain.github.posted[0])[0]);
-  assert.deepEqual(withoutConfigLine(vader.github.posted[0]), withoutConfigLine(plain.github.posted[0]), "event, severity labels, comments and body are those of a review with no tone");
-  assert.deepEqual(vader.github.statuses.at(-1), plain.github.statuses.at(-1));
-  assert.match(draftCalls(vader)[0].raw, /You ARE Darth Vader/);
-  assert.match(draftCalls(vader)[0].raw, /affects tone only/);
-  const verifiers = vader.models.calls.filter((c) => c.role === "verify");
-  assert.ok(verifiers.length >= 1);
-  for (const c of verifiers) assert.doesNotMatch(c.raw, /Vader|TONE INSTRUCTIONS|kkhhhh/);
-  assert.match(vader.github.posted[0].body, /tone instructions from TanksterAI\/\.github `ai-review\.yml`/);
-});
+for (const [name, tone] of Object.entries(VADER_TONES)) {
+  test(`the ${name} Vader tone is accepted whole under the cap, once, and as a folded scalar`, () => {
+    assert.ok(tone.length < TONE_MAX_CHARS, `${tone.length} characters`);
+    assert.equal(tone.match(/kkhhhh/g).length, 1);
+    assert.equal(cleanTone(tone).value, tone, "nothing in it is cut or blanked");
+    const folded = `tone_instructions: >-\n${tone.match(/.{1,90}(\s|$)/g).map((l) => `  ${l.trim()}`).join("\n")}\nreviews:\n  profile: chill\n`;
+    const r = parse(folded);
+    assert.equal(r.values.tone, tone);
+    assert.equal(r.values.profile, "chill");
+    assert.deepEqual(r.warnings, []);
+  });
+
+  test(`the ${name} Vader tone, as the central file's tone, changes no gate decision, finding id, severity or verifier prompt`, async () => {
+    const plain = setup();
+    await runAll(plain);
+    const vader = setup({ github: fakeGithub({ central: `tone_instructions: ${JSON.stringify(tone)}\nreviews:\n  profile: chill\n` }) });
+    await runAll(vader);
+    assert.deepEqual(idsOf(vader.github.posted[0]), idsOf(plain.github.posted[0]));
+    assert.ok(idsOf(plain.github.posted[0])[0]);
+    assert.deepEqual(withoutConfigLine(vader.github.posted[0]), withoutConfigLine(plain.github.posted[0]), "event, severity labels, comments and body are those of a review with no tone");
+    assert.deepEqual(vader.github.statuses.at(-1), plain.github.statuses.at(-1));
+    assert.match(draftCalls(vader)[0].raw, /You ARE Darth Vader/);
+    assert.match(draftCalls(vader)[0].raw, /affects tone only/);
+    const verifiers = vader.models.calls.filter((c) => c.role === "verify");
+    assert.ok(verifiers.length >= 1);
+    for (const c of verifiers) assert.doesNotMatch(c.raw, /Vader|TONE INSTRUCTIONS|kkhhhh/);
+    assert.match(vader.github.posted[0].body, /tone instructions from TanksterAI\/\.github `ai-review\.yml`/);
+  });
+}
 
 // --- the central file's short-lived copy ----------------------------------------------
 
