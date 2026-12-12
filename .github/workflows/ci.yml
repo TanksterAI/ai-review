@@ -1,6 +1,6 @@
 # Unit tests: the Worker (OIDC verification, budget, prompt and review
-# building) and the reusable workflow's script, run as written. No
-# dependencies to install, and no Node to download.
+# building) and the reusable workflow's script, run as written. One
+# dependency to install (yaml); no Node to download.
 name: ci
 
 on:
@@ -27,6 +27,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The Worker's one dependency (yaml, pinned exactly in package-lock.json), for
+      # the per-repository settings file. No install scripts run.
+      - name: Install dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
       # The tests run on the Node 24 the runner ships for JavaScript actions
       # (github-script's process.execPath), so no toolchain is installed.
       - name: Test

@@ -52,6 +52,8 @@ import { isRefusal } from "./effects.js";
 import { DEFAULT_SLUG } from "./webhook.js";
 import { createMemory, searchTerms } from "./memory.js";
 import { buildContext, cleanBody, renderContext } from "./conversation.js";
+import { CENTRAL_FILE, CENTRAL_REPO, CONFIG_FILE, CONFIG_MAX_BYTES, configurationLine, parseConfigText, resolveSettings } from "./repo-config.js";
+import { readCentral, recordSettings } from "./settings-state.js";
 
 // KV key of the drafters the nightly evaluation demoted (eval-run.js writes it).
 // Kept here so the review path does not import the evaluation.
@@ -351,6 +353,7 @@ export async function stepRun(ctx, id) {
     if (run.stage === "files") return await stageFiles(counted, run, save);
     if (run.stage === "content") return await stageContent(counted, run, save);
     if (run.stage === "conversation") return await stageConversation(counted, run, save);
+    if (run.stage === "settings") return await stageSettings(counted, run, save);
     if (run.stage === "plan") return await stagePlan(counted, run, save);
     if (run.stage === "context") return await stageContext(counted, run, save);
     if (run.stage === "draft") return await stageDraft(counted, run, save);
@@ -583,7 +586,7 @@ async function stageContent(ctx, run, save) {
   }
   // Reading the conversation and the checks comes first when this deployment
   // can (older fakes and the runner paths cannot, and go straight on).
-  run.stage = ctx.cfg.conversationMode !== "off" && typeof ctx.fx.conversation === "function" ? "conversation" : "plan";
+  run.stage = ctx.cfg.conversationMode !== "off" && typeof ctx.fx.conversation === "function" ? "conversation" : "settings";
   await save(run);
   return ctx.deps.now();
 }
@@ -624,6 +627,60 @@ async function stageConversation(ctx, run, save) {
       } catch { /* the review goes on without */ }
     }
   }
+  run.stage = "settings";
+  await save(run);
+  return ctx.deps.now();
+}
+
+// The repository's settings (repo-config.js), read once per run: its own
+// .ai-review.yml at the pull request's BASE commit, and, when the repository has
+// none (or its file says `inheritance: true`), the organisation's central file on
+// the default branch of TanksterAI/.github. Nothing is read from the head. A read
+// that fails is a warning in the review and the next layer applies: a settings file
+// can change how a review is worded and placed, never whether it is made.
+async function stageSettings(ctx, run, save) {
+  const { fx } = ctx;
+  const failed = (what, e) => {
+    ctx.deps.log?.({ ev: "settings_read_failed", what, error: String(e?.message ?? e).slice(0, 160) });
+    return { found: false, values: {}, warnings: [`${what} could not be read this time; the next layer applies`], kinds: ["unreadable"] };
+  };
+  const decode = (bytes, where) => {
+    try { return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes) }; } catch { return { warn: `${where}: it is not UTF-8 text; none of it was read` }; }
+  };
+  let repo = { found: false, values: {}, warnings: [] };
+  const repoWhere = `\`${CONFIG_FILE}\``;
+  if (run.baseSha && typeof fx.fileSha === "function" && typeof fx.blob === "function") {
+    try {
+      const sha = await fx.fileSha(run.repo.full, CONFIG_FILE, run.baseSha);
+      const blob = sha ? await fx.blob(run.repo.full, sha, { maxBytes: CONFIG_MAX_BYTES }) : null;
+      if (blob?.tooLarge || (blob && blob.size > CONFIG_MAX_BYTES)) repo = { found: true, values: {}, warnings: [`${repoWhere}: it is over ${CONFIG_MAX_BYTES} bytes, so none of it was read`] };
+      else if (blob) {
+        const d = decode(blob.bytes, repoWhere);
+        repo = d.warn ? { found: true, values: {}, warnings: [d.warn] } : { found: true, ...parseConfigText(d.text, repoWhere) };
+      }
+    } catch (e) { repo = failed(repoWhere, e); }
+  }
+  let central = null;
+  let centralOutcome = null;
+  // The central file applies to a repository with no file of its own, or one that asks to inherit it.
+  if ((!repo.found || repo.values.inheritance === true) && typeof fx.file === "function") {
+    const where = `${CENTRAL_REPO} \`${CENTRAL_FILE}\``;
+    try {
+      // A short-lived copy first (settings-state.js); a stale copy stands in when GitHub cannot be asked.
+      const got = await readCentral({ kv: ctx.env.LEDGER, read: (r, p) => fx.file(r, p), repo: CENTRAL_REPO, path: CENTRAL_FILE, now: ctx.deps.now() });
+      centralOutcome = got.outcome;
+      central = typeof got.text === "string" ? { found: true, ...parseConfigText(got.text, where, { central: true }) } : { found: false, values: {}, warnings: [], kinds: [] };
+      if (got.outcome === "stale") {
+        central.warnings = [...central.warnings, `${where} could not be read this time; a copy from ${Math.max(1, Math.round(got.staleMs / 60_000))} minutes ago was used`];
+        central.kinds = [...central.kinds, "central_stale"];
+      }
+    } catch (e) { central = failed(where, e); centralOutcome = "failed"; }
+  }
+  const settings = resolveSettings({ repo, central, worker: ctx.cfg.profile });
+  // Counts only, no text (settings-state.js, /healthz).
+  await recordSettings({ kv: ctx.env.LEDGER, now: ctx.deps.now(), settings, centralOutcome });
+  ctx.deps.log?.({ ev: "settings", tone: settings.from.tone ?? "none", profile: settings.from.profile, central: centralOutcome, warnings: settings.kinds.length });
+  run.settings = { tone: settings.tone, profile: settings.profile, line: configurationLine(settings) };
   run.stage = "plan";
   await save(run);
   return ctx.deps.now();
@@ -973,7 +1030,7 @@ async function stageDraft(ctx, run, save) {
     const prepared = batchPrepared(asPlan(plan, batches), i);
     const context = await contextOf(ctx, run, prepared);
     const tag = randomTag();
-    const { instructions, input } = buildPrompt({ repository: run.repo.full, title: run.title, body: run.body, prepared, tag, pass: { index: i + 1, total: batches.length }, context, refute: ctx.env.REFUTE_CHECKS === "on", conversation: renderContext(conversationBuilt, { tag, max: ctx.cfg.conversationChars }).text });
+    const { instructions, input } = buildPrompt({ repository: run.repo.full, title: run.title, body: run.body, prepared, tag, pass: { index: i + 1, total: batches.length }, context, refute: ctx.env.REFUTE_CHECKS === "on", conversation: renderContext(conversationBuilt, { tag, max: ctx.cfg.conversationChars }).text, tone: run.settings?.tone ?? "" });
     const chars = instructions.length + input.length;
     const providers = createProviders(bctx.env, ctx.cfg, rotatedChain(chain, i + (b.stalls ?? 0), demoted), bctx.deps);
     const d = await draftWithChain({ providers, instructions, modelInput: input, chars, cfg: ctx.cfg, deps: bctx.deps, started, repository: run.repo.full, pr: run.pr, budget: mine });
@@ -1213,7 +1270,7 @@ async function stagePost(ctx, run, save) {
     answer: null, classified: merged.shown, hidden: merged.hidden,
     prepared: { included: coveredPaths, omitted: plan.skipped, uncovered, chars: plan.chars, coverage: { ...cov, passes: batches.length } },
     verification: merged.verification,
-    meta: { model: modelOf(ids[0]?.[0] ?? ""), modelLine, costLine, contextLine: ctx.cfg.contextChars > 0 ? contextAbout(contextShown(run, batches)) : contextLine({ off: true }), conversationLine, again: ctx.again, headSha: run.headSha, since: run.since ?? null, profile: ctx.cfg.profile },
+    meta: { model: modelOf(ids[0]?.[0] ?? ""), modelLine, costLine, contextLine: ctx.cfg.contextChars > 0 ? contextAbout(contextShown(run, batches)) : contextLine({ off: true }), conversationLine, again: ctx.again, headSha: run.headSha, since: run.since ?? null, profile: run.settings?.profile ?? ctx.cfg.profile, configLine: run.settings?.line ?? null },
   });
   let { body: text, comments } = review;
   if (run.since) {
