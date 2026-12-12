@@ -31,6 +31,8 @@ export const TONE_MAX_CHARS = 1000;
 // Nesting a settings file may have (the real file is two deep).
 const MAX_DEPTH = 6;
 const MAX_WARNINGS = 8;
+// The kinds of warning there are, which is all /healthz ever counts.
+export const WARNING_KINDS = ["oversized", "invalid_yaml", "forbidden_yaml", "too_deep", "unknown_key", "tone_invalid", "tone_too_long", "profile_invalid", "inheritance_invalid", "language_ignored", "unreadable", "central_stale"];
 
 const KNOWN_TOP = new Set(["tone_instructions", "language", "inheritance", "reviews"]);
 const KNOWN_REVIEWS = new Set(["profile"]);
@@ -85,53 +87,58 @@ const depthOf = (v) => {
  */
 export function parseConfigText(text, where, { central = false } = {}) {
   const warnings = [];
-  const warn = (t) => { if (warnings.length < MAX_WARNINGS) warnings.push(clean(`${where}: ${t}`)); };
-  const out = { values: {}, warnings };
+  const kinds = [];
+  // kind: one of WARNING_KINDS, for the counters (never any of the file's text).
+  const warn = (kind, t) => {
+    if (kinds.length < MAX_WARNINGS) kinds.push(kind);
+    if (warnings.length < MAX_WARNINGS) warnings.push(clean(`${where}: ${t}`));
+  };
+  const out = { values: {}, warnings, kinds };
   const source = String(text ?? "").replace(/^﻿/, "");
   if (new TextEncoder().encode(source).length > CONFIG_MAX_BYTES) {
-    warn(`it is over ${CONFIG_MAX_BYTES} bytes, so none of it was read`);
+    warn("oversized", `it is over ${CONFIG_MAX_BYTES} bytes, so none of it was read`);
     return out;
   }
   let js;
   try {
     // core: the YAML 1.2 core schema, no custom tags. maxAliasCount 0: no alias at all, so no expansion.
     const docs = parseAllDocuments(source, { schema: "core", version: "1.2", merge: false, customTags: [], maxAliasCount: 0, uniqueKeys: true, prettyErrors: false, logLevel: "silent" });
-    if (docs.length > 1) { warn("it holds more than one YAML document; none of it was read"); return out; }
+    if (docs.length > 1) { warn("invalid_yaml", "it holds more than one YAML document; none of it was read"); return out; }
     const doc = docs[0];
     if (!doc) return out;
-    if (doc.errors.length) { warn(`it is not valid YAML (${plainName(doc.errors[0].code ?? "error")}); none of it was read`); return out; }
-    if (doc.warnings.length) { warn(`it uses a YAML tag (${plainName(doc.warnings[0].code ?? "tag")}); tags are not allowed, so none of it was read`); return out; }
+    if (doc.errors.length) { warn("invalid_yaml", `it is not valid YAML (${plainName(doc.errors[0].code ?? "error")}); none of it was read`); return out; }
+    if (doc.warnings.length) { warn("forbidden_yaml", `it uses a YAML tag (${plainName(doc.warnings[0].code ?? "tag")}); tags are not allowed, so none of it was read`); return out; }
     js = doc.toJS({ maxAliasCount: 0 });
   } catch (e) {
-    warn(/alias/i.test(String(e?.message)) ? "it uses a YAML alias; aliases are not allowed, so none of it was read" : "it could not be parsed; none of it was read");
+    { const alias = /alias/i.test(String(e?.message)); warn(alias ? "forbidden_yaml" : "invalid_yaml", alias ? "it uses a YAML alias; aliases are not allowed, so none of it was read" : "it could not be parsed; none of it was read"); }
     return out;
   }
   if (js === null || js === undefined) return out; // an empty file, or only comments
-  if (typeof js !== "object" || Array.isArray(js)) { warn("the top level must be a mapping of keys; none of it was read"); return out; }
-  if (depthOf(js) > MAX_DEPTH) { warn(`it nests deeper than ${MAX_DEPTH} levels; none of it was read`); return out; }
+  if (typeof js !== "object" || Array.isArray(js)) { warn("invalid_yaml", "the top level must be a mapping of keys; none of it was read"); return out; }
+  if (depthOf(js) > MAX_DEPTH) { warn("too_deep", `it nests deeper than ${MAX_DEPTH} levels; none of it was read`); return out; }
   const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
-  for (const k of Object.keys(js)) if (!KNOWN_TOP.has(k)) warn(`unknown key \`${plainName(k)}\` ignored`);
+  for (const k of Object.keys(js)) if (!KNOWN_TOP.has(k)) warn("unknown_key", `unknown key \`${plainName(k)}\` ignored`);
   if (has(js, "tone_instructions")) {
     const t = cleanTone(js.tone_instructions);
-    if (t.problem) warn(`tone_instructions ${t.problem}; no tone is used from it`);
+    if (t.problem) warn(t.value === null && /characters; the limit/.test(t.problem) ? "tone_too_long" : "tone_invalid", `tone_instructions ${t.problem}; no tone is used from it`);
     else if (t.value) out.values.tone = t.value;
   }
-  if (has(js, "language")) warn("language is accepted for CodeRabbit's file format but not applied yet");
+  if (has(js, "language")) warn("language_ignored", "language is accepted for CodeRabbit's file format but not applied yet");
   if (has(js, "inheritance")) {
-    if (typeof js.inheritance !== "boolean") warn("inheritance must be true or false; it is treated as false");
-    else if (central) warn("inheritance has no meaning in the central file; ignored");
+    if (typeof js.inheritance !== "boolean") warn("inheritance_invalid", "inheritance must be true or false; it is treated as false");
+    else if (central) warn("inheritance_invalid", "inheritance has no meaning in the central file; ignored");
     else out.values.inheritance = js.inheritance;
   }
   if (has(js, "reviews")) {
     const r = js.reviews;
     if (r === null || typeof r !== "object" || Array.isArray(r)) {
-      warn("reviews must be a mapping; ignored");
+      warn("unknown_key", "reviews must be a mapping; ignored");
     } else {
-      for (const k of Object.keys(r)) if (!KNOWN_REVIEWS.has(k)) warn(`unknown key \`reviews.${plainName(k)}\` ignored`);
+      for (const k of Object.keys(r)) if (!KNOWN_REVIEWS.has(k)) warn("unknown_key", `unknown key \`reviews.${plainName(k)}\` ignored`);
       if (has(r, "profile")) {
         if (typeof r.profile === "string" && PROFILES.includes(r.profile)) out.values.profile = r.profile;
-        else warn(`reviews.profile must be one of ${PROFILES.join(", ")}; ignored`);
+        else warn("profile_invalid", `reviews.profile must be one of ${PROFILES.join(", ")}; ignored`);
       }
     }
   }
@@ -146,6 +153,7 @@ export function parseConfigText(text, where, { central = false } = {}) {
  */
 export function resolveSettings({ repo = null, central = null, worker }) {
   const warnings = [...(repo?.warnings ?? []), ...(central?.warnings ?? [])];
+  const kinds = [...(repo?.kinds ?? []), ...(central?.kinds ?? [])];
   const repoFound = Boolean(repo?.found);
   const centralFound = Boolean(central?.found);
   const inherit = repoFound && repo.values?.inheritance === true;
@@ -164,6 +172,7 @@ export function resolveSettings({ repo = null, central = null, worker }) {
     profile: profile.value ?? worker,
     from: { tone: tone.from, profile: profile.from ?? "worker" },
     warnings,
+    kinds,
     read: { repo: repoFound, central: centralFound, inheritance: inherit },
   };
 }

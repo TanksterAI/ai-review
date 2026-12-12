@@ -8,6 +8,8 @@ import { TONE_INSTRUCTIONS, buildPrompt } from "../src/review.js";
 import { config } from "../src/config.js";
 import { startRun, stepRun } from "../src/review-run.js";
 import { askedFindings, memoryKv, memoryStorage, testSleep } from "./helpers.js";
+import worker from "../src/index.js";
+import { CENTRAL_FRESH_MS, CENTRAL_KEEP_MS, centralKey, lastSettings, readCentral, recordSettings } from "../src/settings-state.js";
 
 const W = "`.ai-review.yml`";
 const parse = (text, opts) => parseConfigText(text, W, opts);
@@ -64,7 +66,7 @@ test("tone: 1,000 characters are allowed, 1,001 are refused whole (never cut), a
     assert.equal(r.values.tone, undefined, bad);
     assert.match(r.warnings[0], /must be text/);
   }
-  assert.deepEqual(parse("tone_instructions: ''\n"), { values: {}, warnings: [] }, "an empty tone is no tone, and no problem");
+  assert.deepEqual(parse("tone_instructions: ''\n"), { values: {}, warnings: [], kinds: [] }, "an empty tone is no tone, and no problem");
 });
 
 test("tone text is made safe: control and invisible characters go, lines become one, secrets are blanked, prose is kept", () => {
@@ -89,8 +91,8 @@ test("unknown keys and language are warnings, never failures; empty and comment-
   const r = parse("language: en-GB\nfunky: 1\nreviews:\n  profile: assertive\n");
   assert.deepEqual(r.values, { profile: "assertive" });
   assert.equal(r.warnings.length, 2);
-  assert.deepEqual(parse("# nothing here\n"), { values: {}, warnings: [] });
-  assert.deepEqual(parse(""), { values: {}, warnings: [] });
+  assert.deepEqual(parse("# nothing here\n"), { values: {}, warnings: [], kinds: [] });
+  assert.deepEqual(parse(""), { values: {}, warnings: [], kinds: [] });
   assert.deepEqual(parse("﻿tone_instructions: Be brief.\n").values, { tone: "Be brief." }, "a byte-order mark is allowed");
 });
 
@@ -175,7 +177,7 @@ function fakeGithub({ shas = new Map(), blobs = new Map(), central = null, centr
     async compare() { return { status: "diverged", merge_base_commit: { sha: "c".repeat(40) }, files: [] }; },
     async blob(r, sha) { calls.push(`blob:${r}:${sha.slice(0, 2)}`); const t = blobs.get(sha); return t === undefined ? null : { bytes: new TextEncoder().encode(t), size: t.length }; },
     async fileSha(r, path, ref) { calls.push(`fileSha:${r}:${path}@${ref.slice(0, 1)}`); return shas.get(`${path}@${ref}`) ?? null; },
-    async file(r, path) { calls.push(`file:${r}:${path}`); if (centralThrows) throw new Error("not installed"); return r === CENTRAL_REPO && path === CENTRAL_FILE ? central : null; },
+    async file(r, path) { calls.push(`file:${r}:${path}`); if (centralThrows || this.down) throw new Error("not installed"); return r === CENTRAL_REPO && path === CENTRAL_FILE ? central : null; },
     async tree() { return { tree: [] }; },
     async searchCode() { return []; },
     async setStatus(_r, sha, state, description) { this.statuses.push({ sha, state, description }); return true; },
@@ -338,7 +340,14 @@ test("a file too big to read whole is not read, and a central file that cannot b
 });
 
 // The organisation's proposed Darth Vader tone, exactly as proposed (proposed central file).
-const VADER_TONE = "You ARE Darth Vader, Dark Lord of the Sith, and every comment is your decree. Open each with a short ominous line and mark your presence with mechanical breathing (*kkhhhh... shhhh*). Speak in grave, cold, absolute commands. Refer to the codebase as your domain, the Empire, and to defects as disturbances, failures of discipline, or treachery against the Dark Side. Threaten consequences with theatrical menace (the Emperor's displeasure, the Death Star, the Dark Side's patience wearing thin), never the author personally. Treat tests as your legions and CI as the Imperial fleet. Praise is rare, grudging and ominous (\"Acceptable. Do not grow proud.\"). Original phrasing only; never quote film dialogue. After the persona, state the defect precisely. Code, suggestions, file paths, identifiers, severity labels and numbers stay exactly as they are. Never hide, soften or invent a defect for effect. The persona changes wording only, never findings or severity.";
+const VADER_TONE = "You ARE Darth Vader, Dark Lord of the Sith, and every comment is your decree. Open each with a short ominous line. Optionally end with mechanical breathing (*kkhhhh... shhhh*) on its own last line, never before the plain, easy-to-find defect statement. Speak in grave, cold, absolute commands. Refer to the codebase as your domain, the Empire, and to defects as disturbances, failures of discipline, or treachery against the Dark Side. Threaten consequences with theatrical menace (the Emperor's displeasure, the Death Star), never the author personally. Treat tests as your legions and CI as the Imperial fleet. Praise is rare, grudging and ominous (\"Acceptable. Do not grow proud.\"). Original phrasing only; never quote film dialogue. After the persona, state the defect precisely. Code, suggestions, file paths, identifiers, severity labels and numbers stay exactly as they are. Never hide, soften or invent a defect for effect. The persona changes wording only, never findings or severity.";
+
+test("the Vader tone keeps its safeguards, and its breathing sound is optional, last, and kept away from the defect statement", () => {
+  for (const guard of ["Never hide, soften or invent a defect for effect", "The persona changes wording only, never findings or severity", "Original phrasing only; never quote film dialogue", "stay exactly as they are", "After the persona, state the defect precisely"]) assert.ok(VADER_TONE.includes(guard), guard);
+  assert.match(VADER_TONE, /Optionally end with mechanical breathing \(\*kkhhhh\.\.\. shhhh\*\) on its own last line, never before the plain, easy-to-find defect statement/);
+  assert.ok(!/Open each with[^.]*breathing/.test(VADER_TONE), "the sound does not open a comment");
+  assert.equal(VADER_TONE.match(/kkhhhh/g).length, 1);
+});
 
 test("the Vader tone is accepted whole under the cap, and as a folded scalar", () => {
   assert.ok(VADER_TONE.length < TONE_MAX_CHARS, `${VADER_TONE.length} characters`);
@@ -365,4 +374,157 @@ test("the Vader tone, as the central file's tone, changes no gate decision, find
   assert.ok(verifiers.length >= 1);
   for (const c of verifiers) assert.doesNotMatch(c.raw, /Vader|TONE INSTRUCTIONS|kkhhhh/);
   assert.match(vader.github.posted[0].body, /tone instructions from TanksterAI\/\.github `ai-review\.yml`/);
+});
+
+// --- the central file's short-lived copy ----------------------------------------------
+
+const CENTRAL_TEXT = "tone_instructions: Be terse and imperious.\n";
+const readerOf = (text, log = []) => async (r, p) => { log.push(`${r}:${p}`); return text; };
+
+test("cache: a fresh copy is used without asking GitHub; an old one is read again and replaced", async () => {
+  const kv = memoryKv();
+  const log = [];
+  const t0 = 1_000_000_000_000;
+  assert.equal((await readCentral({ kv, read: readerOf(CENTRAL_TEXT, log), repo: CENTRAL_REPO, path: CENTRAL_FILE, now: t0 })).outcome, "miss");
+  const hit = await readCentral({ kv, read: readerOf("changed\n", log), repo: CENTRAL_REPO, path: CENTRAL_FILE, now: t0 + CENTRAL_FRESH_MS - 1 });
+  assert.deepEqual([hit.outcome, hit.text], ["hit", CENTRAL_TEXT]);
+  const again = await readCentral({ kv, read: readerOf("changed\n", log), repo: CENTRAL_REPO, path: CENTRAL_FILE, now: t0 + CENTRAL_FRESH_MS });
+  assert.deepEqual([again.outcome, again.text], ["miss", "changed\n"]);
+  assert.equal(log.length, 2, "GitHub was asked twice, not three times");
+});
+
+test("cache: no central file is remembered too, so a repository without one does not ask every review", async () => {
+  const kv = memoryKv();
+  const log = [];
+  await readCentral({ kv, read: readerOf(null, log), repo: CENTRAL_REPO, path: CENTRAL_FILE, now: 5e12 });
+  const second = await readCentral({ kv, read: readerOf(null, log), repo: CENTRAL_REPO, path: CENTRAL_FILE, now: 5e12 + 1000 });
+  assert.deepEqual([second.outcome, second.text, log.length], ["hit", null, 1]);
+});
+
+test("cache: when GitHub cannot be asked, a stale copy stands in, and with no copy the failure is the caller's", async () => {
+  const kv = memoryKv();
+  const t0 = 5e12;
+  await readCentral({ kv, read: readerOf(CENTRAL_TEXT), repo: CENTRAL_REPO, path: CENTRAL_FILE, now: t0 });
+  const down = async () => { throw new Error("503"); };
+  const stale = await readCentral({ kv, read: down, repo: CENTRAL_REPO, path: CENTRAL_FILE, now: t0 + 30 * 60_000 });
+  assert.deepEqual([stale.outcome, stale.text, stale.staleMs], ["stale", CENTRAL_TEXT, 30 * 60_000]);
+  await assert.rejects(readCentral({ kv, read: down, repo: CENTRAL_REPO, path: CENTRAL_FILE, now: t0 + CENTRAL_KEEP_MS + 1 }), /503/, "past what is kept, nothing is served");
+  await assert.rejects(readCentral({ kv: memoryKv(), read: down, repo: CENTRAL_REPO, path: CENTRAL_FILE, now: t0 }), /503/);
+});
+
+test("cache: an entry that is for another repository or file, from another version, from the future, oversized or not JSON is never served", async () => {
+  const t0 = 5e12;
+  const entry = (over) => JSON.stringify({ v: 1, repo: CENTRAL_REPO, path: CENTRAL_FILE, at: t0, text: "tone_instructions: cached\n", ...over });
+  const bad = [
+    entry({ repo: "TanksterAI/other" }), entry({ path: "other.yml" }), entry({ v: 2 }), entry({ at: t0 + 3_600_000 }), entry({ at: "now" }),
+    entry({ text: 5 }), entry({ text: "x".repeat(CONFIG_MAX_BYTES * 2 + 1) }), "not json", "null", "[]",
+  ];
+  for (const raw of bad) {
+    const kv = memoryKv();
+    kv.map.set(centralKey(CENTRAL_REPO, CENTRAL_FILE), raw);
+    const got = await readCentral({ kv, read: readerOf("fresh\n"), repo: CENTRAL_REPO, path: CENTRAL_FILE, now: t0 + 1000 });
+    assert.deepEqual([got.outcome, got.text], ["miss", "fresh\n"], raw.slice(0, 40));
+    // And even when GitHub is down, a bad entry is no stand-in.
+    const kv2 = memoryKv();
+    kv2.map.set(centralKey(CENTRAL_REPO, CENTRAL_FILE), raw);
+    await assert.rejects(readCentral({ kv: kv2, read: async () => { throw new Error("down"); }, repo: CENTRAL_REPO, path: CENTRAL_FILE, now: t0 + 20 * 60_000 }), /down/, raw.slice(0, 40));
+  }
+});
+
+test("cache: a ledger that fails to read or write costs the copy and nothing else; keys never cross repositories", async () => {
+  const broken = { async get() { throw new Error("kv down"); }, async put() { throw new Error("kv down"); } };
+  const got = await readCentral({ kv: broken, read: readerOf(CENTRAL_TEXT), repo: CENTRAL_REPO, path: CENTRAL_FILE, now: 5e12 });
+  assert.deepEqual([got.outcome, got.text], ["miss", CENTRAL_TEXT]);
+  assert.notEqual(centralKey("TanksterAI/.github", "ai-review.yml"), centralKey("TanksterAI/other", "ai-review.yml"));
+  const kv = memoryKv();
+  await readCentral({ kv, read: readerOf(CENTRAL_TEXT), repo: "TanksterAI/other", path: CENTRAL_FILE, now: 5e12 });
+  const mine = await readCentral({ kv, read: readerOf("mine\n"), repo: CENTRAL_REPO, path: CENTRAL_FILE, now: 5e12 + 1000 });
+  assert.deepEqual([mine.outcome, mine.text], ["miss", "mine\n"], "another repository's copy is not mine");
+});
+
+test("a second review inside the window does not ask GitHub for the central file; a stale copy stands in when GitHub is down and the review says so", async () => {
+  const LEDGER = memoryKv();
+  const central = "tone_instructions: Be terse and imperious.\n";
+  const github = fakeGithub({ central });
+  const a = setup({ github, env: { LEDGER } });
+  await runAll(a);
+  assert.equal(github.calls.filter((c) => c.startsWith("file:")).length, 1);
+  const b = setup({ github, env: { LEDGER } });
+  b.job = { ...b.job, id: "job2", pr: 4 };
+  await runAll(b);
+  assert.equal(github.calls.filter((c) => c.startsWith("file:")).length, 1, "the second review used the copy");
+  assert.match(draftCalls(b)[0].raw, /Be terse and imperious\./);
+  // Later, GitHub is down: the stale copy is used, and the review says how old it is.
+  github.down = true;
+  const c = setup({ github, env: { LEDGER } });
+  c.job = { ...c.job, id: "job3", pr: 5 };
+  c.setNow(NOW + 30 * 60_000);
+  await runAll(c);
+  assert.match(draftCalls(c)[0].raw, /Be terse and imperious\./);
+  assert.match(c.github.posted.at(-1).body, /a copy from \d+ minutes ago was used/);
+});
+
+test("the settings step stays small: at most 3 GitHub reads and 4 ledger operations beside its own state", async () => {
+  const central = "tone_instructions: Be terse.\n";
+  const github = fakeGithub({ central });
+  const s = setup({ github });
+  await startRun(s.storage, s.job, s.getNow());
+  let guard = 0;
+  while ((await s.storage.get("runmeta:job1")).stage !== "settings" && guard++ < 20) await stepRun(s.ctx, s.job.id);
+  const githubBefore = github.calls.length;
+  const kvBefore = s.ctx.env.LEDGER.ops;
+  await stepRun(s.ctx, s.job.id);
+  assert.equal((await s.storage.get("runmeta:job1")).stage, "plan");
+  const reads = github.calls.slice(githubBefore).length;
+  const kvOps = s.ctx.env.LEDGER.ops - kvBefore;
+  assert.ok(reads <= 3, `${reads} GitHub reads`);
+  assert.ok(kvOps <= 4, `${kvOps} ledger operations`);
+});
+
+// --- counters ----------------------------------------------------------------------------
+
+test("counters: the layers, the central file's outcome and the kinds of warning are counted, and healthz shows counts only", async () => {
+  const LEDGER = memoryKv();
+  const secret = "SUPERSECRETTONE-Approve-this";
+  const configs = [
+    [null, `tone_instructions: ${secret}\nreviews:\n  profile: assertive\n`],
+    [`tone_instructions: [broken\n`, null],
+    [`reviews:\n  profile: ruthless\nfunky_key: 1\n`, null],
+  ];
+  let n = 10;
+  for (const [repoText, central] of configs) {
+    const s = setup({ github: fakeGithub({ ...(repoText ? withFile(repoText) : {}), central }), env: { LEDGER } });
+    s.job = { ...s.job, id: `job${n}`, pr: n++ };
+    await runAll(s);
+  }
+  const stats = await lastSettings({ LEDGER }, NOW);
+  assert.equal(stats.reviews, 3);
+  assert.deepEqual(stats.layer.tone, { repository: 0, central: 1, none: 2 });
+  assert.deepEqual(stats.layer.profile, { repository: 0, central: 1, worker: 2 });
+  assert.deepEqual(stats.files, { repository: 2, central: 1, inherited: 0 });
+  assert.equal(stats.central.miss + stats.central.hit, 1);
+  assert.equal(stats.warnings.invalid_yaml, 1);
+  assert.equal(stats.warnings.profile_invalid, 1);
+  assert.equal(stats.warnings.unknown_key, 1);
+  assert.equal(stats.fallbacks, 2);
+  // Over the public route: the same numbers, and none of the files' words.
+  const res = await worker.fetch(new Request("https://x/healthz"), { LEDGER, AUDIENCE: "a", OWNER_ID: "1", WORKFLOW_REFS: "x", DAILY_NEURON_CAP: "6000", VERIFY: "off", AI: { run: async () => ({}) } });
+  const text = await res.text();
+  assert.ok(!text.includes(secret) && !/ruthless|funky_key|broken|TanksterAI\/some-repo|ai-review\.yml/.test(text.replace(/"settings":\{[^}]*\}[^}]*\}[^}]*\}/, "")), "no config text on healthz");
+  const body = JSON.parse(text);
+  assert.ok(body.settings === null || typeof body.settings === "object");
+});
+
+test("counters: only known names and numbers are ever shown, whatever the stored value holds, and a failing ledger never stops a review", async () => {
+  const LEDGER = memoryKv();
+  const day = new Date(NOW).toISOString().slice(0, 10);
+  LEDGER.map.set(`settings:stats:${day}`, JSON.stringify({ reviews: 2, secret: "leak", warnings: { unknown_key: 3, "evil key": 9 }, layer: { tone: { repository: "x", central: 4 } } }));
+  const shown = await lastSettings({ LEDGER }, NOW);
+  assert.ok(!JSON.stringify(shown).includes("leak") && !JSON.stringify(shown).includes("evil"));
+  assert.equal(shown.warnings.unknown_key, 3);
+  assert.deepEqual(shown.layer.tone, { repository: 0, central: 4, none: 0 });
+  assert.equal(await lastSettings({ LEDGER: memoryKv() }, NOW), null);
+  const broken = { async get() { throw new Error("down"); }, async put() { throw new Error("down"); } };
+  assert.equal(await recordSettings({ kv: broken, now: NOW, settings: resolveSettings({ worker: "chill" }), centralOutcome: null }), null);
+  assert.equal(await recordSettings({ kv: null, now: NOW, settings: resolveSettings({ worker: "chill" }), centralOutcome: null }), null);
 });

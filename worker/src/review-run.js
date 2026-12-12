@@ -53,6 +53,7 @@ import { DEFAULT_SLUG } from "./webhook.js";
 import { createMemory, searchTerms } from "./memory.js";
 import { buildContext, cleanBody, renderContext } from "./conversation.js";
 import { CENTRAL_FILE, CENTRAL_REPO, CONFIG_FILE, CONFIG_MAX_BYTES, configurationLine, parseConfigText, resolveSettings } from "./repo-config.js";
+import { readCentral, recordSettings } from "./settings-state.js";
 
 // KV key of the drafters the nightly evaluation demoted (eval-run.js writes it).
 // Kept here so the review path does not import the evaluation.
@@ -641,7 +642,7 @@ async function stageSettings(ctx, run, save) {
   const { fx } = ctx;
   const failed = (what, e) => {
     ctx.deps.log?.({ ev: "settings_read_failed", what, error: String(e?.message ?? e).slice(0, 160) });
-    return { found: false, values: {}, warnings: [`${what} could not be read this time; the next layer applies`] };
+    return { found: false, values: {}, warnings: [`${what} could not be read this time; the next layer applies`], kinds: ["unreadable"] };
   };
   const decode = (bytes, where) => {
     try { return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes) }; } catch { return { warn: `${where}: it is not UTF-8 text; none of it was read` }; }
@@ -660,15 +661,25 @@ async function stageSettings(ctx, run, save) {
     } catch (e) { repo = failed(repoWhere, e); }
   }
   let central = null;
+  let centralOutcome = null;
   // The central file applies to a repository with no file of its own, or one that asks to inherit it.
   if ((!repo.found || repo.values.inheritance === true) && typeof fx.file === "function") {
     const where = `${CENTRAL_REPO} \`${CENTRAL_FILE}\``;
     try {
-      const text = await fx.file(CENTRAL_REPO, CENTRAL_FILE);
-      central = typeof text === "string" ? { found: true, ...parseConfigText(text, where, { central: true }) } : { found: false, values: {}, warnings: [] };
-    } catch (e) { central = failed(where, e); }
+      // A short-lived copy first (settings-state.js); a stale copy stands in when GitHub cannot be asked.
+      const got = await readCentral({ kv: ctx.env.LEDGER, read: (r, p) => fx.file(r, p), repo: CENTRAL_REPO, path: CENTRAL_FILE, now: ctx.deps.now() });
+      centralOutcome = got.outcome;
+      central = typeof got.text === "string" ? { found: true, ...parseConfigText(got.text, where, { central: true }) } : { found: false, values: {}, warnings: [], kinds: [] };
+      if (got.outcome === "stale") {
+        central.warnings = [...central.warnings, `${where} could not be read this time; a copy from ${Math.max(1, Math.round(got.staleMs / 60_000))} minutes ago was used`];
+        central.kinds = [...central.kinds, "central_stale"];
+      }
+    } catch (e) { central = failed(where, e); centralOutcome = "failed"; }
   }
   const settings = resolveSettings({ repo, central, worker: ctx.cfg.profile });
+  // Counts only, no text (settings-state.js, /healthz).
+  await recordSettings({ kv: ctx.env.LEDGER, now: ctx.deps.now(), settings, centralOutcome });
+  ctx.deps.log?.({ ev: "settings", tone: settings.from.tone ?? "none", profile: settings.from.profile, central: centralOutcome, warnings: settings.kinds.length });
   run.settings = { tone: settings.tone, profile: settings.profile, line: configurationLine(settings) };
   run.stage = "plan";
   await save(run);
