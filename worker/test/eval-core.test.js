@@ -292,18 +292,26 @@ test("EVAL_CANDIDATE_ROLE limits a candidate to the role being decided", () => {
   assert.ok(verifier.some((id) => id.endsWith(`>${sonnet}`)) && !verifier.some((id) => id.startsWith(`${sonnet}>`)));
 });
 
-test("EVAL_CANDIDATE_DRAFTER pairs a verifier candidate with one drafter only", () => {
-  const base = { DRAFT_CHAIN: "gemini:g1,anthropic:claude-sonnet-5-5", VERIFY_CHAIN: "anthropic:claude-haiku-5-5", VERIFY_FALLBACK: "gemini:g1", EVAL_CANDIDATES: "anthropic:claude-opus-5-5", EVAL_CANDIDATE_ROLE: "verifier" };
+test("EVAL_CANDIDATE_DRAFTER pairs a verifier candidate with one drafter only, as the live chains are shaped", () => {
+  // As live on 12 Dec: Sonnet is an escalation model, not in DRAFT_CHAIN.
+  const base = { DRAFT_CHAIN: "gemini:g1,anthropic:claude-haiku-5-5", ESCALATE_CHAIN: "anthropic:claude-sonnet-5-5", VERIFY_CHAIN: "anthropic:claude-haiku-5-5", VERIFY_FALLBACK: "gemini:g1", EVAL_CANDIDATES: "anthropic:claude-opus-5-5", EVAL_CANDIDATE_ROLE: "verifier" };
   const O = "anthropic:claude-opus-5-5";
-  const ids = (env) => buildPairs(env, config(env)).map((p) => p.id);
-  assert.deepEqual(ids(base).filter((id) => id.endsWith(`>${O}`)), [`gemini:g1>${O}`, `anthropic:claude-sonnet-5-5>${O}`], "without it every drafter is paired");
-  const one = buildPairs({ ...base, EVAL_CANDIDATE_DRAFTER: "anthropic:claude-sonnet-5-5" }, config(base));
-  assert.deepEqual(one.filter((p) => p.id.endsWith(`>${O}`)).map((p) => p.id), [`anthropic:claude-sonnet-5-5>${O}`]);
-  assert.ok(one.filter((p) => p.id.endsWith(`>${O}`)).every((p) => p.candidate && p.paid));
-  assert.equal(one.length, ids(base).length - 1, "only the other drafter's candidate pair goes; every other pair stays");
-  // Not applied for another role, or when the named drafter is not in the chain.
-  assert.equal(ids({ ...base, EVAL_CANDIDATE_ROLE: "drafter", EVAL_CANDIDATE_DRAFTER: "anthropic:claude-sonnet-5-5" }).length, ids({ ...base, EVAL_CANDIDATE_ROLE: "drafter" }).length);
-  assert.deepEqual(ids({ ...base, EVAL_CANDIDATE_DRAFTER: "gemini:missing" }), ids(base));
+  const S = "anthropic:claude-sonnet-5-5";
+  const pairsOf = (env) => buildPairs(env, config(env));
+  const toOpus = (env) => pairsOf(env).filter((p) => p.id.endsWith(`>${O}`)).map((p) => p.id);
+  assert.deepEqual(toOpus(base), [`gemini:g1>${O}`, `anthropic:claude-haiku-5-5>${O}`], "without it every drafter is paired");
+  const pinned = pairsOf({ ...base, EVAL_CANDIDATE_DRAFTER: S });
+  assert.deepEqual(pinned.filter((p) => p.id.endsWith(`>${O}`)).map((p) => p.id), [`${S}>${O}`], "exactly one Opus pair, Sonnet drafting");
+  const one = pinned.find((p) => p.id === `${S}>${O}`);
+  assert.ok(one.candidate && one.paid);
+  assert.ok(!pinned.some((p) => p.id.startsWith(`${S}>`) && !p.id.endsWith(`>${O}`)), "Sonnet is not added as a drafter for any other verifier");
+  assert.equal(pinned.length, pairsOf(base).length - 1, "the other pairs stay, one fewer Opus pair than before");
+  // Fails closed: a drafter that is in neither chain leaves Opus with no pair, and spends nothing.
+  assert.deepEqual(toOpus({ ...base, EVAL_CANDIDATE_DRAFTER: "gemini:missing" }), []);
+  // Also found in DRAFT_CHAIN itself.
+  assert.deepEqual(toOpus({ ...base, EVAL_CANDIDATE_DRAFTER: "gemini:g1" }), [`gemini:g1>${O}`]);
+  // Not applied for another role.
+  assert.equal(pairsOf({ ...base, EVAL_CANDIDATE_ROLE: "drafter", EVAL_CANDIDATE_DRAFTER: S }).length, pairsOf({ ...base, EVAL_CANDIDATE_ROLE: "drafter" }).length);
 });
 
 test("planning: one candidate pair a night goes first, finished before the next is started", () => {

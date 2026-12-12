@@ -361,22 +361,32 @@ export function buildPairs(env, cfg) {
   const verifiers = role === "drafter" ? verifierChain(env) : withCandidates(verifierChain(env));
   const cand = new Set(parseChain(env.EVAL_CANDIDATES).map(idOf));
   // EVAL_CANDIDATE_DRAFTER: with a verifier candidate, the one drafter it is
-  // measured behind (a model id like DRAFT_CHAIN's entries). A drafter that
-  // posts fewer findings than the gate's minimum judged count (a small free
-  // model posts 17 to 19 on the seeded cases) could never lift a verifier to a
-  // record, and the other candidate pairs would only spend. Ignored for any
-  // other role, and when it names no drafter in the chain.
+  // measured behind (a model id like DRAFT_CHAIN's entries), taken from
+  // DRAFT_CHAIN or ESCALATE_CHAIN (a drafter that is only an escalation model
+  // is not in the live drafting chain). A drafter that posts fewer findings than
+  // the gate's minimum judged count (a small free model posts 17 to 19 on the
+  // seeded cases) could never lift a verifier to a record, and the other
+  // candidate pairs would only spend. Fails closed: when it names no model in
+  // either chain, the candidate verifier gets no pair at all. Ignored for any
+  // other role.
   const only = String(env.EVAL_CANDIDATE_DRAFTER ?? "").trim();
-  const draftOnly = role === "verifier" && drafters.some((d) => idOf(d) === only) ? only : "";
+  const pinned = role === "verifier" && only ? [...drafters, ...parseChain(env.ESCALATE_CHAIN)].find((d) => idOf(d) === only) : null;
+  const pinnedMode = role === "verifier" && Boolean(only);
   const out = [];
   for (const d of drafters) {
     for (const v of verifiers) {
       if (idOf(d) === idOf(v)) continue;
-      if (draftOnly && cand.has(idOf(v)) && idOf(d) !== draftOnly) continue;
+      if (pinnedMode && cand.has(idOf(v))) continue; // built below, behind the pinned drafter only
       // A candidate pair: one measured in the role EVAL_CANDIDATE_ROLE names
       // (either role when it is unset). planNight runs these first.
       const candidate = role === "verifier" ? cand.has(idOf(v)) : role === "drafter" ? cand.has(idOf(d)) : cand.has(idOf(d)) || cand.has(idOf(v));
       out.push({ id: pairId(idOf(d), idOf(v)), drafter: d, verifier: v, paid: d.kind === "anthropic" || v.kind === "anthropic", ...(candidate ? { candidate: true } : {}) });
+    }
+  }
+  if (pinned) {
+    for (const v of verifiers) {
+      if (!cand.has(idOf(v)) || idOf(v) === idOf(pinned)) continue;
+      out.push({ id: pairId(idOf(pinned), idOf(v)), drafter: pinned, verifier: v, paid: pinned.kind === "anthropic" || v.kind === "anthropic", candidate: true });
     }
   }
   return out;
